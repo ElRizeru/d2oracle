@@ -384,13 +384,17 @@ async def test_valve_ahead_patch_switch_resets_pro_backfill_and_continues_on_str
     ]
     consts_190 = make_stratz_constants_payload(gv_id=190, gv_name="7.41f", as_of=1789430400)
 
+    consts_queries: list[int] = []
+
     def stratz_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         q = body["query"]
         if "GetGameVersions" in q:
             return httpx.Response(200, json={"data": {"constants": {"gameVersions": stratz_versions}}})
         if "GetConstants" in q:
-            assert body["variables"]["gv"] == 190
+            gv_arg = int(body["variables"]["gv"])
+            consts_queries.append(gv_arg)
+            assert gv_arg in (190, 191)
             return httpx.Response(200, json={"data": {"constants": consts_190}})
         raise AssertionError(f"Unexpected query: {q}")
 
@@ -485,6 +489,8 @@ async def test_valve_ahead_patch_switch_resets_pro_backfill_and_continues_on_str
             assert ctx2.gv_id == 191
             assert ctx2.valve_ahead is False
             assert ctx2.stratz_gv_ids == (191,)
+            # Transitioning valveAhead: True -> False MUST refresh vocab using STRATZ's real gv=191 constants
+            assert consts_queries == [190, 191]
             assert [m[0] for m in db.pop_pending_matches()] == [9096009999]
 
     db.close()
@@ -590,3 +596,203 @@ async def test_sync_patch_skip_hf_upload_and_pre_deploy_lookback(tmp_path: Path)
             assert (tmp_path / "constants" / "vocab_191.json").exists()
 
     db.close()
+
+
+async def test_valve_ahead_synthetic_gv_id_mismatch_reconciles_buffer_and_hf(
+    tmp_path: Path, sample_vocab
+) -> None:
+    """When STRATZ publishes same patch_name under a different gv_id (e.g. 192 instead of synthetic 191)."""
+    from shared.constants import DOTA2_DATAFEED_BASE_URL
+
+    db = CollectorDB(tmp_path / "mismatch.sqlite3")
+    hf = InMemoryHFStorage()
+    odota = make_dotaconstants_payload()
+
+    # Collector was running Valve-ahead on synthetic gv=191 ("7.42") with 2 buffered matches
+    db.set_active_patch(191, "7.42", 1794988800, min_start_datetime=1795032000, valve_ahead=True)
+    for mid in (9901, 9902):
+        res = validate_and_transform_match(
+            make_raw_stratz_match(match_id=mid, gv_id=190),
+            active_gv_id=191,
+            active_gv_name="7.42",
+            source="bfs",
+            vocab=sample_vocab,
+            allowed_gv_ids=(190, 191),
+        )
+        assert res.valid and res.record is not None
+        db.enqueue_matches([(mid, "bfs")])
+        db.mark_match_collected(mid, 191, res.record)
+    db.enqueue_matches([(9903, "bfs")])  # pending match must NOT be wiped on same-patch reconciliation
+
+    # STRATZ publishes "7.42" as gv_id=192 (skipping 191)
+    consts_192 = make_stratz_constants_payload(gv_id=192, gv_name="7.42", as_of=1795050000)
+
+    def stratz_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        q = body["query"]
+        if "GetGameVersions" in q:
+            return httpx.Response(200, json={"data": {"constants": {"gameVersions": consts_192["gameVersions"]}}})
+        if "GetConstants" in q:
+            assert int(body["variables"]["gv"]) == 192
+            return httpx.Response(200, json={"data": {"constants": consts_192}})
+        raise AssertionError(f"Unexpected query: {q}")
+
+    with respx.mock(assert_all_called=False) as router:
+        router.post(STRATZ_GRAPHQL_URL).mock(side_effect=stratz_handler)
+        router.get(url__startswith=DOTA2_DATAFEED_BASE_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={"patches": [{"patch_number": "7.42", "patch_timestamp": 1794988800}]},
+            )
+        )
+        for fname in DOTACONSTANTS_FILES:
+            router.get(f"{DOTACONSTANTS_BASE_URL}/{fname}").mock(
+                return_value=httpx.Response(200, json=odota[fname.removesuffix(".json")])
+            )
+        async with httpx.AsyncClient() as client:
+            stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
+            pm = PatchManager(
+                target_game_version="auto",
+                db=db,
+                stratz=stratz,
+                hf_storage=hf,  # type: ignore[arg-type]
+                http_client=client,
+                constants_cache_dir=tmp_path / "constants",
+                parquet_dir=tmp_path / "shards",
+                use_valve_datafeed=False,
+            )
+            ctx = await pm.sync_patch()
+
+    assert ctx.switched is False
+    assert ctx.gv_id == 192
+    assert ctx.gv_name == "7.42"
+    assert ctx.valve_ahead is False
+    # Buffered matches were migrated cleanly from 191 -> 192 and pending queue preserved
+    assert db.count_buffered_matches(191) == 0
+    assert db.count_buffered_matches(192) == 2
+    migrated_rows = db.fetch_buffered_matches(192)
+    assert all(r["game_version_id"] == 192 for r in migrated_rows)
+    assert [m[0] for m in db.pop_pending_matches()] == [9903]
+    latest = json.loads(hf.files["latest.json"].decode("utf-8"))
+    assert latest["game_version_id"] == 192
+    assert latest["vocab_path"] == "data/gv_192_7.42/vocab.json"
+    db.close()
+
+
+async def test_bounded_patch_switch_flush_and_chunked_parquet_and_atomic_hf_commit(
+    tmp_path: Path, sample_vocab
+) -> None:
+    import pytest
+    from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError
+
+    from collector.clients.hf_storage import HFDatasetStorage
+    from collector.parquet_writer import write_parquet_shard
+
+    # 1. Chunked Parquet write with small chunk_size produces identical readable table
+    records = []
+    for mid in range(1, 8):
+        res = validate_and_transform_match(
+            make_raw_stratz_match(match_id=mid, gv_id=190),
+            active_gv_id=190,
+            active_gv_name="7.41f",
+            source="bfs",
+            vocab=sample_vocab,
+        )
+        assert res.valid and res.record is not None
+        records.append(res.record)
+
+    shard_path, meta = write_parquet_shard(iter(records), tmp_path / "chunked", chunk_size=3)
+    assert shard_path.name == "matches_1_7_7.parquet"
+    assert meta["num_rows"] == 7
+    assert pq.read_table(shard_path).num_rows == 7
+
+    # 2. Patch switch flushes old patch in bounded flush_batch_size shards (7 rows with batch=3 -> 3 shards)
+    db = CollectorDB(tmp_path / "bounded_switch.sqlite3")
+    hf = InMemoryHFStorage()
+    db.set_active_patch(190, "7.41f", 1789430400)
+    for rec in records:
+        db.enqueue_matches([(rec["match_id"], "bfs")])
+        db.mark_match_collected(rec["match_id"], 190, rec)
+
+    new_consts = make_stratz_constants_payload(gv_id=191, gv_name="7.42", as_of=1795000000)
+
+    def stratz_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "GetGameVersions" in body["query"]:
+            return httpx.Response(200, json={"data": {"constants": {"gameVersions": new_consts["gameVersions"]}}})
+        return httpx.Response(200, json={"data": {"constants": new_consts}})
+
+    with respx.mock:
+        respx.post(STRATZ_GRAPHQL_URL).mock(side_effect=stratz_handler)
+        _mock_dotaconstants(make_dotaconstants_payload())
+        async with httpx.AsyncClient() as client:
+            stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
+            pm = PatchManager(
+                target_game_version="auto",
+                db=db,
+                stratz=stratz,
+                hf_storage=hf,  # type: ignore[arg-type]
+                http_client=client,
+                constants_cache_dir=tmp_path / "constants",
+                parquet_dir=tmp_path / "shards",
+                use_valve_datafeed=False,
+                flush_batch_size=3,
+            )
+            await pm.sync_patch()
+
+    old_shards = [k for k in hf.files if k.startswith("data/gv_190_7.41f/") and k.endswith(".parquet")]
+    assert len(old_shards) == 3  # 3 + 3 + 1 bounded shards
+    assert db.count_buffered_matches(190) == 0
+    db.close()
+
+    # 3. HFDatasetStorage uses atomic single-commit create_commit and does NOT retry HTTP 401/403
+    storage = HFDatasetStorage(repo_id="rizeru/d2oracle-data", token="fake_hf")
+    storage._create_commit_sync.retry.sleep = lambda _s: None  # type: ignore[attr-defined]
+    storage._read_latest_manifest_sync.retry.sleep = lambda _s: None  # type: ignore[attr-defined]
+
+    class AtomicStubApi:
+        def __init__(self, fail_auth: bool = False) -> None:
+            self.fail_auth = fail_auth
+            self.commits: list[tuple[list, str]] = []
+            self.commit_calls = 0
+
+        def hf_hub_download(self, **kwargs) -> str:
+            raise EntryNotFoundError("no manifest yet")
+
+        def create_commit(self, *, repo_id, repo_type, operations, commit_message):
+            self.commit_calls += 1
+            if self.fail_auth:
+                resp = httpx.Response(401, request=httpx.Request("POST", "https://huggingface.co"))
+                raise HfHubHTTPError("401 Client Error: Unauthorized", response=resp)
+            self.commits.append((operations, commit_message))
+            return "ok"
+
+    ok_api = AtomicStubApi(fail_auth=False)
+    storage._api = ok_api  # type: ignore[assignment]
+    manifest = await storage.upload_shard_and_update_manifest(
+        gv_id=190,
+        gv_name="7.41f",
+        as_of_datetime=1789430400,
+        shard_path=shard_path,
+        shard_meta=meta,
+        is_active_patch=True,
+    )
+    assert manifest is not None
+    assert ok_api.commit_calls == 1
+    assert [op.path_in_repo for op in ok_api.commits[0][0]] == [
+        "data/gv_190_7.41f/matches_1_7_7.parquet",
+        "latest.json",
+    ]
+
+    auth_api = AtomicStubApi(fail_auth=True)
+    storage._api = auth_api  # type: ignore[assignment]
+    with pytest.raises(HfHubHTTPError):
+        await storage.upload_shard_and_update_manifest(
+            gv_id=190,
+            gv_name="7.41f",
+            as_of_datetime=1789430400,
+            shard_path=shard_path,
+            shard_meta=meta,
+            is_active_patch=True,
+        )
+    assert auth_api.commit_calls == 1  # Zero retries on HTTP 401!

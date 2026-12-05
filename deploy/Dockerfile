@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_PROJECT_ENVIRONMENT=/opt/venv
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.6 /uv /usr/local/bin/uv
 
 WORKDIR /app
 
@@ -15,6 +15,7 @@ RUN uv sync --frozen --no-dev --no-install-project
 
 COPY shared/ shared/
 COPY collector/ collector/
+RUN mkdir -p training && touch training/__init__.py
 RUN uv sync --frozen --no-dev --no-editable
 
 FROM python:3.12-slim AS runtime
@@ -28,11 +29,12 @@ RUN groupadd --gid 1000 d2oracle && useradd --uid 1000 --gid 1000 --create-home 
 WORKDIR /app
 
 COPY --from=builder /opt/venv /opt/venv
-COPY shared/ shared/
-COPY collector/ collector/
 
 RUN mkdir -p /app/data/hf_cache && chown -R d2oracle:d2oracle /app
 
 USER d2oracle
+
+HEALTHCHECK --interval=60s --timeout=10s --start-period=30s --retries=3 \
+    CMD python -c "import os, sqlite3; p = os.environ.get('SQLITE_PATH', '/app/data/d2oracle.sqlite3'); c = sqlite3.connect(f'file:{p}?mode=ro', uri=True, timeout=5) if os.path.exists(p) else None; c and c.execute('SELECT 1').fetchone(); c and c.close()"
 
 ENTRYPOINT ["d2oracle-collector"]

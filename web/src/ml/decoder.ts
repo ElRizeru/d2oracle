@@ -5,6 +5,7 @@ import type {
   HeroCombatStats,
   HeroEconomyStats,
   HeroMeta,
+  HeroPrediction,
   ItemMeta,
   LaneKey,
   LanePrediction,
@@ -109,6 +110,21 @@ export function selectNextItemToken(
   return bestIdx;
 }
 
+export function resolveEosStopProbForSlot(
+  eosStopProb: number | readonly number[],
+  slotIdx: number,
+): number {
+  if (typeof eosStopProb === "number") {
+    return sanitizeFinite(eosStopProb, 0);
+  }
+  if (eosStopProb.length === 0) {
+    return 0;
+  }
+  const posIdx = ((slotIdx % 5) + 5) % 5;
+  const val = eosStopProb[posIdx] ?? eosStopProb[0] ?? 0;
+  return sanitizeFinite(val, 0);
+}
+
 export async function decodeItemsGreedy(
   runner: ItemDecoderRunner,
   slotMemoryFlat: Float32Array,
@@ -119,7 +135,7 @@ export async function decodeItemsGreedy(
   eosId: number = EOS_ITEM_ID,
   eosPenalty: number = 0,
   maxMinute: number | null = null,
-  eosStopProb: number = 0,
+  eosStopProb: number | readonly number[] = 0,
 ): Promise<DecodedItemToken[][]> {
   const effMaxMin = maxMinute !== null && maxMinute > 0 ? maxMinute : null;
   const numSlots = 10;
@@ -132,47 +148,56 @@ export async function decodeItemsGreedy(
     );
   }
 
-  const targetSlots = new BigInt64Array(numSlots);
-  for (let s = 0; s < numSlots; s++) {
-    targetSlots[s] = BigInt(s);
-  }
-
   const streamsHistory: number[][] = Array.from({ length: numSlots }, () => []);
   const streamsMinutes: number[][] = Array.from({ length: numSlots }, () => []);
   const finished: boolean[] = Array.from({ length: numSlots }, () => false);
   const lastMinute: number[] = Array.from({ length: numSlots }, () => 0);
-  let seq = Array.from({ length: numSlots }, () => [bosId]);
+  const seq: number[][] = Array.from({ length: numSlots }, () => [bosId]);
 
   for (let step = 0; step < maxSteps; step++) {
-    const seqLen = step + 1;
-    const flatSeq = new BigInt64Array(numSlots * seqLen);
+    const activeSlots: number[] = [];
     for (let s = 0; s < numSlots; s++) {
+      if (!finished[s]) {
+        activeSlots.push(s);
+      }
+    }
+    if (activeSlots.length === 0) {
+      break;
+    }
+
+    const activeBatch = activeSlots.length;
+    const seqLen = step + 1;
+    const batchMemory =
+      activeBatch === numSlots
+        ? expandedMemory
+        : expandedMemory.subarray(0, activeBatch * slotFrameSize);
+    const activeTargets = new BigInt64Array(activeBatch);
+    const flatSeq = new BigInt64Array(activeBatch * seqLen);
+    for (let b = 0; b < activeBatch; b++) {
+      const s = activeSlots[b]!;
+      activeTargets[b] = BigInt(s);
       const row = seq[s]!;
       for (let t = 0; t < seqLen; t++) {
-        flatSeq[s * seqLen + t] = BigInt(row[t]!);
+        flatSeq[b * seqLen + t] = BigInt(row[t]!);
       }
     }
 
     const { logits, minutes } = await runner(
-      expandedMemory,
-      numSlots,
+      batchMemory,
+      activeBatch,
       dModel,
-      targetSlots,
+      activeTargets,
       flatSeq,
       seqLen,
     );
 
-    const stepTokens: number[] = [];
-    for (let s = 0; s < numSlots; s++) {
-      if (finished[s]) {
-        streamsHistory[s]!.push(eosId);
-        streamsMinutes[s]!.push(0);
-        stepTokens.push(eosId);
-        continue;
-      }
+    const hasPerTokenMinutes = minutes.length >= activeBatch * seqLen * vocabSize;
 
-      const logitOffset = (s * seqLen + (seqLen - 1)) * vocabSize;
+    for (let b = 0; b < activeBatch; b++) {
+      const s = activeSlots[b]!;
+      const logitOffset = (b * seqLen + (seqLen - 1)) * vocabSize;
       const prevRow = seq[s]!.slice(1);
+      const slotEosStopProb = resolveEosStopProbForSlot(eosStopProb, s);
       let nextTok = selectNextItemToken(
         logits,
         logitOffset,
@@ -181,7 +206,7 @@ export async function decodeItemsGreedy(
         bosId,
         eosId,
         eosPenalty,
-        eosStopProb,
+        slotEosStopProb,
       );
 
       let predMin = 0;
@@ -191,12 +216,12 @@ export async function decodeItemsGreedy(
         // minute_head outputs [N, T, V]: index per-token minute for chosen nextTok
         // (with fallback if a flat [N, T] minute buffer is supplied by a test stub).
         const perTokIdx = logitOffset + nextTok;
-        const flatIdx = s * seqLen + (seqLen - 1);
-        const rawMin =
-          minutes.length >= numSlots * seqLen * vocabSize
-            ? (minutes[perTokIdx] ?? 0)
-            : (minutes[flatIdx] ?? 0);
-        const monoMin = Math.max(lastMinute[s]!, rawMin);
+        const flatIdx = b * seqLen + (seqLen - 1);
+        const rawMin = hasPerTokenMinutes
+          ? (minutes[perTokIdx] ?? 0)
+          : (minutes[flatIdx] ?? 0);
+        const safeRawMin = sanitizeFinite(rawMin, lastMinute[s]!);
+        const monoMin = Math.max(lastMinute[s]!, safeRawMin);
         if (step > 0 && effMaxMin !== null && monoMin > effMaxMin) {
           nextTok = eosId;
           finished[s] = true;
@@ -208,13 +233,7 @@ export async function decodeItemsGreedy(
 
       streamsHistory[s]!.push(nextTok);
       streamsMinutes[s]!.push(predMin);
-      stepTokens.push(nextTok);
-    }
-
-    seq = seq.map((row, s) => [...row, stepTokens[s]!]);
-
-    if (finished.every(Boolean)) {
-      break;
+      seq[s]!.push(nextTok);
     }
   }
 
@@ -725,8 +744,10 @@ export function decodeEconomyStatsForDuration(
   econArr: Float32Array,
   slotIdx: number,
   effectiveDurationMinutes: number,
+  minDurationMinutes: number = 15,
 ): HeroEconomyStats {
-  const effDur = Math.max(15, sanitizeFinite(effectiveDurationMinutes, 35));
+  const minDur = Math.max(5, sanitizeFinite(minDurationMinutes, 15));
+  const effDur = Math.max(minDur, sanitizeFinite(effectiveDurationMinutes, 35));
   const per10m = effDur / 10;
   const slotBase = slotIdx * 6 * 3;
 
@@ -780,6 +801,40 @@ export function decodeCombatStats(
     healing: { dpm: getRate(3), teamShare: getShare(3) },
     showHealingShare,
   };
+}
+
+export interface RoundedCombatShares {
+  heroDamage: number;
+  towerDamage: number;
+  damageTaken: number;
+  healing: number;
+}
+
+/**
+ * Compute per-slot integer team share percentages using largest-remainder rounding
+ * so each 5-hero team column sums to exact 100% for every combat metric.
+ */
+export function computeCombatSharePercentages(
+  heroes: readonly HeroPrediction[],
+): Map<number, RoundedCombatShares> {
+  const bySlot = new Map<number, RoundedCombatShares>();
+  for (const side of ["radiant", "dire"] as const) {
+    const team = heroes.filter((h) => h.side === side);
+    if (team.length === 0) continue;
+    const heroDmgPcts = roundPercentagesTo100(team.map((h) => h.combat.heroDamage.teamShare));
+    const towerDmgPcts = roundPercentagesTo100(team.map((h) => h.combat.towerDamage.teamShare));
+    const takenPcts = roundPercentagesTo100(team.map((h) => h.combat.damageTaken.teamShare));
+    const healPcts = roundPercentagesTo100(team.map((h) => h.combat.healing.teamShare));
+    for (let i = 0; i < team.length; i++) {
+      bySlot.set(team[i]!.slotIdx, {
+        heroDamage: heroDmgPcts[i] ?? 0,
+        towerDamage: towerDmgPcts[i] ?? 0,
+        damageTaken: takenPcts[i] ?? 0,
+        healing: healPcts[i] ?? 0,
+      });
+    }
+  }
+  return bySlot;
 }
 
 export function formatRangeText(metric: RangeMetric, decimals: 0 | 1 = 0): string {

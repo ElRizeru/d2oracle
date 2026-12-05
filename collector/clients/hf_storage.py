@@ -11,17 +11,42 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from huggingface_hub import HfApi
+from huggingface_hub import CommitOperationAdd, HfApi
 from huggingface_hub.errors import (
     EntryNotFoundError,
+    HfHubHTTPError,
     RemoteEntryNotFoundError,
     RepositoryNotFoundError,
 )
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential_jitter
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential_jitter
 
 from shared.constants import PARQUET_SCHEMA_VERSION, VOCAB_SCHEMA_VERSION
 
 logger = logging.getLogger(__name__)
+
+
+def is_hf_auth_error(exc: BaseException) -> bool:
+    """Return True for non-retryable Hugging Face HTTP 401/403 authentication errors."""
+    if isinstance(exc, HfHubHTTPError):
+        resp = getattr(exc, "response", None)
+        if getattr(resp, "status_code", None) in (401, 403):
+            return True
+    msg = str(exc)
+    return any(
+        tok in msg
+        for tok in (
+            "401 Client Error",
+            "403 Client Error",
+            "HTTP 401",
+            "HTTP 403",
+            "401 Unauthorized",
+            "403 Forbidden",
+        )
+    )
+
+
+def _is_retryable_hf_error(exc: BaseException) -> bool:
+    return not is_hf_auth_error(exc)
 
 
 def sanitize_patch_name(name: str) -> str:
@@ -52,7 +77,7 @@ class HFDatasetStorage:
         await asyncio.to_thread(self._ensure_repo_sync)
 
     @retry(
-        retry=retry_if_exception_type(Exception),
+        retry=retry_if_exception(_is_retryable_hf_error),
         stop=stop_after_attempt(3),
         wait=wait_exponential_jitter(initial=1.0, max=10.0),
         reraise=True,
@@ -69,7 +94,23 @@ class HFDatasetStorage:
         )
 
     @retry(
-        retry=retry_if_exception_type(Exception),
+        retry=retry_if_exception(_is_retryable_hf_error),
+        stop=stop_after_attempt(3),
+        wait=wait_exponential_jitter(initial=1.0, max=10.0),
+        reraise=True,
+    )
+    def _create_commit_sync(
+        self, operations: list[CommitOperationAdd], commit_message: str
+    ) -> Any:
+        return self._api.create_commit(
+            repo_id=self.repo_id,
+            repo_type="dataset",
+            operations=operations,
+            commit_message=commit_message,
+        )
+
+    @retry(
+        retry=retry_if_exception(_is_retryable_hf_error),
         stop=stop_after_attempt(3),
         wait=wait_exponential_jitter(initial=1.0, max=10.0),
         reraise=True,
@@ -195,18 +236,18 @@ class HFDatasetStorage:
         shard_meta: dict[str, Any],
         is_active_patch: bool = True,
     ) -> dict[str, Any] | None:
-        """Upload a Parquet shard under data/gv_<id>_<name>/ and update latest.json if active."""
+        """Upload a Parquet shard under data/gv_<id>_<name>/ and atomically update latest.json if active."""
         prefix = patch_data_prefix(gv_id, gv_name)
         path_in_repo = f"{prefix}/{shard_path.name}"
-        await asyncio.to_thread(
-            self._upload_file_sync,
-            shard_path,
-            path_in_repo,
-            f"Upload {shard_meta['num_rows']} matches for patch {gv_name} (gv={gv_id})",
-        )
-        logger.info("Uploaded shard %s (%d rows)", path_in_repo, shard_meta["num_rows"])
 
         if not is_active_patch:
+            await asyncio.to_thread(
+                self._upload_file_sync,
+                shard_path,
+                path_in_repo,
+                f"Upload {shard_meta['num_rows']} matches for patch {gv_name} (gv={gv_id})",
+            )
+            logger.info("Uploaded shard %s (%d rows)", path_in_repo, shard_meta["num_rows"])
             return None
 
         existing = await self.read_latest_manifest()
@@ -229,8 +270,44 @@ class HFDatasetStorage:
             vocab_path=str(vocab_path),
             shards=shards,
         )
-        await self._write_and_upload_manifest(
-            manifest,
-            f"Add shard {shard_path.name} ({shard_meta['num_rows']} matches) to latest.json",
+
+        commit_message = (
+            f"Upload {shard_meta['num_rows']} matches ({shard_path.name}) "
+            f"and update latest.json for patch {gv_name} (gv={gv_id})"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            local_manifest = Path(tmpdir) / "latest.json"
+            local_manifest.write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            if hasattr(self._api, "create_commit"):
+                operations = [
+                    CommitOperationAdd(
+                        path_in_repo=path_in_repo,
+                        path_or_fileobj=str(shard_path),
+                    ),
+                    CommitOperationAdd(
+                        path_in_repo="latest.json",
+                        path_or_fileobj=str(local_manifest),
+                    ),
+                ]
+                await asyncio.to_thread(self._create_commit_sync, operations, commit_message)
+            else:
+                await asyncio.to_thread(
+                    self._upload_file_sync,
+                    shard_path,
+                    path_in_repo,
+                    f"Upload {shard_meta['num_rows']} matches for patch {gv_name} (gv={gv_id})",
+                )
+                await asyncio.to_thread(
+                    self._upload_file_sync,
+                    local_manifest,
+                    "latest.json",
+                    f"Add shard {shard_path.name} ({shard_meta['num_rows']} matches) to latest.json",
+                )
+        logger.info(
+            "Uploaded shard %s (%d rows) and updated latest.json atomically",
+            path_in_repo,
+            shard_meta["num_rows"],
         )
         return manifest

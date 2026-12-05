@@ -1,52 +1,66 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  ArrowLeftRight,
   Check,
   ChevronDown,
   ChevronUp,
   GripVertical,
+  History,
   Link2,
   Loader2,
   Plus,
   RotateCcw,
   Shuffle,
+  Trash2,
   X,
 } from "lucide-react";
 
 import { ROLE_NAMES } from "../data/draftPresets";
+import type { RecentDraftEntry } from "../data/recentDrafts";
 import type { DraftSlot, HeroMeta } from "../types/oracle";
 import { AttributeIcon, FactionEmblem, RoleIcon } from "./DotaIcons";
 import { HeroPortraitImg } from "./HeroPortraitImg";
 
 export { ROLE_NAMES };
 
+const DND_SLOT_MIME = "application/x-d2oracle-slot";
+
 interface DraftWorkspaceProps {
   slots: readonly DraftSlot[];
   heroesById: Record<string, HeroMeta>;
-  bundleReady: boolean;
-  loadingBundle: boolean;
+  vocabReady: boolean;
+  loadingVocab: boolean;
   predicting: boolean;
   filledCount: number;
   draftQuery: string;
+  recentDrafts: readonly RecentDraftEntry[];
   onOpenPicker: (slotIdx: number) => void;
   onDropSwap: (fromSlotIdx: number, toSlotIdx: number) => void;
   onClearSlot: (slotIdx: number) => void;
+  onSwapSides: () => void;
   onRandomDraft: () => void;
   onClearAll: () => void;
+  onLoadRecentDraft: (entry: RecentDraftEntry) => void;
+  onClearRecentDrafts: () => void;
 }
 
 export function DraftWorkspace({
   slots,
   heroesById,
-  bundleReady,
-  loadingBundle,
+  vocabReady,
+  loadingVocab,
   predicting,
   filledCount,
   draftQuery,
+  recentDrafts,
   onOpenPicker,
   onDropSwap,
   onClearSlot,
+  onSwapSides,
   onRandomDraft,
   onClearAll,
+  onLoadRecentDraft,
+  onClearRecentDrafts,
 }: DraftWorkspaceProps) {
   const radiantSlots = slots.slice(0, 5);
   const direSlots = slots.slice(5, 10);
@@ -55,13 +69,41 @@ export function DraftWorkspace({
   const [dragOverSlotIdx, setDragOverSlotIdx] = useState<number | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const [recentOpen, setRecentOpen] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const recentWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (filledCount < 10 && collapsed) {
       setCollapsed(false);
     }
   }, [filledCount, collapsed]);
+
+  useEffect(() => {
+    if (recentDrafts.length === 0 && recentOpen) {
+      setRecentOpen(false);
+    }
+  }, [recentDrafts.length, recentOpen]);
+
+  useEffect(() => {
+    if (!recentOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (recentWrapRef.current && !recentWrapRef.current.contains(e.target as Node)) {
+        setRecentOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setRecentOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [recentOpen]);
 
   useEffect(() => {
     return () => {
@@ -116,7 +158,7 @@ export function DraftWorkspace({
       dragOverSlotIdx === slot.slotIdx && dragSourceSlotIdx !== slot.slotIdx;
     const teamLabel = slot.side === "radiant" ? "Radiant" : "Dire";
     const role = ROLE_NAMES[slot.position];
-    const canDrag = bundleReady && Boolean(hero);
+    const canDrag = vocabReady && Boolean(hero);
 
     return (
       <div
@@ -130,10 +172,14 @@ export function DraftWorkspace({
           }
           setDragSourceSlotIdx(slot.slotIdx);
           e.dataTransfer.effectAllowed = "move";
-          e.dataTransfer.setData("text/plain", String(slot.slotIdx));
+          e.dataTransfer.setData(DND_SLOT_MIME, String(slot.slotIdx));
         }}
         onDragOver={(e) => {
-          if (!bundleReady) return;
+          if (!vocabReady) return;
+          const isInternalSlotDrag =
+            dragSourceSlotIdx !== null ||
+            Array.from(e.dataTransfer.types).includes(DND_SLOT_MIME);
+          if (!isInternalSlotDrag) return;
           e.preventDefault();
           e.dataTransfer.dropEffect = "move";
           if (dragOverSlotIdx !== slot.slotIdx) {
@@ -148,11 +194,16 @@ export function DraftWorkspace({
           }
         }}
         onDrop={(e) => {
-          e.preventDefault();
-          const raw = e.dataTransfer.getData("text/plain");
-          const parsed = raw !== "" ? Number.parseInt(raw, 10) : dragSourceSlotIdx;
+          const raw = e.dataTransfer.getData(DND_SLOT_MIME);
+          const isInternal = raw !== "" || dragSourceSlotIdx !== null;
           setDragOverSlotIdx(null);
+          const fallbackIdx = dragSourceSlotIdx;
           setDragSourceSlotIdx(null);
+          if (!isInternal) {
+            return;
+          }
+          e.preventDefault();
+          const parsed = raw !== "" ? Number.parseInt(raw, 10) : fallbackIdx;
           if (
             typeof parsed === "number" &&
             Number.isInteger(parsed) &&
@@ -187,17 +238,17 @@ export function DraftWorkspace({
         <button
           type="button"
           className="draft-slot__select"
-          disabled={!bundleReady}
+          disabled={!vocabReady}
           onClick={() => onOpenPicker(slot.slotIdx)}
           aria-label={
-            loadingBundle
+            loadingVocab
               ? `Loading ${teamLabel} ${role.full}`
               : hero
                 ? `Change hero for ${teamLabel} ${role.full}: ${hero.display_name}`
                 : `Pick hero for ${teamLabel} ${role.full}`
           }
         >
-          {loadingBundle && !hero ? (
+          {loadingVocab && !hero ? (
             <span className="draft-slot__skeleton" aria-hidden="true">
               <span className="skeleton-box skeleton-box--thumb" />
               <span className="skeleton-box skeleton-box--name" />
@@ -212,7 +263,6 @@ export function DraftWorkspace({
                   width={54}
                   height={30}
                   decorative
-                  priority={slot.position === 1}
                 />
               </span>
               <span className="draft-slot__hero-info">
@@ -239,7 +289,7 @@ export function DraftWorkspace({
               className="btn btn--icon"
               aria-label={`Clear ${teamLabel} ${role.full}`}
               title="Clear slot"
-              disabled={!bundleReady}
+              disabled={!vocabReady}
               onClick={() => onClearSlot(slot.slotIdx)}
             >
               <X size={14} aria-hidden="true" />
@@ -361,17 +411,121 @@ export function DraftWorkspace({
           <button
             type="button"
             className={`btn ${filledCount === 0 ? "btn--tinted" : ""}`}
-            disabled={!bundleReady || predicting}
+            disabled={!vocabReady || predicting}
             onClick={onRandomDraft}
           >
             <Shuffle size={14} aria-hidden="true" />
             <span>Random draft</span>
           </button>
 
+          {recentDrafts.length > 0 && vocabReady ? (
+            <div className="recent-drafts-wrap" ref={recentWrapRef}>
+              <button
+                type="button"
+                className={`btn btn--quiet ${recentOpen ? "is-open" : ""}`}
+                aria-haspopup="menu"
+                aria-expanded={recentOpen}
+                onClick={() => setRecentOpen((prev) => !prev)}
+              >
+                <History size={14} aria-hidden="true" />
+                <span>Recent</span>
+              </button>
+              {recentOpen ? (
+                <div className="recent-drafts-popover" role="menu" aria-label="Recent drafts">
+                  <div className="recent-drafts-popover__head">
+                    <span>Recent drafts</span>
+                    <button
+                      type="button"
+                      className="recent-drafts-clear"
+                      onClick={() => {
+                        onClearRecentDrafts();
+                        setRecentOpen(false);
+                      }}
+                    >
+                      <Trash2 size={12} aria-hidden="true" />
+                      <span>Clear</span>
+                    </button>
+                  </div>
+                  <div className="recent-drafts-list">
+                    {recentDrafts.map((entry) => {
+                      const radPct =
+                        entry.radiantWinProb !== undefined
+                          ? Math.round(entry.radiantWinProb * 100)
+                          : null;
+                      return (
+                        <button
+                          key={entry.id}
+                          type="button"
+                          role="menuitem"
+                          className="recent-draft-item"
+                          onClick={() => {
+                            onLoadRecentDraft(entry);
+                            setRecentOpen(false);
+                          }}
+                        >
+                          <span className="recent-draft-item__side">
+                            {entry.radiantIds.map((hid) => {
+                              const h = heroesById[String(hid)];
+                              return (
+                                <span key={hid} className="recent-draft-item__thumb">
+                                  <HeroPortraitImg
+                                    src={h?.img}
+                                    alt={h?.display_name ?? ""}
+                                    fallbackText={h?.display_name.slice(0, 2) ?? "?"}
+                                    width={26}
+                                    height={15}
+                                    decorative
+                                  />
+                                </span>
+                              );
+                            })}
+                          </span>
+                          <span className="recent-draft-item__mid measured">
+                            {radPct !== null ? `${radPct}%` : "vs"}
+                          </span>
+                          <span className="recent-draft-item__side">
+                            {entry.direIds.map((hid) => {
+                              const h = heroesById[String(hid)];
+                              return (
+                                <span key={hid} className="recent-draft-item__thumb">
+                                  <HeroPortraitImg
+                                    src={h?.img}
+                                    alt={h?.display_name ?? ""}
+                                    fallbackText={h?.display_name.slice(0, 2) ?? "?"}
+                                    width={26}
+                                    height={15}
+                                    decorative
+                                  />
+                                </span>
+                              );
+                            })}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {filledCount > 0 ? (
+            <button
+              type="button"
+              className="btn"
+              disabled={!vocabReady || predicting}
+              onClick={onSwapSides}
+              title="Swap Radiant and Dire rosters"
+            >
+              <ArrowLeftRight size={14} aria-hidden="true" />
+              <span>Swap sides</span>
+            </button>
+          ) : null}
+
           <button
             type="button"
             className={`btn ${copiedLink ? "is-copied" : ""}`}
-            disabled={!bundleReady || filledCount === 0}
+            disabled={!vocabReady || filledCount === 0}
             onClick={() => void handleCopyDraftLink()}
           >
             {copiedLink ? (
@@ -385,7 +539,7 @@ export function DraftWorkspace({
           <button
             type="button"
             className="btn btn--quiet"
-            disabled={!bundleReady || filledCount === 0 || predicting}
+            disabled={!vocabReady || filledCount === 0 || predicting}
             onClick={onClearAll}
           >
             <RotateCcw size={14} aria-hidden="true" />

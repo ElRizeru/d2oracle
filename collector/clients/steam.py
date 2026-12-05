@@ -85,10 +85,10 @@ class SteamClient:
                         )
                     ) from None
 
-                self.rate_limiter.update_from_headers(resp.headers)
+                await self.rate_limiter.update_from_headers(resp.headers)
 
                 if resp.status_code == 429:
-                    wait = self.rate_limiter.notify_rate_limited(resp.headers)
+                    wait = await self.rate_limiter.notify_rate_limited(resp.headers)
                     logger.warning("Steam Web API returned 429; cooling down %.1fs", wait)
                     raise SteamTransientError("Steam Web API HTTP 429")
                 if resp.status_code >= 500:
@@ -191,7 +191,19 @@ class SteamClient:
                 elif len(cluster) > 1:
                     missed_pairs.append((seq, expected_mid))
 
-        await asyncio.gather(*(_fetch_cluster(c) for c in clusters))
+        cluster_results = await asyncio.gather(
+            *(_fetch_cluster(c) for c in clusters),
+            return_exceptions=True,
+        )
+        for res in cluster_results:
+            if isinstance(res, BaseException):
+                if isinstance(res, asyncio.CancelledError):
+                    raise res
+                if isinstance(res, SteamAPIError) and (
+                    "HTTP 401" in str(res) or "HTTP 403" in str(res)
+                ):
+                    raise res
+                logger.warning("Steam sequence cluster fetch failed (%s); preserving partial batch", res)
 
         if missed_pairs:
             async def _fetch_single(seq: int, expected_mid: int) -> None:
@@ -202,7 +214,22 @@ class SteamClient:
                         matched_by_mid[expected_mid] = m
                         break
 
-            await asyncio.gather(*(_fetch_single(s, mid) for s, mid in missed_pairs))
+            single_results = await asyncio.gather(
+                *(_fetch_single(s, mid) for s, mid in missed_pairs),
+                return_exceptions=True,
+            )
+            for res in single_results:
+                if isinstance(res, BaseException):
+                    if isinstance(res, asyncio.CancelledError):
+                        raise res
+                    if isinstance(res, SteamAPIError) and (
+                        "HTTP 401" in str(res) or "HTTP 403" in str(res)
+                    ):
+                        raise res
+                    logger.warning(
+                        "Steam single-sequence fallback fetch failed (%s); preserving partial batch",
+                        res,
+                    )
 
         return matched_by_mid
 

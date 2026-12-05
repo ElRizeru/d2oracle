@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import json
+import math
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -294,9 +295,51 @@ class VocabIndex:
                 mask[hidx, :min_ult_idx, ult_slot] = False
 
             # Under Dota 2 7.40+, talents use dedicated Talent Points (predicted via talent_targets)
-            # and every hero level 1..18 earns a skill/attribute point (no level 17 or 18 skip).
-            mask[hidx, :, self.slot_attr] = True
+            # and every hero level 1..18 earns a skill/attribute point; Attribute Bonus unlocks at level 6.
+            mask[hidx, 5:, self.slot_attr] = True
         return mask
+
+    def build_skill_rank_caps(self) -> torch.Tensor:
+        """Build [num_heroes + 1, 18, num_skill_classes] float32 legal cumulative rank caps."""
+        caps = torch.zeros(
+            (self.num_heroes + 1, 18, self.num_skill_classes), dtype=torch.float32
+        )
+        basic_caps = torch.tensor(
+            [min(4, (lvl + 1) // 2) for lvl in range(1, 19)], dtype=torch.float32
+        )
+        invoker_orb_caps = torch.tensor(
+            [min(8, (lvl + 1) // 2) for lvl in range(1, 19)], dtype=torch.float32
+        )
+        std_ult_caps = torch.tensor(
+            [0] * 5 + [1] * 6 + [2] * 6 + [3], dtype=torch.float32
+        )
+        meepo_ult_caps = torch.tensor(
+            [0] + [1] * 8 + [2] * 7 + [3] * 2, dtype=torch.float32
+        )
+        attr_caps = torch.tensor([0] * 5 + [7] * 13, dtype=torch.float32)
+
+        caps[0, :, 0] = basic_caps
+        for hidx, n_skills in self._hero_num_skills_by_idx.items():
+            hid = self._hero_id_by_idx.get(hidx, 0)
+            lvl_slots = self.hero_levelable_slots.get(hidx) or []
+            ult_slots = self.hero_ult_slots.get(hidx, set())
+            if not lvl_slots and n_skills > 0:
+                lvl_slots = list(range(n_skills))
+            elif not lvl_slots:
+                lvl_slots = [0]
+
+            for slot_i in lvl_slots:
+                if slot_i in ult_slots:
+                    caps[hidx, :, slot_i] = (
+                        meepo_ult_caps if hid == MEEPO_HERO_ID else std_ult_caps
+                    )
+                elif hid == INVOKER_HERO_ID and slot_i < 3:
+                    caps[hidx, :, slot_i] = invoker_orb_caps
+                else:
+                    caps[hidx, :, slot_i] = basic_caps
+
+            caps[hidx, :, self.slot_attr] = attr_caps
+        return caps
 
     def map_item_id(self, raw_item_id: int) -> int | None:
         canonical = self.item_aliases.get(int(raw_item_id), int(raw_item_id))
@@ -860,6 +903,26 @@ def _apply_skill_mask_clamp(
         st[valid_skills & (~legal_skills)] = IGNORE_INDEX
 
 
+def compute_recency_weights(
+    start_datetimes: Sequence[int] | np.ndarray,
+    recency_min_weight: float = 0.65,
+) -> np.ndarray:
+    """Compute exponential recency weights in [recency_min_weight, 1.0] from oldest to newest."""
+    n = len(start_datetimes)
+    if n == 0:
+        return np.ones((0,), dtype=np.float32)
+    min_w = float(recency_min_weight)
+    if min_w >= 1.0 or min_w <= 0.0:
+        return np.ones((n,), dtype=np.float32)
+    ts = np.asarray(start_datetimes, dtype=np.float64)
+    t_min = float(ts.min())
+    t_max = float(ts.max())
+    if t_max <= t_min:
+        return np.ones((n,), dtype=np.float32)
+    age = (t_max - ts) / (t_max - t_min)  # 0.0 for newest, 1.0 for oldest
+    return np.exp(math.log(min_w) * age).astype(np.float32)
+
+
 class DotaDraftDataset(Dataset[dict[str, torch.Tensor]]):
     """Pre-tensorized PyTorch Dataset converting v2 Parquet match rows into two-stage tensors."""
 
@@ -870,11 +933,13 @@ class DotaDraftDataset(Dataset[dict[str, torch.Tensor]]):
         *,
         max_item_len: int = 12,
         pro_sample_weight: float = 1.0,
+        recency_min_weight: float = 1.0,
         zero_talent_tiers: Mapping[int, Mapping[int, int | None]] | None = None,
     ) -> None:
         self.vidx = vocab_index
         self.max_item_len = int(max_item_len)
         self.pro_sample_weight = float(pro_sample_weight)
+        self.recency_min_weight = float(recency_min_weight)
         self._num_samples = len(rows)
 
         tensors = _allocate_dataset_tensors(self._num_samples, self.max_item_len)
@@ -894,6 +959,13 @@ class DotaDraftDataset(Dataset[dict[str, torch.Tensor]]):
                 skill_mask_py=skill_mask_py,
                 zero_tier_lookup=zero_tier_lookup,
             )
+
+        if self._num_samples > 0 and 0.0 < self.recency_min_weight < 1.0:
+            rec_w = compute_recency_weights(
+                [int(r["start_datetime"]) for r in rows],
+                recency_min_weight=self.recency_min_weight,
+            )
+            arrays["sample_weight"] *= rec_w
 
         _apply_skill_mask_clamp(tensors, skill_mask)
         self._tensors = tensors
@@ -1038,6 +1110,7 @@ def build_streaming_datasets(
     seed: int = 42,
     max_item_len: int = 12,
     pro_sample_weight: float = 1.0,
+    recency_min_weight: float = 1.0,
     pro_val_min_count: int = 0,
 ) -> StreamingDatasetBundle:
     """Two-pass streaming Parquet -> PyTorch Dataset builder bit-equivalent to classic path."""
@@ -1156,6 +1229,13 @@ def build_streaming_datasets(
                 )
         del shard_rows
         gc.collect()
+
+    if n_train > 0 and 0.0 < float(recency_min_weight) < 1.0:
+        rec_w = compute_recency_weights(
+            [item[0] for item in train_meta],
+            recency_min_weight=recency_min_weight,
+        )
+        train_arrays["sample_weight"] *= rec_w
 
     _apply_skill_mask_clamp(train_tensors, skill_mask)
     train_ds = DotaDraftDataset.from_tensors(

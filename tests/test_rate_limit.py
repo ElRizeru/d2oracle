@@ -46,7 +46,7 @@ async def test_stratz_reads_remote_headers_and_throttles_near_zero() -> None:
         rps=6, rpm=130, rph=1350, rpd=14000, clock=clock, sleeper=clock.sleep
     )
 
-    limiter.update_from_headers(
+    await limiter.update_from_headers(
         {
             "x-ratelimit-remaining-second": "1",
             "x-ratelimit-remaining-minute": "140",
@@ -65,7 +65,7 @@ async def test_stratz_minute_soft_reserve_paces_requests() -> None:
     limiter = build_stratz_rate_limiter(
         rps=6, rpm=130, rph=1350, rpd=14000, clock=clock, sleeper=clock.sleep
     )
-    limiter.update_from_headers(
+    await limiter.update_from_headers(
         {
             "x-ratelimit-remaining-second": "7",
             "x-ratelimit-remaining-minute": "10",  # <= soft_reserve (20)
@@ -81,7 +81,7 @@ async def test_stratz_minute_soft_reserve_paces_requests() -> None:
 async def test_opendota_day_quota_near_zero_raises_exhausted() -> None:
     clock = FakeClock()
     limiter = build_opendota_rate_limiter(rpm=50, rpd=2800, clock=clock, sleeper=clock.sleep)
-    limiter.update_from_headers(
+    await limiter.update_from_headers(
         {
             "X-Rate-Limit-Remaining-Minute": "40",
             "X-Rate-Limit-Remaining-Day": "10",  # <= hard_stop_reserve (25)
@@ -95,7 +95,7 @@ async def test_opendota_day_quota_near_zero_raises_exhausted() -> None:
 async def test_http_429_cooldown_applies_retry_after() -> None:
     clock = FakeClock()
     limiter = build_stratz_rate_limiter(clock=clock, sleeper=clock.sleep)
-    wait = limiter.notify_rate_limited({"Retry-After": "12"})
+    wait = await limiter.notify_rate_limited({"Retry-After": "12"})
     assert wait == 12.0
     await limiter.acquire()
     assert clock.sleeps == [12.0]
@@ -105,7 +105,7 @@ async def test_stratz_compact_day_soft_reserve_does_not_throttle_early_when_rpd_
     clock = FakeClock()
     limiter = build_stratz_rate_limiter(rpd=9200, clock=clock, sleeper=clock.sleep)
     # With 5000 requests remaining today, compact soft_reserve (250) must NOT pace early.
-    limiter.update_from_headers(
+    await limiter.update_from_headers(
         {
             "x-ratelimit-remaining-second": "7",
             "x-ratelimit-remaining-minute": "140",
@@ -123,7 +123,7 @@ async def test_stratz_day_exhaustion_bounds_probe_ttl_and_clears_stale_remote() 
     limiter = build_stratz_rate_limiter(
         clock=clock, utc_clock=lambda: 1000.0, sleeper=clock.sleep
     )
-    limiter.update_from_headers(
+    await limiter.update_from_headers(
         {
             "x-ratelimit-remaining-second": "7",
             "x-ratelimit-remaining-minute": "140",
@@ -151,7 +151,7 @@ async def test_stratz_day_bucket_resets_at_utc_midnight_while_opendota_stays_sli
     )
     for _ in range(3):
         await stratz_rl.acquire()
-    stratz_rl.update_from_headers({"x-ratelimit-remaining-day": "2"})
+    await stratz_rl.update_from_headers({"x-ratelimit-remaining-day": "2"})
 
     # Next request same UTC day must raise QuotaExhaustedError (~3601s until 00:00 UTC)
     with pytest.raises(QuotaExhaustedError) as exc_info:
@@ -205,7 +205,7 @@ async def test_stratz_hour_soft_reserve_and_pace_cap() -> None:
         utc_clock=lambda: 1794870000.0,
         sleeper=clock.sleep,
     )
-    limiter.update_from_headers(
+    await limiter.update_from_headers(
         {
             "x-ratelimit-remaining-second": "7",
             "x-ratelimit-remaining-minute": "140",
@@ -217,7 +217,7 @@ async def test_stratz_hour_soft_reserve_and_pace_cap() -> None:
     assert clock.sleeps == []
 
     # Entering soft_reserve (<= 30) triggers gentle pacing capped at <= 2.0s
-    limiter.update_from_headers(
+    await limiter.update_from_headers(
         {
             "x-ratelimit-remaining-second": "7",
             "x-ratelimit-remaining-minute": "140",
@@ -229,7 +229,7 @@ async def test_stratz_hour_soft_reserve_and_pace_cap() -> None:
     assert len(clock.sleeps) == 1
     assert 0.0 < clock.sleeps[0] <= 2.05
 
-    limiter.update_from_headers(
+    await limiter.update_from_headers(
         {
             "x-ratelimit-remaining-second": "7",
             "x-ratelimit-remaining-minute": "140",
@@ -275,14 +275,14 @@ async def test_has_spare_capacity_tracks_local_remote_cooldown_and_utc_rollover(
     # Remote header ceiling constrains effective remaining even when local count is low
     od_hdr = build_opendota_rate_limiter(rpm=50, rpd=1000, clock=mono, sleeper=mono.sleep)
     od_hdr._utc_clock = utc  # type: ignore[attr-defined]
-    od_hdr.update_from_headers(
+    await od_hdr.update_from_headers(
         {"x-rate-limit-remaining-minute": "20", "x-rate-limit-remaining-day": "250"}
     )
     assert od_hdr.has_spare_capacity(min_day_remaining=400, min_minute_remaining=15) is False
     assert od_hdr.has_spare_capacity(min_day_remaining=100, min_minute_remaining=5) is True
 
     # Explicit 429 cooldown blocks all spare capacity until cooldown expires
-    od_hdr.notify_rate_limited(default_wait=10.0)
+    await od_hdr.notify_rate_limited(default_wait=10.0)
     assert od_hdr.has_spare_capacity(min_day_remaining=1, min_minute_remaining=1) is False
     mono.now += 11.0
     assert od_hdr.has_spare_capacity(min_day_remaining=100, min_minute_remaining=5) is True
@@ -296,3 +296,19 @@ async def test_has_spare_capacity_tracks_local_remote_cooldown_and_utc_rollover(
     assert stratz.has_spare_capacity(min_day_remaining=400) is False
     utc.now += 1700.0
     assert stratz.has_spare_capacity(min_day_remaining=400) is True
+
+
+async def test_opendota_compact_soft_reserve_does_not_throttle_early_when_rpd_lowered() -> None:
+    clock = FakeClock(initial=1000.0)
+    limiter = build_opendota_rate_limiter(rpm=50, rpd=1000, clock=clock, sleeper=clock.sleep)
+    assert limiter.buckets["day"].soft_reserve == 100
+    assert limiter.buckets["minute"].soft_reserve <= 10
+
+    await limiter.update_from_headers(
+        {
+            "X-Rate-Limit-Remaining-Minute": "40",
+            "X-Rate-Limit-Remaining-Day": "500",
+        }
+    )
+    await limiter.acquire()
+    assert clock.sleeps == []

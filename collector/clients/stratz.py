@@ -186,6 +186,11 @@ class StratzClient:
         if self._owns_client:
             await self._client.aclose()
 
+    def _redact_secrets(self, text: str) -> str:
+        if self._token:
+            return text.replace(self._token, "[REDACTED]")
+        return text
+
     def _headers(self) -> dict[str, str]:
         return {
             "Authorization": f"Bearer {self._token}",
@@ -218,25 +223,39 @@ class StratzClient:
                     headers=self._headers(),
                     timeout=30.0,
                 )
-                self.rate_limiter.update_from_headers(resp.headers)
+                await self.rate_limiter.update_from_headers(resp.headers)
 
                 if resp.status_code == 429:
-                    wait = self.rate_limiter.notify_rate_limited(resp.headers)
+                    wait = await self.rate_limiter.notify_rate_limited(resp.headers)
                     logger.warning("STRATZ returned 429; cooling down %.1fs", wait)
                     raise StratzTransientError("STRATZ HTTP 429")
                 if resp.status_code >= 500:
                     raise StratzTransientError(f"STRATZ HTTP {resp.status_code}")
                 if resp.status_code >= 400:
                     raise StratzGraphQLError(
-                        f"STRATZ HTTP {resp.status_code}: {resp.text[:300]}"
+                        self._redact_secrets(
+                            f"STRATZ HTTP {resp.status_code}: {resp.text[:300]}"
+                        )
                     )
 
-                body = resp.json()
+                try:
+                    body = resp.json()
+                except ValueError as exc:
+                    raise StratzTransientError(
+                        self._redact_secrets(f"STRATZ invalid JSON response: {exc}")
+                    ) from None
+
+                if not isinstance(body, dict):
+                    raise StratzTransientError(
+                        f"STRATZ returned non-object JSON payload ({type(body).__name__})"
+                    )
                 errors = body.get("errors")
                 data = body.get("data")
                 if errors and not (allow_partial_data and isinstance(data, dict)):
                     msg = "; ".join(str(e.get("message", e)) for e in errors)
-                    raise StratzGraphQLError(f"STRATZ GraphQL error: {msg}")
+                    raise StratzGraphQLError(
+                        self._redact_secrets(f"STRATZ GraphQL error: {msg}")
+                    )
                 if errors and allow_partial_data:
                     logger.warning("STRATZ partial GraphQL errors: %s", errors[0])
                 if not isinstance(data, dict):

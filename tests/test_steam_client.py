@@ -175,3 +175,35 @@ async def test_steam_redacts_api_key_on_errors_and_respects_day_cap(tmp_path: Pa
                 steam_mod.wait_exponential_jitter = orig_wait
             assert secret not in str(trans_exc.value)
             assert "[REDACTED]" in str(trans_exc.value)
+
+
+async def test_steam_seq_batch_preserves_partial_results_on_single_cluster_failure() -> None:
+    import collector.clients.steam as steam_mod
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        start = int(request.url.params["start_at_match_seq_num"])
+        if start == 1000:
+            return httpx.Response(
+                200,
+                json={"result": {"status": 1, "matches": [{"match_id": 9001, "match_seq_num": 1000}]}},
+            )
+        return httpx.Response(503, text="service unavailable")
+
+    orig_wait = steam_mod.wait_exponential_jitter
+    steam_mod.wait_exponential_jitter = lambda **kwargs: orig_wait(multiplier=0.001, max=0.001)
+    try:
+        with respx.mock:
+            respx.get(
+                f"{STEAM_API_BASE_URL}/IDOTA2Match_570/GetMatchHistoryBySequenceNum/v1/"
+            ).mock(side_effect=handler)
+            async with httpx.AsyncClient() as http_client:
+                steam = SteamClient(
+                    api_key="dummy_steam_key",
+                    rate_limiter=build_steam_rate_limiter(rps=20, rpm=600, rpd=90000),
+                    http_client=http_client,
+                )
+                out = await steam.get_matches_for_seq_nums({1000: 9001, 5000: 9002})
+    finally:
+        steam_mod.wait_exponential_jitter = orig_wait
+
+    assert list(out.keys()) == [9001]

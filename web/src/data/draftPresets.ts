@@ -12,6 +12,194 @@ export const ROLE_NAMES: Record<RolePosition, { full: string; short: string }> =
 
 export const VALID_MATCH_PACES: readonly MatchPaceOption[] = [0, 25, 35, 50];
 
+/**
+ * Typical Immortal-meta role pools used by `createRandomDraft` so generated
+ * drafts look like realistic Dota 2 lineups rather than 5 hard supports vs 5 carries.
+ */
+const ROLE_HERO_POOLS: Readonly<Record<RolePosition, ReadonlySet<string>>> = {
+  1: new Set([
+    "alchemist",
+    "antimage",
+    "bloodseeker",
+    "chaos_knight",
+    "clinkz",
+    "dragon_knight",
+    "drow_ranger",
+    "faceless_void",
+    "gyrocopter",
+    "juggernaut",
+    "kez",
+    "life_stealer",
+    "lina",
+    "lone_druid",
+    "luna",
+    "medusa",
+    "monkey_king",
+    "morphling",
+    "muerta",
+    "naga_siren",
+    "nevermore",
+    "phantom_assassin",
+    "phantom_lancer",
+    "razor",
+    "riki",
+    "skeleton_king",
+    "slark",
+    "sniper",
+    "spectre",
+    "sven",
+    "templar_assassin",
+    "terrorblade",
+    "troll_warlord",
+    "ursa",
+    "weaver",
+    "windrunner",
+  ]),
+  2: new Set([
+    "arc_warden",
+    "batrider",
+    "broodmother",
+    "death_prophet",
+    "dragon_knight",
+    "earth_spirit",
+    "ember_spirit",
+    "huskar",
+    "invoker",
+    "kez",
+    "kunkka",
+    "leshrac",
+    "lina",
+    "lone_druid",
+    "meepo",
+    "monkey_king",
+    "necrolyte",
+    "nevermore",
+    "obsidian_destroyer",
+    "pangolier",
+    "primal_beast",
+    "puck",
+    "pugna",
+    "queenofpain",
+    "razor",
+    "sniper",
+    "storm_spirit",
+    "templar_assassin",
+    "tiny",
+    "viper",
+    "visage",
+    "void_spirit",
+    "windrunner",
+    "zuus",
+  ]),
+  3: new Set([
+    "abaddon",
+    "abyssal_underlord",
+    "axe",
+    "beastmaster",
+    "brewmaster",
+    "bristleback",
+    "centaur",
+    "dark_seer",
+    "dawnbreaker",
+    "death_prophet",
+    "doom_bringer",
+    "dragon_knight",
+    "enigma",
+    "kunkka",
+    "largo",
+    "legion_commander",
+    "lycan",
+    "magnataur",
+    "mars",
+    "necrolyte",
+    "night_stalker",
+    "omniknight",
+    "pangolier",
+    "primal_beast",
+    "pudge",
+    "razor",
+    "sand_king",
+    "shredder",
+    "slardar",
+    "spirit_breaker",
+    "tidehunter",
+    "viper",
+    "visage",
+  ]),
+  4: new Set([
+    "batrider",
+    "bounty_hunter",
+    "dark_willow",
+    "earth_spirit",
+    "earthshaker",
+    "elder_titan",
+    "grimstroke",
+    "hoodwink",
+    "invoker",
+    "keeper_of_the_light",
+    "lion",
+    "marci",
+    "mirana",
+    "muerta",
+    "nyx_assassin",
+    "phoenix",
+    "pudge",
+    "pugna",
+    "rattletrap",
+    "ringmaster",
+    "rubick",
+    "shadow_demon",
+    "shadow_shaman",
+    "skywrath_mage",
+    "snapfire",
+    "spirit_breaker",
+    "techies",
+    "tiny",
+    "tusk",
+    "venomancer",
+    "weaver",
+    "windrunner",
+    "winter_wyvern",
+    "zuus",
+  ]),
+  5: new Set([
+    "abaddon",
+    "ancient_apparition",
+    "bane",
+    "chen",
+    "crystal_maiden",
+    "dazzle",
+    "disruptor",
+    "elder_titan",
+    "enchantress",
+    "furion",
+    "grimstroke",
+    "jakiro",
+    "lich",
+    "lion",
+    "ogre_magi",
+    "omniknight",
+    "oracle",
+    "phoenix",
+    "pugna",
+    "rattletrap",
+    "ringmaster",
+    "shadow_demon",
+    "shadow_shaman",
+    "silencer",
+    "snapfire",
+    "tinker",
+    "treant",
+    "undying",
+    "vengefulspirit",
+    "venomancer",
+    "warlock",
+    "winter_wyvern",
+    "wisp",
+    "witch_doctor",
+  ]),
+};
+
 export function createEmptyDraft(): DraftSlot[] {
   const slots: DraftSlot[] = [];
   for (let i = 0; i < 5; i++) {
@@ -64,29 +252,98 @@ export function swapSlotHeroes(
   });
 }
 
+/**
+ * Mirror Radiant (slots 0..4) and Dire (slots 5..9) while keeping each role position intact.
+ */
+export function swapSides(slots: readonly DraftSlot[]): DraftSlot[] {
+  if (slots.length !== 10) {
+    return [...slots];
+  }
+  const byIdx = new Map(slots.map((s) => [s.slotIdx, s]));
+  return slots.map((slot) => {
+    const mirrorIdx = slot.slotIdx < 5 ? slot.slotIdx + 5 : slot.slotIdx - 5;
+    const mirrorSlot = byIdx.get(mirrorIdx);
+    return {
+      ...slot,
+      heroId: mirrorSlot ? mirrorSlot.heroId : slot.heroId,
+    };
+  });
+}
+
+function pickRandomFromPool<T>(items: readonly T[]): T | undefined {
+  if (items.length === 0) return undefined;
+  return items[Math.floor(Math.random() * items.length)];
+}
+
 export function createRandomDraft(heroes: readonly HeroMeta[]): DraftSlot[] {
   const base = createEmptyDraft();
   if (heroes.length < 10) {
     return base;
   }
 
-  const pool = [...heroes];
-  for (let i = pool.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    const tmp = pool[i]!;
-    pool[i] = pool[j]!;
-    pool[j] = tmp;
-  }
+  const usedIds = new Set<number>();
 
-  return base.map((slot, i) => ({
-    ...slot,
-    heroId: pool[i]!.id,
-  }));
+  // Sample role-plausible heroes per position across both sides, falling back to any unused hero.
+  return base.map((slot) => {
+    const roleSet = ROLE_HERO_POOLS[slot.position];
+    const roleCandidates = heroes.filter(
+      (h) => !usedIds.has(h.id) && roleSet.has(h.short_name),
+    );
+    const fallbackCandidates =
+      roleCandidates.length > 0
+        ? roleCandidates
+        : heroes.filter((h) => !usedIds.has(h.id));
+    const chosen = pickRandomFromPool(fallbackCandidates);
+    if (!chosen) {
+      return slot;
+    }
+    usedIds.add(chosen.id);
+    return {
+      ...slot,
+      heroId: chosen.id,
+    };
+  });
+}
+
+/**
+ * Restrict optional `?model=` query param to relative paths or same-origin URLs
+ * so untrusted links cannot redirect model fetches to arbitrary external hosts.
+ */
+export function sanitizeModelUrlParam(
+  raw: string | null,
+  currentOrigin?: string,
+): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("//") || /^[a-z]+:/i.test(trimmed)) {
+    // Allow explicit http(s) ONLY if same-origin
+    if (/^https?:\/\//i.test(trimmed)) {
+      const origin =
+        currentOrigin ??
+        (typeof window !== "undefined" ? window.location.origin : undefined);
+      if (!origin) return null;
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.origin === origin) {
+          return parsed.toString().replace(/\/+$/, "");
+        }
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+  // Safe relative path (e.g., "./models", "models/v5", "/models")
+  if (trimmed.includes("\\") || trimmed.includes("\0")) {
+    return null;
+  }
+  return trimmed;
 }
 
 export function serializeDraftToSearch(
   slots: readonly DraftSlot[],
   matchPace: MatchPaceOption = 0,
+  modelParam?: string | null,
 ): string {
   const rad = slots.slice(0, 5).map((s) => (s.heroId ?? 0)).join(",");
   const dire = slots.slice(5, 10).map((s) => (s.heroId ?? 0)).join(",");
@@ -95,6 +352,9 @@ export function serializeDraftToSearch(
   params.set("d", dire);
   if (matchPace !== 0) {
     params.set("pace", String(matchPace));
+  }
+  if (modelParam) {
+    params.set("model", modelParam);
   }
   return `?${params.toString()}`;
 }

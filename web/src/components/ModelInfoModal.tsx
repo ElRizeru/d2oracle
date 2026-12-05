@@ -81,11 +81,6 @@ export function buildModelInfoViewData(
   const snapshotDate = formatUtcDate(summary?.dataset_snapshot_utc ?? vocab?.generated_at);
   const updatedSub = snapshotDate ? `Data through ${snapshotDate}` : "Active patch snapshot";
 
-  const bundleVal =
-    typeof summary?.bundle_size_mb === "number" && Number.isFinite(summary.bundle_size_mb)
-      ? `${summary.bundle_size_mb.toFixed(1)} MB`
-      : "Loaded";
-
   const overviewTiles: ModelInfoTile[] = [
     {
       label: "Matches Analyzed",
@@ -101,10 +96,6 @@ export function buildModelInfoViewData(
       label: "Model Updated",
       value: updatedVal,
       sub: updatedSub,
-    },
-    {
-      label: "Browser Footprint",
-      value: bundleVal,
     },
   ];
 
@@ -168,8 +159,8 @@ export function buildModelInfoViewData(
 
   const valCount = formatInt(summary?.val_matches);
   const validationCaption = valCount
-    ? `Measured on ${valCount} holdout matches`
-    : "Holdout match evaluation";
+    ? `Tested on ${valCount} recent matches`
+    : "Recent match evaluation";
 
   return {
     patchName,
@@ -237,7 +228,7 @@ export function ModelInfoModal({
         </div>
 
         <div className="model-info-dialog__body">
-          <section className="model-info-section" aria-label="Dataset and bundle overview">
+          <section className="model-info-section" aria-label="Patch data overview">
             <div className="detail-block__head">
               <h4 className="model-info__section-title">Dataset &amp; Coverage</h4>
             </div>
@@ -253,9 +244,9 @@ export function ModelInfoModal({
           </section>
 
           {view.accuracyTiles.length > 0 && (
-            <section className="model-info-section" aria-label="Validation accuracy">
+            <section className="model-info-section" aria-label="Match accuracy">
               <div className="detail-block__head">
-                <h4 className="model-info__section-title">Holdout Accuracy</h4>
+                <h4 className="model-info__section-title">Match Accuracy</h4>
                 <span className="detail-block__sub">{view.validationCaption}</span>
               </div>
               <div className="model-info-metrics">
@@ -273,7 +264,7 @@ export function ModelInfoModal({
           <div className="model-info-notes">
             <p className="model-info-note">
               Forecasts update automatically as you draft heroes, swap slots, or change{" "}
-              <strong>Expected Pace</strong>.
+              <strong>Match pace</strong>.
             </p>
             <p className="model-info-note">
               Built from Ranked &amp; League Captains Mode matches on the active patch.

@@ -6,6 +6,8 @@ import argparse
 import inspect
 import json
 import logging
+import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +38,8 @@ def load_model_from_checkpoint(
 
     vidx = VocabIndex(vocab)
     skill_mask = vidx.build_skill_mask()
-    model = D2OracleModel(spec, skill_mask)
+    skill_rank_caps = vidx.build_skill_rank_caps()
+    model = D2OracleModel(spec, skill_mask, skill_rank_caps=skill_rank_caps)
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()
     return model, spec, vocab
@@ -53,11 +56,24 @@ def _onnx_export_kwargs() -> dict[str, Any]:
     return kwargs
 
 
+def _quantize_onnx_dynamic_uint8(fp32_path: Path, out_path: Path) -> None:
+    """Apply ONNX Runtime dynamic QUInt8 quantization to MatMul/Gemm weights."""
+    from onnxruntime.quantization import QuantType, quantize_dynamic
+
+    quantize_dynamic(
+        model_input=str(fp32_path),
+        model_output=str(out_path),
+        weight_type=QuantType.QUInt8,
+        op_types_to_quantize=["MatMul", "Gemm"],
+    )
+
+
 def export_to_onnx(
     checkpoint_path: Path,
     output_dir: Path,
     *,
     vocab_path: Path | None = None,
+    quantize_int8: bool = False,
 ) -> dict[str, Path]:
     """Export d2oracle_encoder.onnx, d2oracle_item_decoder.onnx, model_config.json, and vocab.json."""
     vocab = (
@@ -104,43 +120,55 @@ def export_to_onnx(
         )
     }
 
-    torch.onnx.export(
-        model.encoder,
-        (dummy_hero, dummy_rad, dummy_pos, dummy_dur_override),
-        str(encoder_path),
-        input_names=["hero_idx", "is_radiant", "pos_idx", "duration_override"],
-        output_names=encoder_outputs,
-        dynamic_axes=dynamic_axes,
-        **export_kwargs,
-    )
-
-    # 2. Export autoregressive item decoder
     dummy_mem = torch.zeros((2, 10, spec.d_model), dtype=torch.float32)
     dummy_slot = torch.tensor([0, 5], dtype=torch.long)
     dummy_seq = torch.tensor([[1, 3, 4], [1, 3, 0]], dtype=torch.long)
 
-    torch.onnx.export(
-        model.item_decoder,
-        (dummy_mem, dummy_slot, dummy_seq),
-        str(decoder_path),
-        input_names=["slot_memory", "target_slot_idx", "item_seq"],
-        output_names=["next_item_logits", "next_item_minutes"],
-        dynamic_axes={
-            "slot_memory": {0: "batch"},
-            "target_slot_idx": {0: "batch"},
-            "item_seq": {0: "batch", 1: "seq_len"},
-            "next_item_logits": {0: "batch", 1: "seq_len"},
-            "next_item_minutes": {0: "batch", 1: "seq_len"},
-        },
-        **export_kwargs,
-    )
+    def _export_fp32(enc_dst: Path, dec_dst: Path) -> None:
+        torch.onnx.export(
+            model.encoder,
+            (dummy_hero, dummy_rad, dummy_pos, dummy_dur_override),
+            str(enc_dst),
+            input_names=["hero_idx", "is_radiant", "pos_idx", "duration_override"],
+            output_names=encoder_outputs,
+            dynamic_axes=dynamic_axes,
+            **export_kwargs,
+        )
+        torch.onnx.export(
+            model.item_decoder,
+            (dummy_mem, dummy_slot, dummy_seq),
+            str(dec_dst),
+            input_names=["slot_memory", "target_slot_idx", "item_seq"],
+            output_names=["next_item_logits", "next_item_minutes"],
+            dynamic_axes={
+                "slot_memory": {0: "batch"},
+                "target_slot_idx": {0: "batch"},
+                "item_seq": {0: "batch", 1: "seq_len"},
+                "next_item_logits": {0: "batch", 1: "seq_len"},
+                "next_item_minutes": {0: "batch", 1: "seq_len"},
+            },
+            **export_kwargs,
+        )
 
-    config_path.write_text(json.dumps(spec.to_dict(), indent=2), encoding="utf-8")
+    if quantize_int8:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_enc = Path(tmp_dir) / "d2oracle_encoder.fp32.onnx"
+            tmp_dec = Path(tmp_dir) / "d2oracle_item_decoder.fp32.onnx"
+            _export_fp32(tmp_enc, tmp_dec)
+            _quantize_onnx_dynamic_uint8(tmp_enc, encoder_path)
+            _quantize_onnx_dynamic_uint8(tmp_dec, decoder_path)
+    else:
+        _export_fp32(encoder_path, decoder_path)
+
+    out_spec = replace(spec, quantized_int8=bool(quantize_int8))
+    config_path.write_text(json.dumps(out_spec.to_dict(), indent=2), encoding="utf-8")
     out_vocab_path.write_text(
         json.dumps(vocab, ensure_ascii=False), encoding="utf-8"
     )
 
-    logger.info("Exported ONNX bundle to %s", output_dir)
+    logger.info(
+        "Exported ONNX bundle to %s (quantize_int8=%s)", output_dir, bool(quantize_int8)
+    )
     return {
         "encoder": encoder_path,
         "decoder": decoder_path,
@@ -154,13 +182,23 @@ def cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--checkpoint", type=Path, default=Path("checkpoints/best.pt"))
     parser.add_argument("--output-dir", type=Path, default=Path("exports"))
     parser.add_argument("--vocab", type=Path, default=None)
+    parser.add_argument(
+        "--quantize-int8",
+        action="store_true",
+        help="Apply dynamic QUInt8 quantization to exported ONNX weights.",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
-    export_to_onnx(args.checkpoint, args.output_dir, vocab_path=args.vocab)
+    export_to_onnx(
+        args.checkpoint,
+        args.output_dir,
+        vocab_path=args.vocab,
+        quantize_int8=args.quantize_int8,
+    )
     return 0
 
 

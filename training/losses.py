@@ -31,12 +31,91 @@ def _weighted_masked_mean(
     return torch.where(denom > 0, (values * weights).sum() / denom.clamp(min=1e-12), zero)
 
 
+def build_masked_item_target_distribution(
+    item_targets: torch.Tensor,
+    item_input_ids: torch.Tensor | None,
+    vocab_size: int,
+    label_smoothing: float,
+) -> torch.Tensor:
+    """Build [B, 10, T, V] item CE target distribution with smoothing strictly over valid unbought items.
+
+    - <PAD> (0) and <BOS> (1) ALWAYS receive 0.0 target probability mass.
+    - Already-bought items from the prefix item_input_ids receive 0.0 smoothing mass.
+    - <EOS> (2) targets remain unsmoothed (exact 1.0 on <EOS>) and item targets never leak mass to <EOS>.
+    """
+    v_size = int(vocab_size)
+    safe_targets = item_targets.clamp(min=0, max=max(0, v_size - 1))
+    one_hot = F.one_hot(safe_targets, num_classes=v_size).to(torch.float32)
+    eps = min(0.25, max(0.0, float(label_smoothing)))
+    valid_mask = (item_targets != PAD_ITEM_ID).to(torch.float32).unsqueeze(-1)
+    if eps <= 0.0 or v_size <= 3:
+        return one_hot * valid_mask
+
+    allowed = torch.zeros_like(one_hot)
+    allowed[..., 3:] = 1.0
+    if item_input_ids is not None:
+        in_oh = F.one_hot(
+            item_input_ids.clamp(min=0, max=v_size - 1), num_classes=v_size
+        ).to(torch.float32)
+        already_bought = (in_oh.cumsum(dim=2) > 0.5).to(torch.float32)
+        allowed = allowed * (1.0 - already_bought)
+
+    allowed_cnt = allowed.sum(dim=-1, keepdim=True)
+    can_smooth = (item_targets >= 3).unsqueeze(-1) & (allowed_cnt > 0.5)
+    uniform_allowed = allowed / allowed_cnt.clamp(min=1.0)
+    smooth_dist = (1.0 - eps) * one_hot + eps * uniform_allowed
+    return torch.where(can_smooth, smooth_dist, one_hot) * valid_mask
+
+
+def _infer_skill_rank_caps_from_logits(skill_logits: torch.Tensor) -> torch.Tensor:
+    """Fallback [B, 10, 18, C] rank caps inferred from masked skill_logits when not provided."""
+    bsz, n_slots, n_lvls, num_cls = skill_logits.shape
+    device = skill_logits.device
+    unmasked = skill_logits.detach() > -1000.0  # [B, 10, 18, C]
+    caps = torch.zeros((bsz, n_slots, n_lvls, num_cls), device=device, dtype=torch.float32)
+
+    basic_caps = torch.tensor(
+        [min(4, (lvl + 1) // 2) for lvl in range(1, n_lvls + 1)],
+        device=device,
+        dtype=torch.float32,
+    ).view(1, 1, n_lvls)
+    std_ult_caps = torch.tensor(
+        ([0] * 5 + [1] * 6 + [2] * 6 + [3])[:n_lvls], device=device, dtype=torch.float32
+    ).view(1, 1, n_lvls)
+    meepo_ult_caps = torch.tensor(
+        ([0] + [1] * 8 + [2] * 7 + [3] * 2)[:n_lvls], device=device, dtype=torch.float32
+    ).view(1, 1, n_lvls)
+    attr_caps = torch.tensor(
+        ([0] * 5 + [7] * 13)[:n_lvls], device=device, dtype=torch.float32
+    ).view(1, 1, n_lvls)
+
+    skill_cls_end = max(0, num_cls - 2)
+    for c in range(skill_cls_end):
+        m_c = unmasked[..., c]
+        is_basic = m_c[:, :, 0]
+        is_meepo_ult = (~m_c[:, :, 0]) & m_c[:, :, 1]
+        is_std_ult = (
+            (~m_c[:, :, :5].any(dim=2)) & m_c[:, :, 5]
+            if n_lvls > 5
+            else torch.zeros_like(is_basic)
+        )
+        c_cap = torch.where(is_basic.unsqueeze(-1), basic_caps, torch.zeros_like(basic_caps))
+        c_cap = torch.where(is_meepo_ult.unsqueeze(-1), meepo_ult_caps, c_cap)
+        c_cap = torch.where(is_std_ult.unsqueeze(-1), std_ult_caps, c_cap)
+        caps[..., c] = c_cap
+
+    if num_cls >= 2:
+        caps[..., num_cls - 1] = attr_caps
+    return caps
+
+
 def compute_multitask_loss_tensors(
     outputs: dict[str, torch.Tensor],
     batch: dict[str, torch.Tensor],
     cfg: TrainingConfig,
     *,
     stage_mode: str = "all",
+    skill_rank_caps: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute weighted multi-task loss and detached tensor scalars without CPU-GPU sync."""
     if stage_mode not in ("all", "stage1", "stage2"):
@@ -234,13 +313,22 @@ def compute_multitask_loss_tensors(
         item_targets = batch["item_target_ids"]
         valid_items = item_targets != PAD_ITEM_ID
         item_smooth = min(0.25, max(0.0, float(getattr(cfg, "item_label_smoothing", 0.0))))
-        item_ce = F.cross_entropy(
-            item_logits.reshape(-1, item_logits.shape[-1]),
-            item_targets.reshape(-1),
-            ignore_index=PAD_ITEM_ID,
-            label_smoothing=item_smooth,
-            reduction="none",
-        ).view(bsz, 10, item_targets.shape[2])
+        if item_smooth > 0.0:
+            item_target_dist = build_masked_item_target_distribution(
+                item_targets,
+                batch.get("item_input_ids"),
+                item_logits.shape[-1],
+                item_smooth,
+            )
+            item_log_probs = F.log_softmax(item_logits, dim=-1)
+            item_ce = -(item_target_dist * item_log_probs).sum(dim=-1)
+        else:
+            item_ce = F.cross_entropy(
+                item_logits.reshape(-1, item_logits.shape[-1]),
+                item_targets.reshape(-1),
+                ignore_index=PAD_ITEM_ID,
+                reduction="none",
+            ).view(bsz, 10, item_targets.shape[2])
         loss_item_ce = _weighted_masked_mean(item_ce, valid_items.to(torch.float32), build_weight)
 
         time_mask = batch["item_time_mask"].float()
@@ -289,16 +377,16 @@ def compute_multitask_loss_tensors(
             true_oh = F.one_hot(true_safe, num_classes=num_cls).to(torch.float32) * act_f
             true_cum = true_oh.cumsum(dim=2)
 
-            # Level-aware cap [1, 1, 18, 1] maxed with true_cum so hero/facet outliers (Invoker/Wyvern/etc.)
-            # never fight real targets while excess mass on >4-rank basic skills is cleanly penalized.
-            lvl_caps = torch.tensor(
-                [min(4, (lvl + 1) // 2) for lvl in range(1, 19)],
-                device=device,
-                dtype=torch.float32,
-            ).view(1, 1, 18, 1).expand(1, 1, 18, num_cls).clone()
-            if num_cls >= 2:
-                # Attribute Bonus (last class) can reach up to 7 ranks in levels 6..18
-                lvl_caps[..., -1] = 7.0
+            # Exact per-hero, per-level, per-class rank caps (basic, standard/Meepo ult, attr)
+            # maxed with true_cum so facet/hero outliers never fight observed ground truth.
+            raw_caps = outputs.get("skill_rank_caps")
+            if raw_caps is not None:
+                lvl_caps = raw_caps.to(device=device, dtype=torch.float32)
+            elif skill_rank_caps is not None:
+                caps_t = skill_rank_caps.to(device=device, dtype=torch.float32)
+                lvl_caps = caps_t[batch["hero_idx"]] if caps_t.ndim == 3 else caps_t
+            else:
+                lvl_caps = _infer_skill_rank_caps_from_logits(skill_logits)
             eff_cap = torch.maximum(lvl_caps, true_cum)
             rank_excess = F.relu(pred_cum - eff_cap).pow(2).sum(dim=-1)  # [B, 10, 18]
             loss_skill_rank = _weighted_masked_mean(
@@ -353,9 +441,12 @@ def compute_multitask_loss(
     cfg: TrainingConfig,
     *,
     stage_mode: str = "all",
+    skill_rank_caps: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute normalized weighted multi-task training loss across Stage-1 and Stage-2 heads."""
-    total, t_scalars = compute_multitask_loss_tensors(outputs, batch, cfg, stage_mode=stage_mode)
+    total, t_scalars = compute_multitask_loss_tensors(
+        outputs, batch, cfg, stage_mode=stage_mode, skill_rank_caps=skill_rank_caps
+    )
     stacked = torch.stack(list(t_scalars.values())).cpu().tolist()
     scalars = dict(zip(t_scalars.keys(), (float(x) for x in stacked), strict=True))
     return total, scalars

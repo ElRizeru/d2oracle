@@ -21,6 +21,9 @@ from torch.utils.data import DataLoader
 
 from training.config import ModelSpec, TrainingConfig
 from training.dataset import (
+    BOS_ITEM_ID,
+    EOS_ITEM_ID,
+    IGNORE_INDEX,
     STAGE1_BATCH_KEYS,
     DotaDraftDataset,
     TensorBatchLoader,
@@ -71,6 +74,7 @@ def build_model_spec(vidx: VocabIndex, cfg: TrainingConfig) -> ModelSpec:
         use_stage2_block=cfg.use_stage2_block,
         eos_logit_penalty=cfg.eos_logit_penalty,
         eos_stop_prob=cfg.eos_stop_prob,
+        quantized_int8=cfg.quantize_int8,
     )
 
 
@@ -148,12 +152,15 @@ def _compute_val_selection_score(metrics: dict[str, float]) -> float:
 
 def compute_stage1_val_score(metrics: dict[str, float]) -> float:
     """Validation selection score for Phase-1 Stage-1 backbone & outcome heads."""
-    return float(
-        2.0 * metrics.get("loss_win", 0.0)
-        + 1.5 * metrics.get("loss_duration", 0.0)
+    score = (
+        3.5 * metrics.get("loss_win", 0.0)
+        + 1.0 * metrics.get("loss_duration", 0.0)
         + 0.8 * metrics.get("loss_lanes", 0.0)
-        + 0.4 * metrics.get("loss_lead10", 0.0)
+        + 0.35 * metrics.get("loss_lead10", 0.0)
     )
+    if "win_auc" in metrics:
+        score += 1.5 * (1.0 - float(metrics["win_auc"]))
+    return float(score)
 
 
 def compute_stage2_val_score(metrics: dict[str, float]) -> float:
@@ -203,6 +210,85 @@ def _optimizer_step(
     return optimizer_stepped
 
 
+_SLOT_SWAP_KEYS: tuple[str, ...] = (
+    "hero_idx",
+    "pos_idx",
+    "combat_rates",
+    "combat_rate_mask",
+    "econ_kda_targets",
+    "econ_kda_mask",
+    "item_input_ids",
+    "item_target_ids",
+    "item_target_minutes",
+    "item_time_mask",
+    "skill_targets",
+    "talent_targets",
+)
+
+
+def mirror_batch_radiant_dire(
+    batch: dict[str, torch.Tensor],
+    flip_mask: torch.Tensor | None = None,
+) -> dict[str, torch.Tensor]:
+    """Mirror Radiant <-> Dire teams and all side-relative targets on selected samples."""
+    bsz = batch["hero_idx"].shape[0]
+    device = batch["hero_idx"].device
+    if flip_mask is None:
+        flip_mask = torch.rand((bsz,), device=device) < 0.5
+    else:
+        flip_mask = flip_mask.to(device=device, dtype=torch.bool)
+    if not bool(flip_mask.any().item()):
+        return batch
+
+    out = dict(batch)
+    f1 = flip_mask  # [B]
+
+    def _expand_mask(t: torch.Tensor) -> torch.Tensor:
+        m = f1
+        while m.ndim < t.ndim:
+            m = m.unsqueeze(-1)
+        return m
+
+    for key in _SLOT_SWAP_KEYS:
+        if key in out:
+            t = out[key]
+            swapped = torch.cat([t[:, 5:], t[:, :5]], dim=1)
+            out[key] = torch.where(_expand_mask(t), swapped, t)
+
+    if "is_radiant" in out:
+        t = out["is_radiant"]
+        swapped = 1 - torch.cat([t[:, 5:], t[:, :5]], dim=1)
+        out["is_radiant"] = torch.where(_expand_mask(t), swapped, t)
+
+    if "radiant_win" in out:
+        t = out["radiant_win"]
+        out["radiant_win"] = torch.where(f1, 1.0 - t, t)
+
+    if "lane_targets" in out:
+        t = out["lane_targets"]
+        swapped = t[:, [2, 1, 0]]
+        flipped = torch.where(swapped != IGNORE_INDEX, 2 - swapped, swapped)
+        out["lane_targets"] = torch.where(_expand_mask(t), flipped, t)
+
+    if "lane5_targets" in out:
+        t = out["lane5_targets"]
+        swapped = t[:, [2, 1, 0]]
+        flipped = torch.where(swapped != IGNORE_INDEX, 4 - swapped, swapped)
+        out["lane5_targets"] = torch.where(_expand_mask(t), flipped, t)
+
+    if "lead10_targets" in out:
+        t = out["lead10_targets"]
+        out["lead10_targets"] = torch.where(_expand_mask(t), -t, t)
+
+    for key in ("combat_shares", "combat_share_mask"):
+        if key in out:
+            t = out[key]
+            swapped = t[:, [1, 0]]
+            out[key] = torch.where(_expand_mask(t), swapped, t)
+
+    return out
+
+
 def _run_epoch(
     model: D2OracleModel,
     loader: TensorBatchLoader | DataLoader[dict[str, torch.Tensor]],
@@ -233,6 +319,8 @@ def _run_epoch(
             k: (v if v.device == device else v.to(device, non_blocking=True))
             for k, v in raw_batch.items()
         }
+        if is_train and stage_mode == "stage2" and cfg.mirror_augment_stage2:
+            batch = mirror_batch_radiant_dire(batch)
         if is_train:
             optimizer.zero_grad(set_to_none=True)
 
@@ -262,7 +350,11 @@ def _run_epoch(
                     outputs, batch, cfg, stage_mode=stage_mode
                 )
                 if is_train and stage_mode in ("stage1", "all") and cfg.fm_l2_weight > 0.0:
-                    loss = loss + float(cfg.fm_l2_weight) * model.encoder.fm_l2()
+                    loss = loss + float(cfg.fm_l2_weight) * model.encoder.fm_l2(
+                        batch["hero_idx"],
+                        batch["pos_idx"],
+                        pair_l2_scale=cfg.fm_pair_l2_scale,
+                    )
 
             if is_train:
                 _optimizer_step(
@@ -403,10 +495,10 @@ def resolve_adaptive_training_schedule(
     steps_per_ep = max(1, (num_train + bs - 1) // bs)
 
     target_s2_steps = max(500, int(cfg.target_stage2_steps))
-    s2_epochs = min(24, max(12, round(target_s2_steps / steps_per_ep)))
+    s2_epochs = min(28, max(12, round(target_s2_steps / steps_per_ep)))
 
     if cfg.two_phase:
-        s1_epochs = min(8, max(5, round(1800 / steps_per_ep)))
+        s1_epochs = min(10, max(8, round(4500 / steps_per_ep)))
         total_epochs = s1_epochs + s2_epochs
     else:
         s1_epochs = cfg.stage1_epochs
@@ -549,6 +641,126 @@ def fit_win_temperature(
     return float(model.encoder.win_temperature.item())
 
 
+@torch.no_grad()
+def tune_eos_stop_prob_by_pos(
+    model: D2OracleModel,
+    val_ds: DotaDraftDataset,
+    device: torch.device,
+    *,
+    max_item_len: int,
+    eos_penalty: float = 0.0,
+    fallback_prob: float = 0.22,
+    max_matches: int = 512,
+    batch_size: int = 128,
+    candidates: Sequence[float] = (
+        0.06,
+        0.10,
+        0.14,
+        0.18,
+        0.22,
+        0.26,
+        0.30,
+        0.36,
+        0.42,
+        0.50,
+        0.58,
+        0.66,
+    ),
+) -> tuple[list[float], float]:
+    """Tune per-position eos_stop_prob [P1..P5] on val_ds to match true avg item lengths."""
+    n_val = len(val_ds)
+    if n_val == 0:
+        default_vec = [round(float(fallback_prob), 3)] * 5
+        return default_vec, round(float(fallback_prob), 3)
+
+    model.eval()
+    n_eval = min(n_val, int(max_matches))
+    if n_val > n_eval:
+        indices = np.linspace(0, n_val - 1, n_eval, dtype=np.int64)
+    else:
+        indices = np.arange(n_val, dtype=np.int64)
+
+    mem_batches: list[torch.Tensor] = []
+    pos_batches: list[np.ndarray] = []
+    true_lens_by_pos: list[list[int]] = [[] for _ in range(5)]
+
+    for start in range(0, len(indices), batch_size):
+        idx_t = torch.from_numpy(indices[start : start + batch_size]).long()
+        b = val_ds.get_batch(idx_t, keys=("hero_idx", "is_radiant", "pos_idx", "item_target_ids"))
+        h = b["hero_idx"].to(device)
+        r = b["is_radiant"].to(device)
+        p = b["pos_idx"].to(device)
+        dur0 = torch.zeros((h.shape[0],), device=device, dtype=torch.float32)
+        enc = model.encoder.forward_with_logits(h, r, p, dur0)
+        mem_batches.append(enc["slot_memory"].detach())
+
+        p_np = b["pos_idx"].numpy()
+        pos_batches.append(p_np)
+        t_items = b["item_target_ids"].numpy()
+        for bi in range(t_items.shape[0]):
+            for si in range(10):
+                pos_i = int(p_np[bi, si])
+                if 0 <= pos_i < 5:
+                    true_lens_by_pos[pos_i].append(int((t_items[bi, si] >= 3).sum()))
+
+    true_avg = [
+        float(np.mean(true_lens_by_pos[p])) if true_lens_by_pos[p] else 0.0 for p in range(5)
+    ]
+    max_steps = max(1, int(max_item_len) - 1)
+
+    best_err = [float("inf")] * 5
+    best_prob = [float(fallback_prob)] * 5
+    best_pred_avg = [0.0] * 5
+
+    for cand in candidates:
+        cand_f = float(cand)
+        pred_lens: list[list[int]] = [[] for _ in range(5)]
+        for mem_b, p_np in zip(mem_batches, pos_batches, strict=True):
+            dec_ids, _ = model.decode_items_greedy(
+                mem_b,
+                max_steps=max_steps,
+                bos_id=BOS_ITEM_ID,
+                eos_id=EOS_ITEM_ID,
+                eos_penalty=eos_penalty,
+                eos_stop_prob=cand_f,
+            )
+            dec_np = dec_ids.cpu().numpy()
+            for bi in range(dec_np.shape[0]):
+                for si in range(10):
+                    pos_i = int(p_np[bi, si])
+                    if not (0 <= pos_i < 5):
+                        continue
+                    cnt = 0
+                    for tok in dec_np[bi, si]:
+                        ti = int(tok)
+                        if ti == EOS_ITEM_ID:
+                            break
+                        if ti >= 3:
+                            cnt += 1
+                    pred_lens[pos_i].append(cnt)
+
+        for p_i in range(5):
+            if not pred_lens[p_i]:
+                continue
+            avg_p = float(np.mean(pred_lens[p_i]))
+            err = abs(avg_p - true_avg[p_i]) + 1e-4 * abs(cand_f - float(fallback_prob))
+            if err < best_err[p_i]:
+                best_err[p_i] = err
+                best_prob[p_i] = cand_f
+                best_pred_avg[p_i] = avg_p
+
+    tuned_vec = [round(x, 3) for x in best_prob]
+    tuned_scalar = round(float(np.mean(tuned_vec)), 3)
+    logger.info(
+        "Tuned per-position eos_stop_prob_by_pos=%s (scalar=%.3f) | pred_len=%s vs true_len=%s",
+        tuned_vec,
+        tuned_scalar,
+        [round(x, 2) for x in best_pred_avg],
+        [round(x, 2) for x in true_avg],
+    )
+    return tuned_vec, tuned_scalar
+
+
 def _load_resume_checkpoint(
     last_path: Path,
     model: D2OracleModel,
@@ -682,7 +894,8 @@ def train_from_datasets(
     vidx = vidx or VocabIndex(vocab)
     spec = build_model_spec(vidx, cfg)
     skill_mask = vidx.build_skill_mask()
-    model = D2OracleModel(spec, skill_mask).to(device)
+    skill_rank_caps = vidx.build_skill_rank_caps()
+    model = D2OracleModel(spec, skill_mask, skill_rank_caps=skill_rank_caps).to(device)
     amp_cuda = cfg.use_amp and device.type == "cuda"
 
     cfg.checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -1219,6 +1432,25 @@ def train_from_datasets(
         best_stage1_epoch = int(s1_ckpt.get("epoch", 0)) or None
         best_stage1_metrics = dict(s1_ckpt.get("metrics") or {}) or None
 
+    if cfg.tune_eos_by_pos and has_val and val_ds is not None and best_path.exists():
+        b_ckpt = torch.load(best_path, map_location="cpu", weights_only=False)
+        model.load_state_dict(b_ckpt["model_state_dict"], strict=True)
+        tuned_by_pos, tuned_scalar = tune_eos_stop_prob_by_pos(
+            model,
+            val_ds,
+            device,
+            max_item_len=spec.max_item_len,
+            eos_penalty=spec.eos_logit_penalty,
+            fallback_prob=spec.eos_stop_prob,
+        )
+        spec.eos_stop_prob_by_pos = tuned_by_pos
+        spec.eos_stop_prob = tuned_scalar
+        b_ckpt["spec"] = spec.to_dict()
+        torch.save(b_ckpt, best_path)
+        (cfg.checkpoint_dir / "model_config.json").write_text(
+            json.dumps(spec.to_dict(), indent=2), encoding="utf-8"
+        )
+
     result: dict[str, Any] = {
         "best_checkpoint": best_path,
         "last_checkpoint": last_path,
@@ -1258,6 +1490,7 @@ def train_from_rows(
         vidx,
         max_item_len=cfg.max_item_len,
         pro_sample_weight=cfg.pro_sample_weight,
+        recency_min_weight=cfg.recency_min_weight,
         zero_talent_tiers=zero_talent_tiers,
     )
     val_ds = (
@@ -1266,6 +1499,7 @@ def train_from_rows(
             vidx,
             max_item_len=cfg.max_item_len,
             pro_sample_weight=1.0,
+            recency_min_weight=1.0,
             zero_talent_tiers=zero_talent_tiers,
         )
         if val_rows
@@ -1293,6 +1527,7 @@ def train_from_shards(
         seed=cfg.seed,
         max_item_len=cfg.max_item_len,
         pro_sample_weight=cfg.pro_sample_weight,
+        recency_min_weight=cfg.recency_min_weight,
         pro_val_min_count=cfg.pro_val_min_count,
     )
     ds_sec = round(time.monotonic() - t_ds, 2)

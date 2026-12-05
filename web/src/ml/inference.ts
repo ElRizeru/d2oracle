@@ -5,6 +5,7 @@ import type {
   DraftSlot,
   HeroMeta,
   HeroPrediction,
+  HeroSuggestion,
   MatchPaceOption,
   ModelConfigJson,
   VocabJson,
@@ -25,37 +26,167 @@ import {
 import { configureOrtEnvironment, normalizeModelBaseUrl } from "./ortSetup";
 
 export const EXPECTED_MODEL_SCHEMA_VERSION = 2;
-export const EXPECTED_ENCODER_ARCH_VERSION = 4;
-export const SUPPORTED_ENCODER_ARCH_VERSIONS = new Set<number>([3, 4]);
+export const EXPECTED_ENCODER_ARCH_VERSION = 5;
+export const SUPPORTED_ENCODER_ARCH_VERSIONS = new Set<number>([3, 4, 5]);
 export const EXPECTED_PARQUET_SCHEMA_VERSION = 2;
 export const EXPECTED_VOCAB_SCHEMA_VERSION = 2;
 
-export interface LoadedOracleBundle {
+const MODEL_CACHE_NAME = "d2oracle-models-v1";
+
+export interface LoadedOracleMetadata {
   baseUrl: string;
   vocab: VocabJson;
   modelConfig: ModelConfigJson;
-  encoderSession: ort.InferenceSession;
-  decoderSession: ort.InferenceSession;
   heroesList: HeroMeta[];
+  cacheVersionKey: string;
 }
 
-const bundleCache = new Map<string, LoadedOracleBundle>();
+export interface LoadedOracleBundle extends LoadedOracleMetadata {
+  encoderSession: ort.InferenceSession;
+  decoderSession: ort.InferenceSession;
+}
 
-async function fetchJsonChecked<T>(url: string, label: string): Promise<T> {
-  const res = await fetch(url);
+const metadataCache = new Map<string, LoadedOracleMetadata>();
+const inFlightMetadata = new Map<string, Promise<LoadedOracleMetadata>>();
+
+const bundleCache = new Map<string, LoadedOracleBundle>();
+const inFlightBundles = new Map<string, Promise<LoadedOracleBundle>>();
+
+function makeCacheVersionKey(modelConfig: ModelConfigJson): string {
+  const trainedAt = modelConfig.model_summary?.trained_at_utc ?? "0";
+  return `${modelConfig.game_version_id}_${trainedAt}`;
+}
+
+function makeVersionedCacheUrl(assetUrl: string, versionKey: string): string {
+  const sep = assetUrl.includes("?") ? "&" : "?";
+  return `${assetUrl}${sep}v=${encodeURIComponent(versionKey)}`;
+}
+
+async function openModelCache(): Promise<Cache | null> {
+  if (typeof caches === "undefined" || !caches?.open) {
+    return null;
+  }
+  try {
+    return await caches.open(MODEL_CACHE_NAME);
+  } catch {
+    return null;
+  }
+}
+
+async function evictStaleCacheEntries(
+  cache: Cache,
+  assetUrl: string,
+  activeCacheUrl: string,
+): Promise<void> {
+  try {
+    const keys = await cache.keys();
+    const prefix = `${assetUrl}?v=`;
+    await Promise.all(
+      keys
+        .filter((req) => req.url.startsWith(prefix) && req.url !== activeCacheUrl)
+        .map((req) => cache.delete(req)),
+    );
+  } catch {
+    // Non-fatal cache housekeeping failure.
+  }
+}
+
+async function fetchJsonChecked<T>(
+  url: string,
+  label: string,
+  init?: RequestInit,
+): Promise<T> {
+  const res = await fetch(url, init);
   if (!res.ok) {
     throw new Error(`Failed to fetch ${label} (${res.status} ${res.statusText}) at ${url}`);
   }
   return (await res.json()) as T;
 }
 
-async function fetchBinaryChecked(url: string, label: string): Promise<Uint8Array> {
-  const res = await fetch(url);
+async function fetchJsonCached<T>(
+  url: string,
+  label: string,
+  versionKey: string,
+  forceReload: boolean,
+): Promise<T> {
+  const cache = await openModelCache();
+  const cacheUrl = makeVersionedCacheUrl(url, versionKey);
+
+  if (cache && !forceReload) {
+    try {
+      const hit = await cache.match(cacheUrl);
+      if (hit && hit.ok) {
+        return (await hit.json()) as T;
+      }
+    } catch {
+      // Fall through to network fetch.
+    }
+  }
+
+  const res = await fetch(url, forceReload ? { cache: "no-cache" } : undefined);
   if (!res.ok) {
     throw new Error(`Failed to fetch ${label} (${res.status} ${res.statusText}) at ${url}`);
   }
+  if (cache) {
+    try {
+      await cache.put(cacheUrl, res.clone());
+      void evictStaleCacheEntries(cache, url, cacheUrl);
+    } catch {
+      // Quota or opaque response errors are non-fatal.
+    }
+  }
+  return (await res.json()) as T;
+}
+
+async function fetchBinaryCached(
+  url: string,
+  label: string,
+  versionKey: string,
+  forceReload: boolean,
+): Promise<Uint8Array> {
+  const cache = await openModelCache();
+  const cacheUrl = makeVersionedCacheUrl(url, versionKey);
+
+  if (cache && !forceReload) {
+    try {
+      const hit = await cache.match(cacheUrl);
+      if (hit && hit.ok) {
+        const buf = await hit.arrayBuffer();
+        return new Uint8Array(buf);
+      }
+    } catch {
+      // Fall through to network fetch.
+    }
+  }
+
+  const res = await fetch(url, forceReload ? { cache: "no-cache" } : undefined);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch ${label} (${res.status} ${res.statusText}) at ${url}`);
+  }
+  if (cache) {
+    try {
+      await cache.put(cacheUrl, res.clone());
+      void evictStaleCacheEntries(cache, url, cacheUrl);
+    } catch {
+      // Quota or opaque response errors are non-fatal.
+    }
+  }
   const buf = await res.arrayBuffer();
   return new Uint8Array(buf);
+}
+
+function releaseSessionsSafely(bundle: LoadedOracleBundle | undefined): void {
+  if (!bundle) return;
+  try {
+    void bundle.encoderSession.release?.().catch(() => {});
+  } catch {
+    // Ignore session release errors.
+  }
+  try {
+    void bundle.decoderSession.release?.().catch(() => {});
+  } catch {
+    // Ignore session release errors.
+  }
 }
 
 export function validateBundleMetadata(
@@ -80,7 +211,7 @@ export function validateBundleMetadata(
     !SUPPORTED_ENCODER_ARCH_VERSIONS.has(modelConfig.encoder_arch_version)
   ) {
     throw new Error(
-      `Incompatible encoder architecture version (${String(modelConfig.encoder_arch_version)}); expected v3 or v${EXPECTED_ENCODER_ARCH_VERSION}. Reload with updated v2 patch bundle files.`,
+      `Incompatible encoder architecture version (${String(modelConfig.encoder_arch_version)}); expected v3, v4, or v${EXPECTED_ENCODER_ARCH_VERSION}. Reload with updated v2 patch bundle files.`,
     );
   }
   if (modelConfig.parquet_schema_version !== EXPECTED_PARQUET_SCHEMA_VERSION) {
@@ -109,11 +240,136 @@ export function validateBundleMetadata(
   }
 }
 
+export async function loadOracleMetadata(
+  rawBaseUrl: string = "./models",
+  forceReload: boolean = false,
+): Promise<LoadedOracleMetadata> {
+  const baseUrl = normalizeModelBaseUrl(rawBaseUrl);
+
+  if (!forceReload) {
+    const cached = metadataCache.get(baseUrl);
+    if (cached) {
+      return cached;
+    }
+    const existing = inFlightMetadata.get(baseUrl);
+    if (existing) {
+      return existing;
+    }
+  }
+
+  const task = (async (): Promise<LoadedOracleMetadata> => {
+    const modelConfig = await fetchJsonChecked<ModelConfigJson>(
+      `${baseUrl}/model_config.json`,
+      "model_config.json",
+      { cache: "no-cache" },
+    );
+    const cacheVersionKey = makeCacheVersionKey(modelConfig);
+    const vocab = await fetchJsonCached<VocabJson>(
+      `${baseUrl}/vocab.json`,
+      "vocab.json",
+      cacheVersionKey,
+      forceReload,
+    );
+
+    validateBundleMetadata(vocab, modelConfig);
+
+    const heroesList = Object.values(vocab.heroes.by_id).sort((a, b) =>
+      a.display_name.localeCompare(b.display_name),
+    );
+
+    const meta: LoadedOracleMetadata = {
+      baseUrl,
+      vocab,
+      modelConfig,
+      heroesList,
+      cacheVersionKey,
+    };
+    metadataCache.set(baseUrl, meta);
+    return meta;
+  })();
+
+  inFlightMetadata.set(baseUrl, task);
+  try {
+    return await task;
+  } finally {
+    if (inFlightMetadata.get(baseUrl) === task) {
+      inFlightMetadata.delete(baseUrl);
+    }
+  }
+}
+
+export async function loadOracleSessions(
+  meta: LoadedOracleMetadata,
+  forceReload: boolean = false,
+): Promise<LoadedOracleBundle> {
+  configureOrtEnvironment(ort);
+  const { baseUrl, cacheVersionKey } = meta;
+
+  if (!forceReload) {
+    const cached = bundleCache.get(baseUrl);
+    if (cached && cached.cacheVersionKey === cacheVersionKey) {
+      return cached;
+    }
+    const existing = inFlightBundles.get(baseUrl);
+    if (existing) {
+      return existing;
+    }
+  }
+
+  const task = (async (): Promise<LoadedOracleBundle> => {
+    const [encoderBytes, decoderBytes] = await Promise.all([
+      fetchBinaryCached(
+        `${baseUrl}/d2oracle_encoder.onnx`,
+        "d2oracle_encoder.onnx",
+        cacheVersionKey,
+        forceReload,
+      ),
+      fetchBinaryCached(
+        `${baseUrl}/d2oracle_item_decoder.onnx`,
+        "d2oracle_item_decoder.onnx",
+        cacheVersionKey,
+        forceReload,
+      ),
+    ]);
+
+    const sessionOptions: ort.InferenceSession.SessionOptions = {
+      executionProviders: ["wasm"],
+      graphOptimizationLevel: "all",
+    };
+
+    const [encoderSession, decoderSession] = await Promise.all([
+      ort.InferenceSession.create(encoderBytes, sessionOptions),
+      ort.InferenceSession.create(decoderBytes, sessionOptions),
+    ]);
+
+    const prevBundle = bundleCache.get(baseUrl);
+    const bundle: LoadedOracleBundle = {
+      ...meta,
+      encoderSession,
+      decoderSession,
+    };
+    bundleCache.set(baseUrl, bundle);
+
+    if (prevBundle && prevBundle !== bundle) {
+      releaseSessionsSafely(prevBundle);
+    }
+    return bundle;
+  })();
+
+  inFlightBundles.set(baseUrl, task);
+  try {
+    return await task;
+  } finally {
+    if (inFlightBundles.get(baseUrl) === task) {
+      inFlightBundles.delete(baseUrl);
+    }
+  }
+}
+
 export async function loadOracleBundle(
   rawBaseUrl: string = "./models",
   forceReload: boolean = false,
 ): Promise<LoadedOracleBundle> {
-  configureOrtEnvironment(ort);
   const baseUrl = normalizeModelBaseUrl(rawBaseUrl);
 
   if (!forceReload) {
@@ -121,41 +377,14 @@ export async function loadOracleBundle(
     if (cached) {
       return cached;
     }
+    const existing = inFlightBundles.get(baseUrl);
+    if (existing) {
+      return existing;
+    }
   }
 
-  const [vocab, modelConfig, encoderBytes, decoderBytes] = await Promise.all([
-    fetchJsonChecked<VocabJson>(`${baseUrl}/vocab.json`, "vocab.json"),
-    fetchJsonChecked<ModelConfigJson>(`${baseUrl}/model_config.json`, "model_config.json"),
-    fetchBinaryChecked(`${baseUrl}/d2oracle_encoder.onnx`, "d2oracle_encoder.onnx"),
-    fetchBinaryChecked(`${baseUrl}/d2oracle_item_decoder.onnx`, "d2oracle_item_decoder.onnx"),
-  ]);
-
-  validateBundleMetadata(vocab, modelConfig);
-
-  const sessionOptions: ort.InferenceSession.SessionOptions = {
-    executionProviders: ["wasm"],
-    graphOptimizationLevel: "all",
-  };
-
-  const [encoderSession, decoderSession] = await Promise.all([
-    ort.InferenceSession.create(encoderBytes, sessionOptions),
-    ort.InferenceSession.create(decoderBytes, sessionOptions),
-  ]);
-
-  const heroesList = Object.values(vocab.heroes.by_id).sort((a, b) =>
-    a.display_name.localeCompare(b.display_name),
-  );
-
-  const bundle: LoadedOracleBundle = {
-    baseUrl,
-    vocab,
-    modelConfig,
-    encoderSession,
-    decoderSession,
-    heroesList,
-  };
-  bundleCache.set(baseUrl, bundle);
-  return bundle;
+  const meta = await loadOracleMetadata(baseUrl, forceReload);
+  return loadOracleSessions(meta, forceReload);
 }
 
 export async function predictDraft(
@@ -261,7 +490,11 @@ export async function predictDraft(
 
   const maxSteps = Math.max(1, bundle.modelConfig.max_item_len - 1);
   const eosPenalty = bundle.modelConfig.eos_logit_penalty ?? 0;
-  const eosStopProb = bundle.modelConfig.eos_stop_prob ?? 0.25;
+  const eosStopProb: number | readonly number[] =
+    Array.isArray(bundle.modelConfig.eos_stop_prob_by_pos) &&
+    bundle.modelConfig.eos_stop_prob_by_pos.length >= 5
+      ? bundle.modelConfig.eos_stop_prob_by_pos
+      : (bundle.modelConfig.eos_stop_prob ?? 0.25);
   const maxMinute = matchPace > 0 ? matchPace : null;
   const decodedItemsPerSlot = await decodeItemsGreedy(
     decoderRunner,
@@ -276,8 +509,12 @@ export async function predictDraft(
     eosStopProb,
   );
 
-  const durP50 = Math.max(15, sanitizeFinite(durArr[1], 35));
-  const durP25 = Math.max(15, Math.min(durP50, sanitizeFinite(durArr[0], 28)));
+  const minDur = Math.max(
+    5,
+    sanitizeFinite(bundle.modelConfig.target_scales.min_match_duration_min, 15),
+  );
+  const durP50 = Math.max(minDur, sanitizeFinite(durArr[1], 35));
+  const durP25 = Math.max(minDur, Math.min(durP50, sanitizeFinite(durArr[0], 28)));
   const durP75 = Math.max(durP50, sanitizeFinite(durArr[2], 42));
   const effectiveDurationMinutes = matchPace > 0 ? matchPace : durP50;
 
@@ -329,6 +566,7 @@ export async function predictDraft(
       econArr,
       s,
       effectiveDurationMinutes,
+      minDur,
     );
 
     heroes.push({
@@ -359,4 +597,124 @@ export async function predictDraft(
     effectiveDurationMinutes,
     heroes,
   };
+}
+
+/**
+ * Batch-score all remaining candidate heroes for `targetSlotIdx` in a single encoder pass
+ * when the other 9 draft slots are already filled (last-pick or 10/10 replacement).
+ */
+export async function suggestHeroesForSlot(
+  bundle: LoadedOracleBundle,
+  slots: readonly DraftSlot[],
+  targetSlotIdx: number,
+  topK: number = 6,
+  matchPace: MatchPaceOption = 0,
+): Promise<HeroSuggestion[]> {
+  if (slots.length !== 10 || targetSlotIdx < 0 || targetSlotIdx >= 10) {
+    return [];
+  }
+
+  const ordered = [...slots].sort((a, b) => a.slotIdx - b.slotIdx);
+  const targetSlot = ordered[targetSlotIdx];
+  if (!targetSlot) {
+    return [];
+  }
+
+  const baseHeroIdx = new BigInt64Array(10);
+  const baseIsRad = new BigInt64Array(10);
+  const basePosIdx = new BigInt64Array(10);
+  const takenHeroIds = new Set<number>();
+
+  for (let i = 0; i < 10; i++) {
+    const slot = ordered[i]!;
+    baseIsRad[i] = BigInt(slot.side === "radiant" ? 1 : 0);
+    basePosIdx[i] = BigInt(slot.position - 1);
+    if (i === targetSlotIdx) {
+      continue;
+    }
+    if (slot.heroId === null) {
+      return [];
+    }
+    const mappedIdx = bundle.vocab.heroes.id_to_idx[String(slot.heroId)];
+    if (mappedIdx === undefined) {
+      return [];
+    }
+    takenHeroIds.add(slot.heroId);
+    baseHeroIdx[i] = BigInt(mappedIdx);
+  }
+
+  const currentHeroId = targetSlot.heroId;
+  const candidates: Array<{ hero: HeroMeta; mappedIdx: number }> = [];
+  for (const hero of bundle.heroesList) {
+    if (takenHeroIds.has(hero.id)) {
+      continue;
+    }
+    const mappedIdx = bundle.vocab.heroes.id_to_idx[String(hero.id)];
+    if (mappedIdx === undefined) {
+      continue;
+    }
+    candidates.push({ hero, mappedIdx });
+  }
+
+  if (candidates.length === 0) {
+    return [];
+  }
+
+  const batchSize = candidates.length;
+  const heroIdxBatch = new BigInt64Array(batchSize * 10);
+  const isRadBatch = new BigInt64Array(batchSize * 10);
+  const posIdxBatch = new BigInt64Array(batchSize * 10);
+  const durBatch = new Float32Array(batchSize).fill(matchPace);
+
+  for (let b = 0; b < batchSize; b++) {
+    const offset = b * 10;
+    heroIdxBatch.set(baseHeroIdx, offset);
+    isRadBatch.set(baseIsRad, offset);
+    posIdxBatch.set(basePosIdx, offset);
+    heroIdxBatch[offset + targetSlotIdx] = BigInt(candidates[b]!.mappedIdx);
+  }
+
+  const encOutputs = await bundle.encoderSession.run({
+    hero_idx: new ort.Tensor("int64", heroIdxBatch, [batchSize, 10]),
+    is_radiant: new ort.Tensor("int64", isRadBatch, [batchSize, 10]),
+    pos_idx: new ort.Tensor("int64", posIdxBatch, [batchSize, 10]),
+    duration_override: new ort.Tensor("float32", durBatch, [batchSize]),
+  });
+
+  const winProbTensor = encOutputs.win_prob;
+  if (!winProbTensor) {
+    return [];
+  }
+  const winProbArr = winProbTensor.data as Float32Array;
+  const isRadiantTarget = targetSlot.side === "radiant";
+
+  let currentHeroWinProb: number | null = null;
+  let probSum = 0;
+  const scored: Array<{ hero: HeroMeta; winProb: number }> = [];
+
+  for (let b = 0; b < batchSize; b++) {
+    const radProb = Math.min(1, Math.max(0, sanitizeFinite(winProbArr[b], 0.5)));
+    const teamWinProb = isRadiantTarget ? radProb : 1 - radProb;
+    const hero = candidates[b]!.hero;
+    probSum += teamWinProb;
+    if (currentHeroId !== null && hero.id === currentHeroId) {
+      currentHeroWinProb = teamWinProb;
+      continue;
+    }
+    scored.push({ hero, winProb: teamWinProb });
+  }
+
+  const baselineProb =
+    currentHeroWinProb !== null ? currentHeroWinProb : probSum / batchSize;
+
+  scored.sort(
+    (a, b) =>
+      b.winProb - a.winProb || a.hero.display_name.localeCompare(b.hero.display_name),
+  );
+
+  return scored.slice(0, Math.max(1, topK)).map((entry) => ({
+    hero: entry.hero,
+    winProb: entry.winProb,
+    deltaProb: entry.winProb - baselineProb,
+  }));
 }

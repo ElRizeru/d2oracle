@@ -36,12 +36,14 @@ from training.dataset import (
     TensorBatchLoader,
     VocabIndex,
     build_streaming_datasets,
+    compute_recency_weights,
     download_hf_dataset,
     infer_zero_talent_tiers,
     load_parquet_rows,
     split_rows_train_val,
 )
 from training.diagnostics import (
+    build_model_summary_metadata,
     collect_validation_diagnostics,
     format_sample_comparison,
     package_export_bundle,
@@ -49,6 +51,7 @@ from training.diagnostics import (
 )
 from training.export_onnx import export_to_onnx
 from training.losses import (
+    build_masked_item_target_distribution,
     compute_batch_metrics,
     compute_multitask_loss,
     compute_multitask_loss_tensors,
@@ -61,6 +64,7 @@ from training.train import (
     compute_stage1_val_score,
     compute_stage2_val_score,
     fit_win_temperature,
+    mirror_batch_radiant_dire,
     resolve_adaptive_training_schedule,
     train_from_datasets,
     train_from_rows,
@@ -207,7 +211,9 @@ def test_vocab_index_masks_and_duplicate_talent_names(sample_vocab: dict[str, An
     assert not torch.any(mask[am_idx, :, 3])
     # Talents are decoded via talent_targets rather than consuming 1..18 skill slots
     assert not torch.any(mask[am_idx, :, vidx.slot_talent])
-    assert torch.all(mask[am_idx, :, vidx.slot_attr])
+    # Attribute Bonus unlocks at hero level 6 (indices 5..17), matching web decoder
+    assert not torch.any(mask[am_idx, :5, vidx.slot_attr])
+    assert torch.all(mask[am_idx, 5:, vidx.slot_attr])
 
     choices = {vidx.hero_talent_id_to_choice[1][tid] for tid in (6800, 999901, 665)}
     assert choices == {(1, 0), (1, 1)}
@@ -1383,9 +1389,9 @@ def test_team_relative_scenario_flips_dire_and_lane_mapping(
     assert torch.allclose(vec[0, 5:, 0], torch.full((5,), 0.28), atol=1e-6)
     # dur_norm
     assert torch.allclose(vec[0, :, 1], torch.full((10,), 0.25), atol=1e-6)
-    # own_lanes flattened [9]
+    # own_lanes flattened [9] in canonical [Own_Offlane, Mid, Own_Safelane] order
     rad_lanes_exp = torch.tensor([0.80, 0.15, 0.05, 0.20, 0.50, 0.30, 0.10, 0.20, 0.70])
-    dire_lanes_exp = torch.tensor([0.05, 0.15, 0.80, 0.30, 0.50, 0.20, 0.70, 0.20, 0.10])
+    dire_lanes_exp = torch.tensor([0.70, 0.20, 0.10, 0.30, 0.50, 0.20, 0.05, 0.15, 0.80])
     for s in range(5):
         assert torch.allclose(vec[0, s, 2:11], rad_lanes_exp, atol=1e-6)
     for s in range(5, 10):
@@ -2226,16 +2232,21 @@ def test_adaptive_schedule_and_improved_loss_terms(
         export_dir=tmp_path / "export",
         batch_size=512,
         epochs=20,
-        stage1_epochs=8,
-        fm_l2_weight=3e-4,
+        stage1_epochs=10,
+        fm_l2_weight=3e-3,
         auto_schedule=True,
-        target_stage2_steps=5500,
+        target_stage2_steps=14000,
     )
     small_cfg = resolve_adaptive_training_schedule(58_500, base_cfg)
     assert small_cfg.batch_size == 256
-    assert small_cfg.stage1_epochs == 8
-    assert small_cfg.epochs == 32
+    assert 8 <= (small_cfg.stage1_epochs or 0) <= 10
+    assert small_cfg.epochs == (small_cfg.stage1_epochs or 0) + 28
     assert small_cfg.fm_l2_weight > base_cfg.fm_l2_weight
+
+    mid_cfg = resolve_adaptive_training_schedule(126_000, base_cfg)
+    assert mid_cfg.batch_size == 256
+    assert 8 <= (mid_cfg.stage1_epochs or 0) <= 10
+    assert 24 <= (mid_cfg.epochs - (mid_cfg.stage1_epochs or 0)) <= 28
 
     large_cfg = resolve_adaptive_training_schedule(400_000, base_cfg)
     assert large_cfg.batch_size == 512
@@ -2313,3 +2324,460 @@ def test_adaptive_schedule_and_improved_loss_terms(
     _, sc_plain = compute_multitask_loss(out_mono, batch_item, cfg_no_item, stage_mode="stage2")
     assert sc_rev["loss_item_time"] > sc_mono["loss_item_time"] + 0.3
     assert sc_mono["loss_item_ce"] != pytest.approx(sc_plain["loss_item_ce"], abs=1e-4)
+
+
+def test_bilinear_fm_active_batch_l2_learns_pairwise_signal_and_win_res_detach(
+    sample_vocab: dict[str, Any],
+) -> None:
+    torch.manual_seed(42)
+    # Build synthetic 16-hero vocab so unique 10-hero drafts can carry pure synergy/counter signal
+    vocab = copy.deepcopy(sample_vocab)
+    base_hero = copy.deepcopy(vocab["heroes"]["by_id"]["1"])
+    vocab["heroes"]["num_heroes"] = 16
+    vocab["heroes"]["id_to_idx"] = {str(i): i for i in range(1, 17)}
+    vocab["heroes"]["idx_to_id"] = [None, *list(range(1, 17))]
+    vocab["heroes"]["by_id"] = {}
+    for hid in range(1, 17):
+        hm = copy.deepcopy(base_hero)
+        hm["id"] = hid
+        hm["idx"] = hid
+        hm["short_name"] = f"hero_{hid}"
+        hm["display_name"] = f"Hero {hid}"
+        vocab["heroes"]["by_id"][str(hid)] = hm
+
+    vidx = VocabIndex(vocab)
+    cfg = TrainingConfig(
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=1,
+        stage2_num_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        dropout=0.0,
+        stage1_pair_dim=16,
+        stage1_pair_dropout=0.0,
+        stage1_win_trunk_scale=0.50,
+        fm_l2_weight=3e-3,
+        fm_pair_l2_scale=0.25,
+    )
+    spec = build_model_spec(vidx, cfg)
+    enc = D2OracleEncoder(spec, vidx.build_skill_mask(), skill_rank_caps=vidx.build_skill_rank_caps())
+
+    # 1. Active-batch L2 must give strictly ZERO gradient on heroes absent from the batch
+    enc.zero_grad(set_to_none=True)
+    sub_h = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]], dtype=torch.long)
+    sub_p = torch.tensor([[0, 1, 2, 3, 4, 0, 1, 2, 3, 4]], dtype=torch.long)
+    l2_val = enc.fm_l2(sub_h, sub_p, pair_l2_scale=cfg.fm_pair_l2_scale)
+    l2_val.backward()
+    assert enc.fm_syn is not None and enc.fm_cnt_a is not None and enc.fm_cnt_b is not None
+    assert enc.fm_syn.weight.grad is not None
+    assert float(enc.fm_syn.weight.grad[11:].abs().max().item()) == 0.0
+    assert float(enc.fm_cnt_a.weight.grad[11:].abs().max().item()) == 0.0
+    assert float(enc.fm_syn.weight.grad[1:11].abs().max().item()) > 0.0
+
+    # 2. win_res_mlp must completely detach cls_out, rad_pool, dire_pool -> zero Stage-1 backbone grad
+    enc.zero_grad(set_to_none=True)
+    with torch.no_grad():
+        assert enc.win_res_mlp is not None
+        torch.nn.init.normal_(enc.win_res_mlp[-1].weight, std=0.2)
+    rad = torch.tensor([[1, 1, 1, 1, 1, 0, 0, 0, 0, 0]], dtype=torch.long)
+    s1 = enc.forward_stage1(sub_h, rad, sub_p)
+    s1["win_logit"].sum().backward()
+    assert enc.cls_token.grad is None or float(enc.cls_token.grad.abs().max().item()) == 0.0
+    assert enc.hero_emb.weight.grad is None or float(enc.hero_emb.weight.grad.abs().max().item()) == 0.0
+    assert enc.layers[0].norm1.weight.grad is None
+
+    # 3. Synthetic pure pairwise synergy (1+2) and counter (3 vs 4) signal: active-batch L2 must NOT collapse FM
+    rng = torch.Generator().manual_seed(7)
+    n_samples = 512
+    heroes_list = []
+    y_list = []
+    for _ in range(n_samples):
+        perm = torch.randperm(16, generator=rng)[:10] + 1
+        rad_set = set(perm[:5].tolist())
+        dire_set = set(perm[5:].tolist())
+        score = 0.0
+        if 1 in rad_set and 2 in rad_set:
+            score += 3.0
+        if 1 in dire_set and 2 in dire_set:
+            score -= 3.0
+        if 3 in rad_set and 4 in dire_set:
+            score += 3.0
+        if 3 in dire_set and 4 in rad_set:
+            score -= 3.0
+        heroes_list.append(perm)
+        y_list.append(1.0 if score > 0 else (0.0 if score < 0 else float(torch.rand((), generator=rng) > 0.5)))
+
+    all_h = torch.stack(heroes_list, dim=0)
+    all_r = rad.expand(n_samples, 10)
+    all_p = sub_p.expand(n_samples, 10)
+    all_y = torch.tensor(y_list, dtype=torch.float32)
+
+    opt = torch.optim.Adam(enc.fm_parameters(), lr=2e-2)
+    enc.train()
+    for _ in range(80):
+        opt.zero_grad(set_to_none=True)
+        logits = enc.compute_fm_win_logit(all_h, all_r, all_p).squeeze(-1)
+        loss = torch.nn.functional.binary_cross_entropy_with_logits(logits, all_y)
+        loss = loss + cfg.fm_l2_weight * enc.fm_l2(all_h, all_p, pair_l2_scale=cfg.fm_pair_l2_scale)
+        loss.backward()
+        opt.step()
+
+    enc.eval()
+    decomp = enc.decompose_win_logit(all_h, all_r, all_p)
+    assert float(decomp["fm_syn"].std().item()) > 0.15
+    assert float(decomp["fm_cnt"].std().item()) > 0.15
+    # Verify synergy pair (1,2) on Radiant beats (1,2) split across teams
+    syn_together = torch.tensor([[1, 2, 5, 6, 7, 8, 9, 10, 11, 12]], dtype=torch.long)
+    syn_split = torch.tensor([[1, 8, 5, 6, 7, 2, 9, 10, 11, 12]], dtype=torch.long)
+    assert float(enc.compute_fm_win_logit(syn_together, rad, sub_p).item()) > float(
+        enc.compute_fm_win_logit(syn_split, rad, sub_p).item()
+    ) + 0.5
+
+
+def test_stage2_exact_side_equivariance_mirror_augmentation_and_partial_draft(
+    sample_vocab: dict[str, Any],
+) -> None:
+    torch.manual_seed(11)
+    vidx = VocabIndex(sample_vocab)
+    cfg = TrainingConfig(
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=2,
+        stage2_num_layers=2,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        dropout=0.0,
+        max_item_len=8,
+    )
+    spec = build_model_spec(vidx, cfg)
+    model = D2OracleModel(spec, vidx.build_skill_mask(), skill_rank_caps=vidx.build_skill_rank_caps())
+    assert not hasattr(model.encoder, "s2_team_emb")
+    with torch.no_grad():
+        # Activate Stage-2 relative attention biases & FM weights to verify full non-trivial equivariance
+        torch.nn.init.normal_(model.encoder.s2_same_team_bias, std=0.3)
+        torch.nn.init.normal_(model.encoder.s2_opp_team_bias, std=0.3)
+        torch.nn.init.normal_(model.encoder.s2_self_bias, std=0.3)
+        torch.nn.init.normal_(model.encoder.fm_h_bias.weight, std=0.3)
+        torch.nn.init.normal_(model.encoder.fm_hp_bias.weight, std=0.3)
+        model.encoder.rad_win_bias.zero_()
+    model.eval()
+
+    hero_a = torch.tensor([[1, 2, 1, 2, 1, 2, 2, 1, 1, 2]], dtype=torch.long)
+    rad = torch.tensor([[1, 1, 1, 1, 1, 0, 0, 0, 0, 0]], dtype=torch.long)
+    pos_a = torch.tensor([[0, 1, 2, 3, 4, 0, 1, 2, 3, 4]], dtype=torch.long)
+    hero_b = torch.cat([hero_a[:, 5:], hero_a[:, :5]], dim=1)
+    pos_b = torch.cat([pos_a[:, 5:], pos_a[:, :5]], dim=1)
+    items_a = torch.full((1, 10, 4), BOS_ITEM_ID, dtype=torch.long)
+    items_a[:, :5, 1] = 3
+    items_a[:, 5:, 1] = 4
+    items_b = torch.cat([items_a[:, 5:], items_a[:, :5]], dim=1)
+
+    with torch.no_grad():
+        out_a = model(hero_a, rad, pos_a, items_a)
+        out_b = model(hero_b, rad, pos_b, items_b)
+
+    for key in (
+        "combat_rates",
+        "econ_kda_quantiles",
+        "skill_logits",
+        "talent_logits",
+        "slot_memory",
+        "item_logits",
+        "item_minutes",
+    ):
+        swapped_a = torch.cat([out_a[key][:, 5:], out_a[key][:, :5]], dim=1)
+        assert torch.allclose(out_b[key], swapped_a, atol=1e-4), f"Stage-2 side equivariance failed on {key}"
+    swapped_shares = torch.cat([out_a["combat_shares"][:, 1:2], out_a["combat_shares"][:, 0:1]], dim=1)
+    assert torch.allclose(out_b["combat_shares"], swapped_shares, atol=1e-5)
+
+    # Verify mirror_batch_radiant_dire flips every side-relative target accurately
+    row = _make_training_row(
+        match_id=99801,
+        start_datetime=1794750000,
+        radiant_win=True,
+        top_lane_outcome="RADIANT_STOMP",
+        mid_lane_outcome="TIE",
+        bottom_lane_outcome=None,
+        gold_lead_10m=1200,
+        xp_lead_10m=-500,
+    )
+    ds = DotaDraftDataset([row, row], vidx, max_item_len=8)
+    batch = next(iter(TensorBatchLoader(ds, batch_size=2, shuffle=False)))
+    mirrored = mirror_batch_radiant_dire(batch, flip_mask=torch.tensor([True, False]))
+
+    assert torch.equal(mirrored["hero_idx"][0, :5], batch["hero_idx"][0, 5:])
+    assert torch.equal(mirrored["hero_idx"][0, 5:], batch["hero_idx"][0, :5])
+    assert torch.equal(mirrored["is_radiant"][0], batch["is_radiant"][0])
+    assert float(mirrored["radiant_win"][0].item()) == 0.0
+    assert float(mirrored["radiant_win"][1].item()) == 1.0
+    # Top=RAD_STOMP(0/0), Mid=TIE(1/2), Bot=IGNORE -> swapped Top=IGNORE, Mid=TIE(1/2), Bot=DIRE_STOMP(2/4)
+    assert mirrored["lane_targets"][0].tolist() == [IGNORE_INDEX, 1, 2]
+    assert mirrored["lane5_targets"][0].tolist() == [IGNORE_INDEX, 2, 4]
+    assert torch.allclose(mirrored["lead10_targets"][0], -batch["lead10_targets"][0])
+    assert torch.equal(mirrored["combat_shares"][0, 0], batch["combat_shares"][0, 1])
+    assert torch.equal(mirrored["combat_shares"][0, 1], batch["combat_shares"][0, 0])
+    assert torch.equal(mirrored["skill_targets"][0, :5], batch["skill_targets"][0, 5:])
+    assert torch.equal(mirrored["item_target_ids"][0, :5], batch["item_target_ids"][0, 5:])
+    # Unflipped sample 1 must remain identical
+    assert torch.equal(mirrored["hero_idx"][1], batch["hero_idx"][1])
+    assert torch.equal(mirrored["lane_targets"][1], batch["lane_targets"][1])
+
+    # Partial-draft cleanliness: empty slots zeroed in slot_memory and masked out of combat_shares
+    part_h = torch.tensor([[1, 2, 0, 0, 0, 0, 0, 0, 0, 0]], dtype=torch.long)
+    with torch.no_grad():
+        part_out = model(part_h, rad, pos_a, items_a)
+    assert torch.allclose(part_out["slot_memory"][0, 2:], torch.zeros_like(part_out["slot_memory"][0, 2:]), atol=1e-6)
+    assert float(part_out["combat_shares"][0, 0, 2:, :].max().item()) < 1e-3
+    assert torch.allclose(part_out["combat_shares"][0, 0, :2, :].sum(dim=0), torch.ones(4), atol=1e-4)
+    assert torch.isfinite(part_out["item_logits"]).all() and torch.isfinite(part_out["item_minutes"]).all()
+
+
+def test_skill_rank_penalty_enforces_hero_specific_ultimate_caps(
+    sample_vocab: dict[str, Any],
+) -> None:
+    vocab = copy.deepcopy(sample_vocab)
+    vocab["abilities"]["by_id"]["5006"]["is_ultimate"] = True
+    # Add Meepo (82) to verify custom Meepo ultimate cap [0] + [1]*8 + [2]*7 + [3]*2
+    meepo_idx = int(vocab["heroes"]["num_heroes"]) + 1
+    vocab["heroes"]["num_heroes"] = meepo_idx
+    vocab["heroes"]["id_to_idx"]["82"] = meepo_idx
+    vocab["heroes"]["idx_to_id"].append(82)
+    vocab["heroes"]["by_id"]["82"] = {
+        "idx": meepo_idx,
+        "id": 82,
+        "short_name": "meepo",
+        "display_name": "Meepo",
+        "primary_attr": "agi",
+        "attack_type": "Melee",
+        "roles": ["Carry"],
+        "skill_ability_ids": [5426, 5427, 5428, 5429],
+        "talent_tiers": {"10": [], "15": [], "20": [], "25": []},
+        "img": None,
+        "icon": None,
+    }
+    for sid, nm, ult in (
+        (5426, "meepo_earthbind", False),
+        (5427, "meepo_poof", False),
+        (5428, "meepo_ransack", False),
+        (5429, "meepo_divided_we_stand", True),
+    ):
+        vocab["abilities"]["by_id"][str(sid)] = {
+            "id": sid,
+            "name": nm,
+            "display_name": nm,
+            "is_talent": False,
+            "is_innate": False,
+            "is_levelable": True,
+            "is_ultimate": ult,
+            "img": None,
+        }
+
+    vidx = VocabIndex(vocab)
+    caps = vidx.build_skill_rank_caps()
+    am_idx = vidx.hero_id_to_idx[1]
+    assert caps[am_idx, :, 3].tolist() == [0.0] * 5 + [1.0] * 6 + [2.0] * 6 + [3.0]
+    assert caps[meepo_idx, :, 3].tolist() == [0.0] + [1.0] * 8 + [2.0] * 7 + [3.0] * 2
+
+    row = _make_training_row(match_id=99820, start_datetime=1794760000)
+    row["hero_ids"] = [1] * 10
+    # Legal AM build across levels 1..7 (ult taken once at lvl 6, basic skill at lvl 7)
+    row["ability_learn_ids"] = [[5003, 5004, 5003, 5004, 5003, 5006, 7314] for _ in range(10)]
+    row["ability_learn_levels"] = [[1, 2, 3, 4, 5, 6, 7] for _ in range(10)]
+    row["ability_learn_times"] = [[60 * k for k in range(1, 8)] for _ in range(10)]
+    row["ability_learn_ranks"] = [[1] * 7 for _ in range(10)]
+    row["ability_learn_is_talent"] = [[False] * 7 for _ in range(10)]
+
+    ds = DotaDraftDataset([row], vidx, max_item_len=8)
+    batch = next(iter(TensorBatchLoader(ds, batch_size=1, shuffle=False)))
+
+    cfg_no_pen = TrainingConfig(d_model=32, nhead=4, num_encoder_layers=1, stage2_num_layers=1, num_decoder_layers=1, dim_feedforward=64, max_item_len=8, w_skill_rank_penalty=0.0)
+    cfg_pen = copy.deepcopy(cfg_no_pen)
+    cfg_pen.w_skill_rank_penalty = 1.0
+
+    spec = build_model_spec(vidx, cfg_pen)
+    model = D2OracleModel(spec, vidx.build_skill_mask(), skill_rank_caps=caps)
+    model.eval()
+    with torch.no_grad():
+        base_out = model(batch["hero_idx"], batch["is_radiant"], batch["pos_idx"], batch["item_input_ids"])
+
+    # Force illegal rank-2 ultimate at level 7 (predict ult at BOTH lvl 6 idx=5 AND lvl 7 idx=6)
+    illegal_ult = {k: v.clone() for k, v in base_out.items()}
+    illegal_ult["skill_logits"] = torch.full_like(base_out["skill_logits"], -20.0)
+    illegal_ult["skill_logits"][:, :, 0, 0] = 20.0
+    illegal_ult["skill_logits"][:, :, 1, 1] = 20.0
+    illegal_ult["skill_logits"][:, :, 2, 0] = 20.0
+    illegal_ult["skill_logits"][:, :, 3, 1] = 20.0
+    illegal_ult["skill_logits"][:, :, 4, 0] = 20.0
+    illegal_ult["skill_logits"][:, :, 5, 3] = 20.0  # rank 1 ult at lvl 6 (legal)
+    illegal_ult["skill_logits"][:, :, 6, 3] = 20.0  # rank 2 ult at lvl 7 (ILLEGAL! cap=1)
+
+    _, sc_no_pen = compute_multitask_loss(illegal_ult, batch, cfg_no_pen, stage_mode="stage2")
+    _, sc_pen = compute_multitask_loss(illegal_ult, batch, cfg_pen, stage_mode="stage2")
+    assert sc_pen["loss_skill"] > sc_no_pen["loss_skill"] + 0.1
+
+    # Whereas legal build (lvl 7 takes basic skill slot 2) incurs ~0 rank penalty
+    legal_ult = {k: v.clone() for k, v in illegal_ult.items()}
+    legal_ult["skill_logits"][:, :, 6, 3] = -20.0
+    legal_ult["skill_logits"][:, :, 6, 2] = 20.0
+    _, sc_legal_no = compute_multitask_loss(legal_ult, batch, cfg_no_pen, stage_mode="stage2")
+    _, sc_legal_pen = compute_multitask_loss(legal_ult, batch, cfg_pen, stage_mode="stage2")
+    assert sc_legal_pen["loss_skill"] == pytest.approx(sc_legal_no["loss_skill"], abs=1e-5)
+
+
+def test_item_ce_masked_label_smoothing_zero_pad_bos_and_already_bought() -> None:
+    vocab_size = 8  # 0=PAD, 1=BOS, 2=EOS, 3..7=real items
+    item_in = torch.tensor([[[BOS_ITEM_ID, 3, 5, PAD_ITEM_ID]]], dtype=torch.long)  # [1, 1, 4]
+    item_tgt = torch.tensor([[[3, 5, EOS_ITEM_ID, PAD_ITEM_ID]]], dtype=torch.long)
+
+    dist = build_masked_item_target_distribution(item_tgt, item_in, vocab_size, label_smoothing=0.10)
+    assert dist.shape == (1, 1, 4, vocab_size)
+
+    # Zero mass on <PAD> (0) and <BOS> (1) at every step
+    assert torch.all(dist[..., PAD_ITEM_ID] == 0.0)
+    assert torch.all(dist[..., BOS_ITEM_ID] == 0.0)
+
+    # Step 0 (target=3, nothing bought): smoothing spreads 0.10 strictly over unbought items 3..7 (5 items)
+    assert float(dist[0, 0, 0, EOS_ITEM_ID].item()) == 0.0
+    assert float(dist[0, 0, 0, 3].item()) == pytest.approx(0.90 + 0.10 / 5.0, abs=1e-6)
+    assert float(dist[0, 0, 0, 4].item()) == pytest.approx(0.10 / 5.0, abs=1e-6)
+    assert float(dist[0, 0, 0].sum().item()) == pytest.approx(1.0, abs=1e-6)
+
+    # Step 1 (target=5, item 3 already bought in item_in[:, :, 1]): item 3 gets 0.0 smoothing mass!
+    assert float(dist[0, 0, 1, 3].item()) == 0.0
+    assert float(dist[0, 0, 1, EOS_ITEM_ID].item()) == 0.0
+    assert float(dist[0, 0, 1, 5].item()) == pytest.approx(0.90 + 0.10 / 4.0, abs=1e-6)
+    assert float(dist[0, 0, 1, 4].item()) == pytest.approx(0.10 / 4.0, abs=1e-6)
+    assert float(dist[0, 0, 1].sum().item()) == pytest.approx(1.0, abs=1e-6)
+
+    # Step 2 (target=EOS): stays sharp 1.0 on <EOS> (never depressed)
+    assert float(dist[0, 0, 2, EOS_ITEM_ID].item()) == pytest.approx(1.0, abs=1e-6)
+    assert float(dist[0, 0, 2].sum().item()) == pytest.approx(1.0, abs=1e-6)
+
+    # Step 3 (target=PAD): all zeros
+    assert torch.all(dist[0, 0, 3] == 0.0)
+
+
+def test_recency_weights_eos_by_pos_int8_quantization_and_snapshot_utc(
+    tmp_path: Path, sample_vocab: dict[str, Any]
+) -> None:
+    # 1. Exponential recency weights: oldest=0.65, newest=1.0, constant=1.0
+    w_mono = compute_recency_weights([1000, 1500, 2000], recency_min_weight=0.65)
+    assert w_mono[0] == pytest.approx(0.65, abs=1e-5)
+    assert w_mono[2] == pytest.approx(1.0, abs=1e-5)
+    assert w_mono[0] < w_mono[1] < w_mono[2]
+
+    w_const = compute_recency_weights([1000, 1000, 1000], recency_min_weight=0.65)
+    assert w_const.tolist() == [1.0, 1.0, 1.0]
+
+    # Verify streaming vs classic bit-equivalence with recency_min_weight=0.65
+    vidx = VocabIndex(sample_vocab)
+    rows = [
+        _make_training_row(
+            match_id=99900 + i,
+            start_datetime=1794800000 + i * 3600,
+            radiant_win=(i % 2 == 0),
+            duration_seconds=1800 + i * 120,
+        )
+        for i in range(16)
+    ]
+    shard = tmp_path / "rec_shard.parquet"
+    pq.write_table(pa.Table.from_pylist(rows, schema=PARQUET_ARROW_SCHEMA), shard)
+    train_rows, _val_rows = split_rows_train_val(rows, val_split=0.25, seed=42)
+    classic_tr = DotaDraftDataset(train_rows, vidx, max_item_len=8, recency_min_weight=0.65)
+    bundle = build_streaming_datasets([shard], vidx, val_split=0.25, seed=42, max_item_len=8, recency_min_weight=0.65)
+    assert torch.allclose(bundle.train_ds._tensors["sample_weight"], classic_tr._tensors["sample_weight"], atol=1e-6)
+    assert float(bundle.train_ds._tensors["sample_weight"].min().item()) == pytest.approx(0.65, abs=1e-5)
+    assert float(bundle.train_ds._tensors["sample_weight"].max().item()) == pytest.approx(1.0, abs=1e-5)
+    assert bundle.val_ds is not None
+    assert torch.all(bundle.val_ds._tensors["sample_weight"] == 1.0)
+
+    # 2. Train -> tuned per-position eos_stop_prob_by_pos exported in model_config.json
+    cfg = TrainingConfig(
+        checkpoint_dir=tmp_path / "ckpt_v5",
+        data_dir=tmp_path / "data",
+        export_dir=tmp_path / "export_fp32",
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=1,
+        stage2_num_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        max_item_len=8,
+        batch_size=6,
+        epochs=2,
+        stage1_epochs=1,
+        val_split=0.25,
+        pro_val_min_count=0,
+        tune_eos_by_pos=True,
+        use_amp=False,
+        resume=False,
+    )
+    manifest = {
+        "game_version_id": 190,
+        "game_version_name": "7.41f",
+        "updated_at": "2026-12-01T12:34:56+00:00",
+    }
+    res = train_from_shards([shard], sample_vocab, cfg, manifest=manifest)
+    assert res["spec"].eos_stop_prob_by_pos is not None
+    assert len(res["spec"].eos_stop_prob_by_pos) == 5
+
+    exported_fp32 = export_to_onnx(res["best_checkpoint"], cfg.export_dir, quantize_int8=False)
+    mc_fp32 = json.loads(exported_fp32["model_config"].read_text(encoding="utf-8"))
+    assert mc_fp32["encoder_arch_version"] == ENCODER_ARCH_VERSION == 5
+    assert mc_fp32["model_schema_version"] == MODEL_SCHEMA_VERSION == 2
+    assert isinstance(mc_fp32["eos_stop_prob_by_pos"], list) and len(mc_fp32["eos_stop_prob_by_pos"]) == 5
+    assert isinstance(mc_fp32["eos_stop_prob"], float)
+    assert mc_fp32["quantized_int8"] is False
+
+    parity_fp32 = verify_onnx_parity(res["best_checkpoint"], cfg.export_dir, atol=1e-4)
+    assert parity_fp32["passed"] is True
+
+    # 3. Optional INT8 dynamic quantization export + parity verification
+    int8_dir = tmp_path / "export_int8"
+    exported_int8 = export_to_onnx(res["best_checkpoint"], int8_dir, quantize_int8=True)
+    mc_int8 = json.loads(exported_int8["model_config"].read_text(encoding="utf-8"))
+    assert mc_int8["quantized_int8"] is True
+    assert exported_int8["encoder"].stat().st_size < exported_fp32["encoder"].stat().st_size
+    parity_int8 = verify_onnx_parity(res["best_checkpoint"], int8_dir)
+    assert parity_int8["passed"] is True
+    assert parity_int8["quantized_int8"] is True
+
+    # 4. Full-val win_calibration + win_logit_decomposition + dataset_snapshot_utc prefers manifest["updated_at"]
+    assert res["val_ds"] is not None
+    diag = collect_validation_diagnostics(
+        res["best_checkpoint"],
+        res["val_ds"],
+        vidx,
+        cfg,
+        max_eval_matches=2,  # Intentionally smaller than len(val_ds)=4 to prove full-val Stage 1!
+        max_decode_matches=2,
+    )
+    assert diag["win_calibration"]["count"] == len(res["val_ds"]) == 4
+    wld = diag["win_logit_decomposition"]
+    for key in ("fm_linear_std", "fm_syn_std", "fm_cnt_std", "win_res_std", "corr_linear"):
+        assert key in wld
+
+    report_dir = tmp_path / "report_v5"
+    written = write_training_report(
+        report_dir,
+        train_result=res,
+        cfg=cfg,
+        vocab=sample_vocab,
+        manifest=manifest,
+        exported=exported_fp32,
+        parity=parity_fp32,
+        diagnostics=diag,
+    )
+    summary_md = written["summary_md"].read_text(encoding="utf-8")
+    assert "Win logit decomposition:" in summary_md
+    mc_updated = json.loads(exported_fp32["model_config"].read_text(encoding="utf-8"))
+    assert mc_updated["model_summary"]["dataset_snapshot_utc"] == "2026-12-01T12:34:56+00:00"
+
+    # Fallback to vocab["generated_at"] when manifest lacks updated_at
+    fallback_meta = build_model_summary_metadata(
+        {"generated_at_utc": "2026-12-05T00:00:00+00:00"},
+        {**sample_vocab, "generated_at": "2026-11-15T00:00:00+00:00"},
+        manifest={"game_version_id": 190},
+    )
+    assert fallback_meta["dataset_snapshot_utc"] == "2026-11-15T00:00:00+00:00"

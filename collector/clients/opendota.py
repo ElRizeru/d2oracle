@@ -54,10 +54,10 @@ class OpenDotaClient:
             with attempt:
                 await self.rate_limiter.acquire()
                 resp = await self._client.get(url, params=params, timeout=25.0)
-                self.rate_limiter.update_from_headers(resp.headers)
+                await self.rate_limiter.update_from_headers(resp.headers)
 
                 if resp.status_code == 429:
-                    wait = self.rate_limiter.notify_rate_limited(resp.headers)
+                    wait = await self.rate_limiter.notify_rate_limited(resp.headers)
                     logger.warning("OpenDota returned 429; cooling down %.1fs", wait)
                     raise OpenDotaTransientError("OpenDota HTTP 429")
                 if resp.status_code >= 500:
@@ -65,7 +65,12 @@ class OpenDotaClient:
                 if resp.status_code == 404:
                     return None
                 resp.raise_for_status()
-                return resp.json()
+                try:
+                    return resp.json()
+                except ValueError as exc:
+                    raise OpenDotaTransientError(
+                        f"OpenDota invalid JSON response on {path}: {exc}"
+                    ) from None
 
         raise AssertionError("Unreachable retry termination")
 

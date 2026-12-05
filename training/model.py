@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import torch
 import torch.nn as nn
@@ -120,11 +121,12 @@ class TransformerDecoderBlock(nn.Module):
         x: torch.Tensor,
         memory: torch.Tensor,
         causal_bias: torch.Tensor,
+        mem_key_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         h = self.norm1(x)
         x = x + self.drop1(self.self_attn(h, h, h, attn_bias=causal_bias))
         h = self.norm2(x)
-        x = x + self.drop2(self.cross_attn(h, memory, memory))
+        x = x + self.drop2(self.cross_attn(h, memory, memory, attn_bias=mem_key_bias))
         x = x + self.ffn(self.norm3(x))
         return x
 
@@ -212,16 +214,53 @@ class CausalSkillHead(nn.Module):
         return base_raw + delta
 
 
+def _derive_skill_rank_caps_from_mask(skill_mask: torch.Tensor) -> torch.Tensor:
+    """Derive [H+1, 18, C] legal cumulative rank caps from hero skill_mask."""
+    n_heroes, n_lvls, num_cls = skill_mask.shape
+    mask_b = skill_mask.bool()
+    caps = torch.zeros((n_heroes, n_lvls, num_cls), dtype=torch.float32)
+
+    basic_caps = torch.tensor(
+        [min(4, (lvl + 1) // 2) for lvl in range(1, n_lvls + 1)], dtype=torch.float32
+    )
+    std_ult_caps = torch.tensor([0] * 5 + [1] * 6 + [2] * 6 + [3], dtype=torch.float32)[:n_lvls]
+    meepo_ult_caps = torch.tensor([0] + [1] * 8 + [2] * 7 + [3] * 2, dtype=torch.float32)[:n_lvls]
+    attr_caps = torch.tensor([0] * 5 + [7] * 13, dtype=torch.float32)[:n_lvls]
+
+    skill_cls_end = max(0, num_cls - 2)
+    for c in range(skill_cls_end):
+        m_c = mask_b[:, :, c]  # [H+1, 18]
+        is_basic = m_c[:, 0]
+        is_meepo_ult = (~m_c[:, 0]) & m_c[:, 1]
+        is_std_ult = (~m_c[:, :5].any(dim=1)) & m_c[:, 5] if n_lvls > 5 else torch.zeros_like(is_basic)
+
+        caps[is_basic, :, c] = basic_caps
+        caps[is_meepo_ult, :, c] = meepo_ult_caps
+        caps[is_std_ult, :, c] = std_ult_caps
+
+    if num_cls >= 2:
+        attr_valid = mask_b[:, :, num_cls - 1].any(dim=1)
+        caps[attr_valid, :, num_cls - 1] = attr_caps
+    return caps
+
+
 class D2OracleEncoder(nn.Module):
-    """Two-stage draft encoder: side-equivariant Stage 1 + BilinearFM, dedicated Stage 2."""
+    """Two-stage draft encoder: side-equivariant Stage 1 + BilinearFM, side-equivariant Stage 2."""
 
     SCENARIO_DIM = 16  # own_win(1) + dur_norm(1) + own_lanes(9) + own_lead10_norm(2) + own_slot_lane(3)
 
-    def __init__(self, spec: ModelSpec, skill_mask: torch.BoolTensor) -> None:
+    def __init__(
+        self,
+        spec: ModelSpec,
+        skill_mask: torch.BoolTensor,
+        *,
+        skill_rank_caps: torch.Tensor | None = None,
+    ) -> None:
         super().__init__()
         self.spec = spec
         self._stage1_frozen = False
         d = spec.d_model
+        d_s1 = max(16, d // 2)
         stage1_drop = min(0.35, spec.dropout * 1.5) if spec.dropout > 0.0 else 0.0
         pair_drop = float(spec.stage1_pair_dropout) if spec.dropout > 0.0 else 0.0
 
@@ -267,7 +306,7 @@ class D2OracleEncoder(nn.Module):
         # Post-Stage-1 temperature calibration scalar baked into win_prob for ONNX inference parity
         self.register_buffer("win_temperature", torch.ones(1, dtype=torch.float32))
 
-        # ---- Stage 1 heads (standalone BilinearFM for win + symmetric/mirror match heads) ----
+        # ---- Stage 1 heads (standalone BilinearFM for win + factorized symmetric match heads) ----
         self.pair_dim = int(spec.stage1_pair_dim)
         self.fm_h_bias = nn.Embedding(spec.num_heroes + 1, 1)
         self.fm_hp_bias = nn.Embedding((spec.num_heroes + 1) * 5, 1)
@@ -277,10 +316,16 @@ class D2OracleEncoder(nn.Module):
             self.fm_syn = nn.Embedding(spec.num_heroes + 1, self.pair_dim)
             self.fm_cnt_a = nn.Embedding(spec.num_heroes + 1, self.pair_dim)
             self.fm_cnt_b = nn.Embedding(spec.num_heroes + 1, self.pair_dim)
-            for fm_emb in (self.fm_syn, self.fm_cnt_a, self.fm_cnt_b):
-                nn.init.normal_(fm_emb.weight, std=0.04)
+            # Scale by team-size (1/sqrt(5)) instead of crushing 1/sqrt(pair_dim) so initial
+            # synergy/counter logit std is ~0.06-0.08 with healthy pairwise gradients.
+            nn.init.normal_(self.fm_syn.weight, std=0.08)
+            nn.init.normal_(self.fm_cnt_a.weight, std=0.07)
+            nn.init.normal_(self.fm_cnt_b.weight, std=0.07)
+            with torch.no_grad():
+                for fm_emb in (self.fm_syn, self.fm_cnt_a, self.fm_cnt_b):
+                    fm_emb.weight[0].zero_()
             self.fm_drop = nn.Dropout(pair_drop)
-            self.fm_scale = 1.0 / math.sqrt(float(self.pair_dim))
+            self.fm_scale = 1.0 / math.sqrt(5.0)
         else:
             self.fm_syn = None
             self.fm_cnt_a = None
@@ -302,47 +347,55 @@ class D2OracleEncoder(nn.Module):
         else:
             self.win_res_mlp = None
 
+        # Compact shared Stage-1 head bottleneck (d -> d_s1) cuts ~2 MB while sharpening lane inductive bias
+        self.s1_head_proj = nn.Sequential(
+            nn.Linear(d, d_s1),
+            nn.GELU(),
+        )
         self.duration_head = nn.Sequential(
-            nn.Linear(3 * d, d),
+            nn.Linear(3 * d_s1, d_s1),
             nn.GELU(),
             nn.Dropout(stage1_drop),
-            nn.Linear(d, 3),
+            nn.Linear(d_s1, 3),
         )
         nn.init.constant_(self.duration_head[-1].bias, 0.0)
         with torch.no_grad():
             self.duration_head[-1].bias[0] = 23.0  # ~38 min initial median (15 + softplus(23))
 
-        # Shared Safelane-vs-Offlane MLP (5 ordinal classes: SafeStomp, SafeWin, Tie, OffWin, OffStomp)
+        # Shared Safelane-vs-Offlane MLP with all 4 2v2 cross-differences:
+        # [cls, safe0, safe4, off2, off3, safe0-off2, safe0-off3, safe4-off2, safe4-off3]
         self.sidelane_head = nn.Sequential(
-            nn.Linear(7 * d, d),
+            nn.Linear(9 * d_s1, d_s1),
             nn.GELU(),
             nn.Dropout(stage1_drop),
-            nn.Linear(d, 5),
+            nn.Linear(d_s1, 5),
         )
         # Antisymmetric advantage (stomp, win) + symmetric spread baseline (stomp, win, tie)
         self.mid_adv_head = nn.Sequential(
-            nn.Linear(4 * d, d),
+            nn.Linear(4 * d_s1, d_s1),
             nn.GELU(),
             nn.Dropout(stage1_drop),
-            nn.Linear(d, 2),
+            nn.Linear(d_s1, 2),
         )
         self.mid_sym_head = nn.Sequential(
-            nn.Linear(3 * d, d // 2),
+            nn.Linear(3 * d_s1, max(8, d_s1 // 2)),
             nn.GELU(),
             nn.Dropout(stage1_drop),
-            nn.Linear(d // 2, 3),
+            nn.Linear(max(8, d_s1 // 2), 3),
         )
         self.lead10_head = nn.Sequential(
-            nn.Linear(4 * d, d),
+            nn.Linear(4 * d_s1, d_s1),
             nn.GELU(),
             nn.Dropout(stage1_drop),
-            nn.Linear(d, 2),
+            nn.Linear(d_s1, 2),
         )
 
-        # ---- Dedicated Stage 2 backbone & Scenario Conditioning Bridge ----
+        # ---- Dedicated side-equivariant Stage 2 backbone & Scenario Conditioning Bridge ----
         self.s2_hero_emb = nn.Embedding(spec.num_heroes + 1, d)
         self.s2_pos_emb = nn.Embedding(5, d)
-        self.s2_team_emb = nn.Embedding(2, d)
+        self.s2_same_team_bias = nn.Parameter(torch.zeros(1, spec.nhead, 1, 1))
+        self.s2_opp_team_bias = nn.Parameter(torch.zeros(1, spec.nhead, 1, 1))
+        self.s2_self_bias = nn.Parameter(torch.zeros(1, spec.nhead, 1, 1))
         self.s2_hp_fuse = nn.Sequential(
             nn.Linear(3 * d, d),
             nn.GELU(),
@@ -418,6 +471,12 @@ class D2OracleEncoder(nn.Module):
         bias = torch.where(skill_mask, 0.0, -1e4).to(torch.float32)
         self.register_buffer("skill_mask_valid", valid)
         self.register_buffer("skill_mask_bias", bias)
+        caps = (
+            skill_rank_caps.to(torch.float32)
+            if skill_rank_caps is not None
+            else _derive_skill_rank_caps_from_mask(skill_mask)
+        )
+        self.register_buffer("skill_rank_caps", caps)
 
     def _stage1_submodules(self) -> tuple[nn.Module, ...]:
         mods: list[nn.Module] = [
@@ -428,6 +487,7 @@ class D2OracleEncoder(nn.Module):
             self.final_norm,
             self.fm_h_bias,
             self.fm_hp_bias,
+            self.s1_head_proj,
             self.duration_head,
             self.sidelane_head,
             self.mid_adv_head,
@@ -482,17 +542,46 @@ class D2OracleEncoder(nn.Module):
                     out.append(p)
         return out
 
-    def fm_l2(self) -> torch.Tensor:
-        """Compute isotropic L2 penalty over BilinearFM active hero embeddings and biases."""
-        reg = self.fm_h_bias.weight[1:].pow(2).sum() + 2.0 * self.fm_hp_bias.weight[5:].pow(2).sum()
-        if self.fm_syn is not None:
+    def fm_l2(
+        self,
+        hero_idx: torch.Tensor | None = None,
+        pos_idx: torch.Tensor | None = None,
+        *,
+        pair_l2_scale: float = 0.25,
+    ) -> torch.Tensor:
+        """Compute active-batch per-sample L2 penalty with decoupled pair scaling."""
+        p_scale = float(pair_l2_scale)
+        if hero_idx is not None:
+            active = (hero_idx > 0).to(torch.float32)  # [B, 10]
+            denom = float(max(1, hero_idx.shape[0]))
+            h_b = self.fm_h_bias(hero_idx).squeeze(-1).float()
+            reg = (h_b.pow(2) * active).sum() / denom
+            if pos_idx is not None:
+                hp_b = self.fm_hp_bias(hero_idx * 5 + pos_idx).squeeze(-1).float()
+                reg = reg + 2.0 * (hp_b.pow(2) * active).sum() / denom
+            if self.fm_syn is not None and p_scale > 0.0:
+                assert self.fm_cnt_a is not None and self.fm_cnt_b is not None
+                u = self.fm_syn(hero_idx).float()
+                ca = self.fm_cnt_a(hero_idx).float()
+                cb = self.fm_cnt_b(hero_idx).float()
+                pair_sq = (u.pow(2).sum(dim=-1) + ca.pow(2).sum(dim=-1) + cb.pow(2).sum(dim=-1))
+                reg = reg + p_scale * (pair_sq * active).sum() / denom
+            return reg
+
+        # Fallback when invoked without batch indices: normalized per-hero average penalty
+        inv_h = 10.0 / float(max(1, self.spec.num_heroes))
+        reg = (
+            self.fm_h_bias.weight[1:].pow(2).sum()
+            + 2.0 * self.fm_hp_bias.weight[5:].pow(2).sum() / 5.0
+        ) * inv_h
+        if self.fm_syn is not None and p_scale > 0.0:
             assert self.fm_cnt_a is not None and self.fm_cnt_b is not None
-            reg = (
-                reg
-                + self.fm_syn.weight[1:].pow(2).sum()
+            pair_sum = (
+                self.fm_syn.weight[1:].pow(2).sum()
                 + self.fm_cnt_a.weight[1:].pow(2).sum()
                 + self.fm_cnt_b.weight[1:].pow(2).sum()
             )
+            reg = reg + p_scale * pair_sum * inv_h
         return reg
 
     def set_stage1_frozen(self, frozen: bool) -> None:
@@ -513,15 +602,13 @@ class D2OracleEncoder(nn.Module):
                 mod.eval()
         return self
 
-    def compute_fm_win_logit(
+    def compute_fm_win_components(
         self,
         hero_idx: torch.Tensor,
         is_radiant: torch.Tensor,
         pos_idx: torch.Tensor,
-        *,
-        include_map_bias: bool = True,
-    ) -> torch.Tensor:
-        """Compute exact team-antisymmetric BilinearFM win logit (+ optional map side bias)."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute exact team-antisymmetric BilinearFM (linear, synergy, counter) logits."""
         dtype = torch.float32
         active = (hero_idx > 0).to(dtype)  # [B, 10]
         rad_w = is_radiant.to(dtype) * active
@@ -530,7 +617,7 @@ class D2OracleEncoder(nn.Module):
 
         h_b = self.fm_h_bias(hero_idx).squeeze(-1).to(dtype)
         hp_b = self.fm_hp_bias(hero_idx * 5 + pos_idx).squeeze(-1).to(dtype)
-        logit = ((h_b + hp_b) * team_sign).sum(dim=1, keepdim=True)
+        linear = ((h_b + hp_b) * team_sign).sum(dim=1, keepdim=True)
 
         if self.fm_syn is not None:
             assert self.fm_cnt_a is not None and self.fm_cnt_b is not None and self.fm_drop is not None
@@ -543,7 +630,14 @@ class D2OracleEncoder(nn.Module):
             sq_r = ((u * u) * rw_3d).sum(dim=1)
             sum_d = (u * dw_3d).sum(dim=1)
             sq_d = ((u * u) * dw_3d).sum(dim=1)
-            syn = 0.5 * ((sum_r * sum_r - sq_r).sum(dim=1, keepdim=True) - (sum_d * sum_d - sq_d).sum(dim=1, keepdim=True)) * self.fm_scale
+            syn = (
+                0.5
+                * (
+                    (sum_r * sum_r - sq_r).sum(dim=1, keepdim=True)
+                    - (sum_d * sum_d - sq_d).sum(dim=1, keepdim=True)
+                )
+                * self.fm_scale
+            )
 
             ca = self.fm_drop(self.fm_cnt_a(hero_idx).to(dtype)) * act_3d
             cb = self.fm_drop(self.fm_cnt_b(hero_idx).to(dtype)) * act_3d
@@ -551,62 +645,87 @@ class D2OracleEncoder(nn.Module):
             cb_r = (cb * rw_3d).sum(dim=1)
             ca_d = (ca * dw_3d).sum(dim=1)
             cb_d = (cb * dw_3d).sum(dim=1)
-            cnt = ((ca_r * cb_d).sum(dim=1, keepdim=True) - (cb_r * ca_d).sum(dim=1, keepdim=True)) * self.fm_scale
+            cnt = (
+                (ca_r * cb_d).sum(dim=1, keepdim=True)
+                - (cb_r * ca_d).sum(dim=1, keepdim=True)
+            ) * self.fm_scale
+        else:
+            syn = torch.zeros_like(linear)
+            cnt = torch.zeros_like(linear)
 
-            logit = logit + syn + cnt
+        return linear, syn, cnt
 
+    def compute_fm_win_logit(
+        self,
+        hero_idx: torch.Tensor,
+        is_radiant: torch.Tensor,
+        pos_idx: torch.Tensor,
+        *,
+        include_map_bias: bool = True,
+    ) -> torch.Tensor:
+        """Compute exact team-antisymmetric BilinearFM win logit (+ optional map side bias)."""
+        linear, syn, cnt = self.compute_fm_win_components(hero_idx, is_radiant, pos_idx)
+        logit = linear + syn + cnt
         if include_map_bias:
-            logit = logit + self.rad_win_bias.to(dtype)
+            logit = logit + self.rad_win_bias.to(torch.float32)
         return logit
+
+    @torch.no_grad()
+    def decompose_win_logit(
+        self,
+        hero_idx: torch.Tensor,
+        is_radiant: torch.Tensor,
+        pos_idx: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        """Decompose Stage-1 win logit into linear, synergy, counter, and trunk residual terms."""
+        linear, syn, cnt = self.compute_fm_win_components(hero_idx, is_radiant, pos_idx)
+        s1 = self.forward_stage1(hero_idx, is_radiant, pos_idx)
+        fm_total = linear + syn + cnt + self.rad_win_bias.to(torch.float32)
+        win_res = s1["win_logit"].float() - fm_total
+        return {
+            "fm_linear": linear.squeeze(-1),
+            "fm_syn": syn.squeeze(-1),
+            "fm_cnt": cnt.squeeze(-1),
+            "win_res": win_res.squeeze(-1),
+            "win_logit": s1["win_logit"].float().squeeze(-1),
+        }
 
     def _compute_lane_logits5(
         self,
-        cls_out: torch.Tensor,
-        slot_memory: torch.Tensor,
+        cls_p: torch.Tensor,
+        slot_proj: torch.Tensor,
         is_radiant: torch.Tensor,
         pos_idx: torch.Tensor,
         active_w: torch.Tensor,
     ) -> torch.Tensor:
         """Predict 5-class ordinal lane logits [Top, Mid, Bot] x [RadStomp..DireStomp] cleanly."""
-        pos_onehot = self.pos_eye[pos_idx].to(slot_memory.dtype)  # [B, 10, 5]
-        rad_mask = is_radiant.to(slot_memory.dtype).unsqueeze(-1) * active_w  # [B, 10, 1]
-        dire_mask = (1.0 - is_radiant.to(slot_memory.dtype)).unsqueeze(-1) * active_w
+        pos_onehot = self.pos_eye[pos_idx].to(slot_proj.dtype)  # [B, 10, 5]
+        rad_mask = is_radiant.to(slot_proj.dtype).unsqueeze(-1) * active_w  # [B, 10, 1]
+        dire_mask = (1.0 - is_radiant.to(slot_proj.dtype)).unsqueeze(-1) * active_w
 
         rad_pos_w = pos_onehot * rad_mask
         dire_pos_w = pos_onehot * dire_mask
-        rad_by_pos = torch.bmm(rad_pos_w.transpose(1, 2), slot_memory) / rad_pos_w.sum(
+        rad_by_pos = torch.bmm(rad_pos_w.transpose(1, 2), slot_proj) / rad_pos_w.sum(
             dim=1
-        ).clamp(min=1.0).unsqueeze(-1)  # [B, 5, d]
-        dire_by_pos = torch.bmm(dire_pos_w.transpose(1, 2), slot_memory) / dire_pos_w.sum(
+        ).clamp(min=1.0).unsqueeze(-1)  # [B, 5, d_s1]
+        dire_by_pos = torch.bmm(dire_pos_w.transpose(1, 2), slot_proj) / dire_pos_w.sum(
             dim=1
-        ).clamp(min=1.0).unsqueeze(-1)  # [B, 5, d]
+        ).clamp(min=1.0).unsqueeze(-1)  # [B, 5, d_s1]
 
-        # Bot lane: Radiant Safe (0, 4) vs Dire Off (2, 3) -> [RadStomp, RadWin, Tie, DireWin, DireStomp]
+        # Bot lane: Radiant Safe (0, 4) vs Dire Off (2, 3) with all 4 2v2 cross-differences
+        r0, r4 = rad_by_pos[:, 0, :], rad_by_pos[:, 4, :]
+        d2, d3 = dire_by_pos[:, 2, :], dire_by_pos[:, 3, :]
         bot_in = torch.cat(
-            [
-                cls_out,
-                rad_by_pos[:, 0, :],
-                rad_by_pos[:, 4, :],
-                dire_by_pos[:, 2, :],
-                dire_by_pos[:, 3, :],
-                rad_by_pos[:, 0, :] - dire_by_pos[:, 2, :],
-                rad_by_pos[:, 4, :] - dire_by_pos[:, 3, :],
-            ],
+            [cls_p, r0, r4, d2, d3, r0 - d2, r0 - d3, r4 - d2, r4 - d3],
             dim=-1,
         )
         bot_logits5 = self.sidelane_head(bot_in)
 
         # Top lane: Dire Safe (0, 4) vs Radiant Off (2, 3), mirrored to Radiant-view classes
+        d0, d4 = dire_by_pos[:, 0, :], dire_by_pos[:, 4, :]
+        r2, r3 = rad_by_pos[:, 2, :], rad_by_pos[:, 3, :]
         top_in = torch.cat(
-            [
-                cls_out,
-                dire_by_pos[:, 0, :],
-                dire_by_pos[:, 4, :],
-                rad_by_pos[:, 2, :],
-                rad_by_pos[:, 3, :],
-                dire_by_pos[:, 0, :] - rad_by_pos[:, 2, :],
-                dire_by_pos[:, 4, :] - rad_by_pos[:, 3, :],
-            ],
+            [cls_p, d0, d4, r2, r3, d0 - r2, d0 - r3, d4 - r2, d4 - r3],
             dim=-1,
         )
         top_raw5 = self.sidelane_head(top_in)
@@ -624,11 +743,11 @@ class D2OracleEncoder(nn.Module):
         # Mid lane: antisymmetric advantage (stomp, win) + symmetric spread baseline (stomp, win, tie)
         m_r = rad_by_pos[:, 1, :]
         m_d = dire_by_pos[:, 1, :]
-        adv_r = self.mid_adv_head(torch.cat([cls_out, m_r, m_d, m_r - m_d], dim=-1))
-        adv_d = self.mid_adv_head(torch.cat([cls_out, m_d, m_r, m_d - m_r], dim=-1))
+        adv_r = self.mid_adv_head(torch.cat([cls_p, m_r, m_d, m_r - m_d], dim=-1))
+        adv_d = self.mid_adv_head(torch.cat([cls_p, m_d, m_r, m_d - m_r], dim=-1))
         adv = 0.5 * (adv_r - adv_d)  # [B, 2]: [stomp_adv, win_adv]
         sym = self.mid_sym_head(
-            torch.cat([cls_out, 0.5 * (m_r + m_d), torch.abs(m_r - m_d)], dim=-1)
+            torch.cat([cls_p, 0.5 * (m_r + m_d), torch.abs(m_r - m_d)], dim=-1)
         )  # [B, 3]: [stomp_base, win_base, tie_base]
         mid_logits5 = torch.cat(
             [
@@ -651,7 +770,7 @@ class D2OracleEncoder(nn.Module):
         is_radiant: torch.Tensor,
         pos_idx: torch.Tensor,
     ) -> torch.Tensor:
-        """Build [B, 10, 16] per-slot team-relative Stage-1 scenario conditioning vector."""
+        """Build [B, 10, 16] side-equivariant per-slot team-relative Stage-1 scenario vector."""
         bsz = is_radiant.shape[0]
         rad_f = is_radiant.to(scen_win.dtype).unsqueeze(-1)  # [B, 10, 1]
         team_sign = 2.0 * rad_f - 1.0  # +1 Radiant, -1 Dire
@@ -661,16 +780,22 @@ class D2OracleEncoder(nn.Module):
         dur_exp = dur_norm.unsqueeze(1).expand(bsz, 10, 1)
         own_lead10 = lead10_norm.unsqueeze(1).expand(bsz, 10, 2) * team_sign
 
-        lanes_rad_view = scen_lanes.unsqueeze(1).expand(bsz, 10, 3, 3)  # [Rad, Even, Dire]
-        lanes_dire_view = torch.cat(
+        # Canonical lane order per team: [Own_Offlane, Mid, Own_Safelane] with [OwnWin, Even, OppWin].
+        # Radiant: [Top, Mid, Bot] with [Rad, Even, Dire].
+        # Dire:    [Bot, Mid, Top] with [Dire, Even, Rad] -> exact mirror symmetry under team swap!
+        lanes_rad_view = scen_lanes.unsqueeze(1).expand(bsz, 10, 3, 3)
+        lanes_dire_cls = torch.cat(
             [lanes_rad_view[..., 2:3], lanes_rad_view[..., 1:2], lanes_rad_view[..., 0:1]],
             dim=-1,
-        )  # [Dire, Even, Rad]
+        )
+        lanes_dire_view = torch.cat(
+            [lanes_dire_cls[:, :, 2:3, :], lanes_dire_cls[:, :, 1:2, :], lanes_dire_cls[:, :, 0:1, :]],
+            dim=2,
+        )
         own_lanes = torch.where(rad_f.unsqueeze(-1) > 0.5, lanes_rad_view, lanes_dire_view)
 
-        slot_lane_idx = torch.where(
-            is_radiant > 0, self.rad_pos_to_lane[pos_idx], self.dire_pos_to_lane[pos_idx]
-        )
+        # Under canonical [Own_Offlane(0), Mid(1), Own_Safelane(2)], pos 0..4 maps to [2, 1, 0, 0, 2]
+        slot_lane_idx = self.rad_pos_to_lane[pos_idx]
         own_slot_lane = torch.gather(
             own_lanes,
             dim=2,
@@ -690,14 +815,14 @@ class D2OracleEncoder(nn.Module):
         pos_idx: torch.Tensor,
         scenario_vec: torch.Tensor,
     ) -> torch.Tensor:
-        """Fuse dedicated Stage-2 role/hero embeddings, FiLM scenario modulation, and Stage-2 Transformer."""
+        """Fuse dedicated side-equivariant Stage-2 embeddings, FiLM scenario, and Stage-2 Transformer."""
         bsz = hero_idx.shape[0]
         s2_h = self.s2_hero_emb(hero_idx)
         s2_p = self.s2_pos_emb(pos_idx)
-        s2_t = self.s2_team_emb(is_radiant)
         active_f = (hero_idx > 0).to(s2_h.dtype)  # [B, 10]
+        active_w = active_f.unsqueeze(-1)
         s2_hp = self.s2_hp_fuse(torch.cat([s2_h, s2_p, s2_h * s2_p], dim=-1))
-        s2_tok = (s2_hp + s2_t) * active_f.unsqueeze(-1)
+        s2_tok = s2_hp * active_w
 
         base_mem = self.s2_in_proj(torch.cat([s1_slot_memory, s2_tok], dim=-1))
 
@@ -710,11 +835,23 @@ class D2OracleEncoder(nn.Module):
         out = self.stage2_norm(modulated + delta)
 
         if len(self.stage2_layers) > 0:
+            rad_f = is_radiant.to(torch.float32)
+            dire_f = 1.0 - rad_f
+            same = rad_f.unsqueeze(2) * rad_f.unsqueeze(1) + dire_f.unsqueeze(2) * dire_f.unsqueeze(1)
+            off_diag = self.pair_off_diag
+            diag = 1.0 - off_diag
+            s2_rel_bias = (
+                (same * off_diag).unsqueeze(1) * self.s2_same_team_bias
+                + ((1.0 - same) * off_diag).unsqueeze(1) * self.s2_opp_team_bias
+                + diag.unsqueeze(1) * self.s2_self_bias
+            )  # [B, H, 10, 10]
             s2_key_bias = ((1.0 - (hero_idx > 0).to(torch.float32)) * -1e4).view(bsz, 1, 1, 10)
+            s2_attn_bias = s2_rel_bias + s2_key_bias
             for layer in self.stage2_layers:
-                out = layer(out, attn_bias=s2_key_bias)
+                out = layer(out, attn_bias=s2_attn_bias)
             out = self.stage2_out_norm(out)
-        return out
+        # Re-zero empty slots cleanly for partial drafts and downstream decoder key masking
+        return out * active_w
 
     def forward_stage1(
         self,
@@ -777,20 +914,26 @@ class D2OracleEncoder(nn.Module):
         rad_pool = (slot_memory * rad_w).sum(dim=1) / rad_w.sum(dim=1).clamp(min=1.0)
         dire_pool = (slot_memory * dire_w).sum(dim=1) / dire_w.sum(dim=1).clamp(min=1.0)
 
-        # Standalone BilinearFM (+ optional bounded antisymmetric trunk residual)
+        # Standalone BilinearFM (+ optional bounded antisymmetric trunk residual with full detach)
         win_logit = self.compute_fm_win_logit(hero_idx, is_radiant, pos_idx, include_map_bias=True)
         if self.win_res_mlp is not None and self.win_trunk_scale > 0.0:
-            rp_d, dp_d = rad_pool.detach(), dire_pool.detach()
-            s_rd = self.win_res_mlp(torch.cat([cls_out, rp_d, dp_d, rp_d - dp_d], dim=-1))
-            s_dr = self.win_res_mlp(torch.cat([cls_out, dp_d, rp_d, dp_d - rp_d], dim=-1))
+            cls_d, rp_d, dp_d = cls_out.detach(), rad_pool.detach(), dire_pool.detach()
+            s_rd = self.win_res_mlp(torch.cat([cls_d, rp_d, dp_d, rp_d - dp_d], dim=-1))
+            s_dr = self.win_res_mlp(torch.cat([cls_d, dp_d, rp_d, dp_d - rp_d], dim=-1))
             win_logit = win_logit + self.win_trunk_scale * torch.tanh(0.5 * (s_rd - s_dr).float())
 
         temp = self.win_temperature.clamp(min=0.25, max=4.0)
         win_prob = torch.sigmoid(win_logit / temp)
 
+        # Shared bottleneck projection for compact Stage-1 match heads
+        cls_p = self.s1_head_proj(cls_out)
+        slot_p = self.s1_head_proj(slot_memory) * active_w
+        rad_pool_p = (slot_p * rad_w).sum(dim=1) / rad_w.sum(dim=1).clamp(min=1.0)
+        dire_pool_p = (slot_p * dire_w).sum(dim=1) / dire_w.sum(dim=1).clamp(min=1.0)
+
         # Strictly team-swap invariant duration quantiles
         dur_in = torch.cat(
-            [cls_out, 0.5 * (rad_pool + dire_pool), torch.abs(rad_pool - dire_pool)], dim=-1
+            [cls_p, 0.5 * (rad_pool_p + dire_pool_p), torch.abs(rad_pool_p - dire_pool_p)], dim=-1
         )
         dur_raw = self.duration_head(dur_in.float())
         p50 = MIN_MATCH_DURATION_MIN + F.softplus(dur_raw[:, 0:1])
@@ -802,7 +945,7 @@ class D2OracleEncoder(nn.Module):
 
         # 5-class ordinal mirror lanes collapsed cleanly to 3-class [Rad, Even, Dire]
         lane_logits5 = self._compute_lane_logits5(
-            cls_out, slot_memory, is_radiant, pos_idx, active_w
+            cls_p, slot_p, is_radiant, pos_idx, active_w
         )
         lane_probs5 = torch.softmax(lane_logits5.float(), dim=-1)
         lane_probs = torch.stack(
@@ -817,10 +960,10 @@ class D2OracleEncoder(nn.Module):
 
         # Antisymmetric @10m gold/XP leads
         l_rd = self.lead10_head(
-            torch.cat([cls_out, rad_pool, dire_pool, rad_pool - dire_pool], dim=-1)
+            torch.cat([cls_p, rad_pool_p, dire_pool_p, rad_pool_p - dire_pool_p], dim=-1)
         )
         l_dr = self.lead10_head(
-            torch.cat([cls_out, dire_pool, rad_pool, dire_pool - rad_pool], dim=-1)
+            torch.cat([cls_p, dire_pool_p, rad_pool_p, dire_pool_p - rad_pool_p], dim=-1)
         )
         lead10 = (0.5 * (l_rd - l_dr).float()) * GOLD_XP_LEAD_SCALE  # [B, 2]
 
@@ -916,7 +1059,11 @@ class D2OracleEncoder(nn.Module):
         )
 
         combat_rates = F.softplus(self.combat_rate_head(cond_slot_memory).float()) * DPM_HPM_SCALE
-        combat_share_logits = self.combat_share_head(cond_slot_memory).view(bsz, 2, 5, 4)
+        active_team = (hero_idx > 0).to(torch.float32).view(bsz, 2, 5, 1)
+        combat_share_logits = (
+            self.combat_share_head(cond_slot_memory).float().view(bsz, 2, 5, 4)
+            + (1.0 - active_team) * -1e4
+        )
         combat_shares = F.softmax(combat_share_logits, dim=2)
 
         econ_raw = self.econ_kda_head(cond_slot_memory).float().view(bsz, 10, 6, 3)
@@ -946,6 +1093,7 @@ class D2OracleEncoder(nn.Module):
             "combat_shares": combat_shares,
             "econ_kda_quantiles": econ_kda_quantiles,
             "skill_logits": skill_logits,
+            "skill_rank_caps": self.skill_rank_caps[hero_idx],
             "talent_logits": talent_logits,
             "slot_memory": cond_slot_memory,
         }
@@ -1033,9 +1181,12 @@ class D2OracleItemDecoder(nn.Module):
         pos_weights = self.step_emb.weight[:seq_len].unsqueeze(0)
         x = self.drop(self.item_emb(item_seq) + pos_weights + target_ctx)
         causal = self.causal_bias[:seq_len, :seq_len].unsqueeze(0).unsqueeze(0)
+        # Derive key-padding bias from zeroed empty slots in slot_memory without changing ONNX I/O
+        mem_active = (slot_memory.abs().sum(dim=-1) > 1e-6).to(slot_memory.dtype)
+        mem_key_bias = ((1.0 - mem_active) * -1e4).unsqueeze(1).unsqueeze(2)
 
         for layer in self.layers:
-            x = layer(x, slot_memory, causal)
+            x = layer(x, slot_memory, causal, mem_key_bias=mem_key_bias)
         x = self.final_norm(x)
 
         next_item_logits = self.item_head(x)
@@ -1046,10 +1197,16 @@ class D2OracleItemDecoder(nn.Module):
 class D2OracleModel(nn.Module):
     """Combined multi-task training module wrapping D2OracleEncoder and D2OracleItemDecoder."""
 
-    def __init__(self, spec: ModelSpec, skill_mask: torch.BoolTensor) -> None:
+    def __init__(
+        self,
+        spec: ModelSpec,
+        skill_mask: torch.BoolTensor,
+        *,
+        skill_rank_caps: torch.Tensor | None = None,
+    ) -> None:
         super().__init__()
         self.spec = spec
-        self.encoder = D2OracleEncoder(spec, skill_mask)
+        self.encoder = D2OracleEncoder(spec, skill_mask, skill_rank_caps=skill_rank_caps)
         self.item_decoder = D2OracleItemDecoder(spec)
 
     def set_stage1_frozen(self, frozen: bool) -> None:
@@ -1134,7 +1291,8 @@ class D2OracleModel(nn.Module):
         bos_id: int = 1,
         eos_id: int = 2,
         eos_penalty: float | None = None,
-        eos_stop_prob: float | None = None,
+        eos_stop_prob: float | Sequence[float] | None = None,
+        pos_idx: torch.Tensor | None = None,
         max_minute: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Autoregressively decode greedy key item IDs and minutes for all 10 slots."""
@@ -1142,7 +1300,14 @@ class D2OracleModel(nn.Module):
         bsz, _, d = slot_memory.shape
         steps = max_steps or (self.spec.max_item_len - 1)
         eff_eos_penalty = float(self.spec.eos_logit_penalty if eos_penalty is None else eos_penalty)
-        eff_stop_prob = float(self.spec.eos_stop_prob if eos_stop_prob is None else eos_stop_prob)
+        if eos_stop_prob is None:
+            raw_stop: float | Sequence[float] = (
+                self.spec.eos_stop_prob_by_pos
+                if self.spec.eos_stop_prob_by_pos is not None
+                else self.spec.eos_stop_prob
+            )
+        else:
+            raw_stop = eos_stop_prob
         eff_max_min = float(max_minute) if (max_minute is not None and max_minute > 0.0) else None
         device = slot_memory.device
 
@@ -1157,6 +1322,21 @@ class D2OracleModel(nn.Module):
         )
 
         n_streams = bsz * 10
+        if isinstance(raw_stop, Sequence):
+            if len(raw_stop) != 5:
+                raise ValueError(f"eos_stop_prob_by_pos must have 5 entries, got {len(raw_stop)}")
+            stop_table = torch.tensor([float(x) for x in raw_stop], device=device, dtype=torch.float32)
+            if pos_idx is not None:
+                flat_pos = pos_idx.to(device=device, dtype=torch.long).reshape(n_streams).clamp(0, 4)
+            else:
+                flat_pos = target_slots % 5
+            stop_thresh = stop_table[flat_pos]  # [n_streams]
+            use_stop_thresh = bool((stop_thresh > 0.0).any().item())
+        else:
+            s_val = float(raw_stop)
+            stop_thresh = torch.full((n_streams,), s_val, device=device, dtype=torch.float32)
+            use_stop_thresh = s_val > 0.0
+
         seq = torch.full((n_streams, 1), bos_id, dtype=torch.long, device=device)
         finished = torch.zeros((n_streams,), dtype=torch.bool, device=device)
         last_min = torch.zeros((n_streams,), dtype=torch.float32, device=device)
@@ -1174,10 +1354,10 @@ class D2OracleModel(nn.Module):
                 if valid_prev.any():
                     rows = torch.nonzero(valid_prev, as_tuple=False).squeeze(-1)
                     step_logits[rows, prev_tok[rows]] = -1e9
-            if eff_stop_prob > 0.0:
+            if use_stop_thresh:
                 probs = F.softmax(step_logits, dim=-1)
                 has_item = (step_logits[:, 3:] > -1e8).any(dim=-1)
-                block_eos = has_item & (probs[:, eos_id] < eff_stop_prob)
+                block_eos = has_item & (probs[:, eos_id] < stop_thresh)
                 if block_eos.any():
                     step_logits[block_eos, eos_id] = -1e9
             if eff_eos_penalty != 0.0:

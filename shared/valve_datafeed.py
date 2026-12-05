@@ -185,8 +185,43 @@ async def _fetch_all_herodata(
             return heroes[0] if heroes and isinstance(heroes[0], dict) else None
 
     try:
-        raw_results = await asyncio.gather(*(_one(int(h["id"])) for h in hero_list))
-        heroes_out = [h for h in raw_results if h is not None and h.get("id") is not None]
+        hero_ids = [int(h["id"]) for h in hero_list]
+        raw_results = await asyncio.gather(
+            *(_one(hid) for hid in hero_ids),
+            return_exceptions=True,
+        )
+        heroes_out: list[dict[str, Any]] = []
+        failed_ids: list[int] = []
+        for hid, res in zip(hero_ids, raw_results, strict=True):
+            if isinstance(res, BaseException):
+                if isinstance(res, asyncio.CancelledError):
+                    raise res
+                logger.warning(
+                    "Valve herodata fetch failed for hero_id=%d (%s); retrying once",
+                    hid,
+                    res,
+                )
+                failed_ids.append(hid)
+            elif res is not None and res.get("id") is not None:
+                heroes_out.append(res)
+
+        if failed_ids:
+            retry_results = await asyncio.gather(
+                *(_one(hid) for hid in failed_ids),
+                return_exceptions=True,
+            )
+            for hid, res in zip(failed_ids, retry_results, strict=True):
+                if isinstance(res, BaseException):
+                    if isinstance(res, asyncio.CancelledError):
+                        raise res
+                    logger.warning(
+                        "Valve herodata retry failed for hero_id=%d (%s); skipping entry",
+                        hid,
+                        res,
+                    )
+                elif res is not None and res.get("id") is not None:
+                    heroes_out.append(res)
+
         if not heroes_out:
             raise ValueError("Valve herodata returned zero hero records")
         by_id = {str(int(h["id"])): h for h in heroes_out}
@@ -250,11 +285,43 @@ async def _fetch_all_itemdata(
             return items[0] if items and isinstance(items[0], dict) else None
 
     try:
-        raw_results = await asyncio.gather(*(_one(int(it["id"])) for it in candidates))
+        item_ids = [int(it["id"]) for it in candidates]
+        raw_results = await asyncio.gather(
+            *(_one(iid) for iid in item_ids),
+            return_exceptions=True,
+        )
         by_id_int: dict[int, dict[str, Any]] = {}
-        for item in raw_results:
-            if item is not None and item.get("id") is not None:
-                by_id_int[int(item["id"])] = item
+        failed_ids: list[int] = []
+        for iid, res in zip(item_ids, raw_results, strict=True):
+            if isinstance(res, BaseException):
+                if isinstance(res, asyncio.CancelledError):
+                    raise res
+                logger.warning(
+                    "Valve itemdata fetch failed for item_id=%d (%s); retrying once",
+                    iid,
+                    res,
+                )
+                failed_ids.append(iid)
+            elif res is not None and res.get("id") is not None:
+                by_id_int[int(res["id"])] = res
+
+        if failed_ids:
+            retry_results = await asyncio.gather(
+                *(_one(iid) for iid in failed_ids),
+                return_exceptions=True,
+            )
+            for iid, res in zip(failed_ids, retry_results, strict=True):
+                if isinstance(res, BaseException):
+                    if isinstance(res, asyncio.CancelledError):
+                        raise res
+                    logger.warning(
+                        "Valve itemdata retry failed for item_id=%d (%s); skipping entry",
+                        iid,
+                        res,
+                    )
+                elif res is not None and res.get("id") is not None:
+                    by_id_int[int(res["id"])] = res
+
         if candidates and not by_id_int:
             raise ValueError("Valve itemdata returned zero item records")
         _write_cache_json(

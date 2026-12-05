@@ -71,22 +71,25 @@ def test_db_players_queue_priority_and_patch_reset(tmp_path: Path) -> None:
 
         assert db.pop_pending_matches(limit=10) == []
         assert db.get_meta("opendota_public_cursor") is None
-        # Player seeds remain known, with reset cursors so BFS starts fresh on new patch
+        # Stale low-priority seeds (priority <= 1: 10, 20) are pruned; active-patch player 30 is kept & demoted
         popped_reset = db.pop_players_for_bfs(limit=10, cooldown_seconds=1800)
-        assert [p[0] for p in popped_reset] == [30, 10, 20]
+        assert [p[0] for p in popped_reset] == [30]
         assert all(p[1] is None for p in popped_reset)
 
         # Newly discovered active-patch players (priority >= 10) pop ahead of demoted old-patch seeds
         db.enqueue_players([40], source="match_bfs", priority=10)
         popped_new_patch = db.pop_players_for_bfs(limit=10, cooldown_seconds=1800)
-        assert [p[0] for p in popped_new_patch] == [40, 30, 10, 20]
+        assert [p[0] for p in popped_new_patch] == [40, 30]
+
+        # min_priority=10 filters strictly to confirmed active-patch Immortal players (excludes demoted 30)
+        assert [p[0] for p in db.pop_players_for_bfs(limit=10, cooldown_seconds=1800, min_priority=10)] == [40]
 
         # Cooldown-ready active-patch players (priority >= 10) also pop ahead of unfetched low-priority seeds (< 10)
         db.mark_player_fetched(40, 9010)
         db._conn.execute("UPDATE players_queue SET last_fetched_at = last_fetched_at - 3600 WHERE steam_account_id = 40")
         db._conn.commit()
         popped_cooldown_active = db.pop_players_for_bfs(limit=10, cooldown_seconds=1800)
-        assert [p[0] for p in popped_cooldown_active] == [40, 30, 10, 20]
+        assert [p[0] for p in popped_cooldown_active] == [40, 30]
     finally:
         db.close()
 
@@ -189,5 +192,58 @@ def test_db_partial_indexes_batch_operations_and_wal_cap(tmp_path: Path) -> None
         assert db.count_buffered_matches(190) == 1
         db.delete_buffered_matches([201])
         assert db.count_buffered_matches(190) == 0
+    finally:
+        db.close()
+
+
+def test_db_incremental_vacuum_noop_upsert_guards_and_chunked_deletes(tmp_path: Path) -> None:
+    db = CollectorDB(tmp_path / "hardening.sqlite3")
+    try:
+        # 1. Incremental auto_vacuum enabled on new DBs + new indexes created
+        auto_vac = db._conn.execute("PRAGMA auto_vacuum;").fetchone()[0]
+        assert int(auto_vac) == 2  # 2 = INCREMENTAL
+        all_indexes = {
+            row[0]
+            for row in db._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            ).fetchall()
+        }
+        assert "idx_players_queue_prio_fetched" in all_indexes
+        assert "idx_match_queue_status_updated" in all_indexes
+
+        # 2. ON CONFLICT DO UPDATE WHERE avoids rewriting unchanged rows (zero WAL write amp)
+        db.set_meta("k1", "v1")
+        before_meta = db._conn.total_changes
+        db.set_meta("k1", "v1")
+        assert db._conn.total_changes == before_meta
+        db.set_meta("k1", "v2")
+        assert db._conn.total_changes == before_meta + 1
+
+        assert db.enqueue_players([5001, 5002], source="match_bfs", priority=10) == 2
+        before_players = db._conn.total_changes
+        assert db.enqueue_players([5001, 5002], source="match_bfs", priority=10) == 0
+        assert db._conn.total_changes == before_players
+        # Upgrading priority (10 -> 15) DOES write
+        assert db.enqueue_players([5001], source="steam_live", priority=15) == 1
+
+        # 3. Chunked delete_buffered_matches handles > 500 IDs cleanly + iter_buffered_matches_chunks streams
+        mids = list(range(10000, 11250))
+        with db._conn:
+            db._conn.executemany(
+                "INSERT INTO match_buffer (match_id, game_version_id, payload_json, created_at) "
+                "VALUES (?, 190, ?, ?)",
+                [(mid, f'{{"match_id":{mid},"start_datetime":1000}}', mid) for mid in mids],
+            )
+        assert db.count_buffered_matches(190) == 1250
+        chunks = list(db.iter_buffered_matches_chunks(190, chunk_size=400))
+        assert [len(c) for c in chunks] == [400, 400, 400, 50]
+
+        # Re-tag buffered gv_id cleanly (Valve-ahead synthetic ID reconciliation)
+        assert db.migrate_buffered_game_version(190, 192) == 1250
+        assert db.count_buffered_matches(190) == 0
+        assert db.count_buffered_matches(192) == 1250
+
+        db.delete_buffered_matches(mids)
+        assert db.count_buffered_matches(192) == 0
     finally:
         db.close()

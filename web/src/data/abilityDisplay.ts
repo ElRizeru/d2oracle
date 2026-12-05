@@ -430,7 +430,7 @@ export function getMaxAbilityRanks(
 ): number {
   const baseCap =
     heroId === INVOKER_HERO_ID && entry.origSlotIdx < 3
-      ? 7
+      ? 8
       : entry.isUltimate
         ? 3
         : 4;

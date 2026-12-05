@@ -1,13 +1,17 @@
 import {
   Fragment,
+  forwardRef,
+  useCallback,
   useEffect,
+  useImperativeHandle,
   useMemo,
+  useRef,
   useState,
   type FocusEvent,
   type PointerEvent,
   type ReactNode,
 } from "react";
-import { Check, ChevronDown, ChevronRight, ChevronUp, X } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, ChevronUp, Copy, X } from "lucide-react";
 
 import {
   getAbilityColorKey,
@@ -19,15 +23,17 @@ import {
 } from "../data/abilityDisplay";
 import { ROLE_NAMES } from "../data/draftPresets";
 import { formatTimingShort, splitBootsAndCoreItems } from "../data/itemDisplay";
+import { useMediaQuery } from "../hooks/useMediaQuery";
 import {
+  computeCombatSharePercentages,
   formatRangeText,
   summarizeEarlySkillBuild,
+  type RoundedCombatShares,
 } from "../ml/decoder";
 import type {
   CombatShareStat,
   DraftPrediction,
   HeroPrediction,
-  MatchPaceOption,
   PredictedItem,
   TalentChoice,
   TeamSide,
@@ -39,17 +45,13 @@ import { HeroPortraitImg } from "./HeroPortraitImg";
 interface BuildInspectorProps {
   prediction: DraftPrediction | null;
   vocab: VocabJson | null;
-  matchPace: MatchPaceOption;
 }
 
 type TeamFilter = "all" | "radiant" | "dire";
 type PrimaryTab = "builds" | "scoreboard" | "focus";
 type BuildsSubTab = "summary" | "timeline" | "abilities";
 
-interface TooltipData {
-  x: number;
-  yTop: number;
-  yBottom: number;
+interface TooltipPayload {
   kicker?: string;
   title?: string;
   detail?: string;
@@ -59,8 +61,56 @@ interface TooltipData {
   talents?: readonly TalentChoice[];
 }
 
-const ULT_LEVEL_CHECKPOINTS = new Set([6, 12, 18]);
+interface TooltipData extends TooltipPayload {
+  x: number;
+  yTop: number;
+  yBottom: number;
+}
+
+interface FloatingTooltipHandle {
+  showFromElement: (el: HTMLElement, data: TooltipPayload) => void;
+  hide: () => void;
+}
+
+const STANDARD_ULT_LEVEL_CHECKPOINTS: ReadonlySet<number> = new Set([6, 12, 18]);
+const MEEPO_ULT_LEVEL_CHECKPOINTS: ReadonlySet<number> = new Set([2, 10, 17]);
+const EMPTY_ULT_LEVEL_CHECKPOINTS: ReadonlySet<number> = new Set();
 const LEVELS_1_TO_18 = Array.from({ length: 18 }, (_, i) => i + 1);
+
+export function getUltCheckpointsForHero(heroId: number): ReadonlySet<number> {
+  if (heroId === 74) return EMPTY_ULT_LEVEL_CHECKPOINTS;
+  if (heroId === 82) return MEEPO_ULT_LEVEL_CHECKPOINTS;
+  return STANDARD_ULT_LEVEL_CHECKPOINTS;
+}
+
+export function formatHeroBuildText(hp: HeroPrediction): string {
+  const sideLabel = hp.side === "radiant" ? "Radiant" : "Dire";
+  const roleLabel = ROLE_NAMES[hp.position].full;
+  const header = `${hp.hero.display_name} (${sideLabel} · ${roleLabel})`;
+
+  const itemsText =
+    hp.items.length > 0
+      ? hp.items
+          .map((it) => `${it.displayName} (${formatTimingShort(it.expectedMinute)})`)
+          .join(" → ")
+      : "None";
+
+  const skillsText = hp.skills
+    .map((st) => (st.kind === "attribute" ? "+2" : st.shortTag))
+    .join(" ");
+
+  const talentsText = [...hp.talents]
+    .sort((a, b) => a.tier - b.tier)
+    .map((t) => `Lv${t.tier}: ${t.displayName}`)
+    .join(" | ");
+
+  return [
+    header,
+    `Items: ${itemsText}`,
+    `Skills (1–18): ${skillsText}`,
+    `Talents: ${talentsText}`,
+  ].join("\n");
+}
 
 function renderSlashBreakText(text: string): ReactNode {
   if (!text.includes("/")) {
@@ -149,7 +199,6 @@ function layoutTimelineItems(
       if (clampedPct - lastRow1Pct >= 7.0) {
         tierRow = 1;
       } else {
-        // Both upper and lower bands are crowded at this timestamp; advance gently on whichever band is freer.
         if (lastRow0Pct <= lastRow1Pct) {
           tierRow = 0;
           adjustedPct = Math.min(96, lastRow0Pct + 7.0);
@@ -174,19 +223,152 @@ function layoutTimelineItems(
   });
 }
 
+/**
+ * Isolated tooltip overlay owning its own state so pointer hovers never re-render BuildInspector.
+ */
+const FloatingTooltipOverlay = forwardRef<FloatingTooltipHandle>(
+  function FloatingTooltipOverlay(_props, ref) {
+    const [tooltip, setTooltip] = useState<TooltipData | null>(null);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        showFromElement(el: HTMLElement, data: TooltipPayload) {
+          const rect = el.getBoundingClientRect();
+          setTooltip({
+            ...data,
+            x: rect.left + rect.width / 2,
+            yTop: rect.top,
+            yBottom: rect.bottom,
+          });
+        },
+        hide() {
+          setTooltip(null);
+        },
+      }),
+      [],
+    );
+
+    useEffect(() => {
+      if (!tooltip) return;
+      const clear = () => setTooltip(null);
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          setTooltip(null);
+        }
+      };
+      window.addEventListener("scroll", clear, { passive: true, capture: true });
+      window.addEventListener("resize", clear, { passive: true });
+      window.addEventListener("keydown", onKeyDown);
+      return () => {
+        window.removeEventListener("scroll", clear, true);
+        window.removeEventListener("resize", clear);
+        window.removeEventListener("keydown", onKeyDown);
+      };
+    }, [tooltip]);
+
+    if (!tooltip || typeof window === "undefined") {
+      return null;
+    }
+
+    const hasTalents = Boolean(tooltip.talents && tooltip.talents.length > 0);
+    const placeBelow = tooltip.yTop < (hasTalents ? 150 : 90);
+    const desiredPad = hasTalents ? 260 : 135;
+    const halfPad = Math.min(desiredPad, window.innerWidth / 2);
+    const clampedX = Math.max(halfPad, Math.min(window.innerWidth - halfPad, tooltip.x));
+    const anchorY = placeBelow ? tooltip.yBottom + 8 : tooltip.yTop - 8;
+
+    return (
+      <div
+        className={`floating-tip ${placeBelow ? "is-below" : "is-above"} ${hasTalents ? "floating-tip--talents" : ""}`}
+        role="tooltip"
+        style={{ left: `${clampedX}px`, top: `${anchorY}px` }}
+      >
+        {tooltip.kicker ? (
+          <span className="floating-tip__kicker measured">{tooltip.kicker}</span>
+        ) : null}
+        {tooltip.title ? (
+          <div className="floating-tip__head">
+            {tooltip.skillBadge ? (
+              <span
+                className={`ability-matrix__key ability-matrix__key--${tooltip.skillColorKey ?? "q"} measured`}
+              >
+                {tooltip.skillBadge}
+              </span>
+            ) : null}
+            <span className="floating-tip__title">{tooltip.title}</span>
+          </div>
+        ) : null}
+        {tooltip.detail ? (
+          <span className="floating-tip__detail measured">{tooltip.detail}</span>
+        ) : null}
+        {tooltip.skillLevels !== undefined ? (
+          tooltip.skillLevels.length > 0 ? (
+            <div className="floating-skill-levels">
+              <span className="floating-skill-levels__label">Leveled at</span>
+              <div className="floating-skill-levels__pills">
+                {tooltip.skillLevels.map((lvl) => (
+                  <span
+                    key={lvl}
+                    className={`floating-lvl-pill measured ${lvl <= 6 ? "is-early" : ""}`}
+                  >
+                    {lvl}
+                  </span>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <span className="floating-tip__muted">Not leveled</span>
+          )
+        ) : null}
+        {hasTalents && tooltip.talents ? (
+          <div className="floating-talent-grid">
+            {tooltip.talents.map((tal, idx) => {
+              const leftOpt = tal.options[0];
+              const rightOpt = tal.options[1];
+              const rowStyle = { gridRow: idx + 1 };
+              return (
+                <Fragment key={tal.tier}>
+                  <span
+                    style={{ ...rowStyle, gridColumn: 1 }}
+                    className={`floating-talent-text is-left ${leftOpt?.chosen ? "is-chosen" : "is-unchosen"}`}
+                  >
+                    {leftOpt ? renderSlashBreakText(leftOpt.displayName) : "—"}
+                  </span>
+                  <span
+                    style={{ ...rowStyle, gridColumn: 3 }}
+                    className={`floating-talent-text is-right ${rightOpt?.chosen ? "is-chosen" : "is-unchosen"}`}
+                  >
+                    {rightOpt ? renderSlashBreakText(rightOpt.displayName) : "—"}
+                  </span>
+                </Fragment>
+              );
+            })}
+            <div className="floating-talent-center">
+              <TalentTreeGlyph talents={tooltip.talents} size={74} />
+            </div>
+          </div>
+        ) : null}
+      </div>
+    );
+  },
+);
+
 function CombatCellContent({
   stat,
+  sharePct,
   side,
   showShare,
   unit = "DPM",
 }: {
   stat: CombatShareStat;
+  sharePct: number;
   side: TeamSide;
   showShare: boolean;
   unit?: "DPM" | "HPM";
 }) {
   const rate = Math.round(stat.dpm);
-  const pct = Math.max(0, Math.min(100, Math.round(stat.teamShare * 100)));
+  const pct = Math.max(0, Math.min(100, sharePct));
   const quietHeal = unit === "HPM" && isQuietHeal(stat, showShare);
 
   if (quietHeal) {
@@ -219,18 +401,20 @@ function CombatCellContent({
 function CombatMeterRow({
   label,
   stat,
+  sharePct,
   side,
   unit,
   showShare,
 }: {
   label: string;
   stat: CombatShareStat;
+  sharePct: number;
   side: TeamSide;
   unit: "DPM" | "HPM";
   showShare: boolean;
 }) {
   const rate = Math.round(stat.dpm);
-  const pct = Math.max(0, Math.min(100, Math.round(stat.teamShare * 100)));
+  const pct = Math.max(0, Math.min(100, sharePct));
   const quietHeal = unit === "HPM" && isQuietHeal(stat, showShare);
 
   return (
@@ -269,7 +453,7 @@ function AbilityPipSummary({
 }: {
   hp: HeroPrediction;
   entries: readonly LevelableSkillEntry[];
-  bindTip: (data: Omit<TooltipData, "x" | "yTop" | "yBottom">) => Record<string, unknown>;
+  bindTip: (data: TooltipPayload) => Record<string, unknown>;
   compact?: boolean;
   iconSize?: number;
 }) {
@@ -308,7 +492,6 @@ function AbilityPipSummary({
                 width={size}
                 height={size}
                 decorative
-                priority
               />
             </span>
             <span className="ability-pip-item__dots" aria-hidden="true">
@@ -330,15 +513,69 @@ function HeroDetailContent({
   hp,
   prediction,
   vocab,
+  sharePcts,
   bindTip,
   onCloseInline,
 }: {
   hp: HeroPrediction;
   prediction: DraftPrediction;
   vocab: VocabJson;
-  bindTip: (data: Omit<TooltipData, "x" | "yTop" | "yBottom">) => Record<string, unknown>;
+  sharePcts: RoundedCombatShares;
+  bindTip: (data: TooltipPayload) => Record<string, unknown>;
   onCloseInline?: () => void;
 }) {
+  const [copiedBuild, setCopiedBuild] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setCopiedBuild(false);
+  }, [hp.slotIdx, hp.hero.id]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyBuild = async () => {
+    const text = formatHeroBuildText(hp);
+    let ok = false;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      } catch {
+        ok = false;
+      }
+    }
+    if (!ok && typeof document !== "undefined") {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
+      setCopiedBuild(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedBuild(false);
+      }, 1800);
+    }
+  };
+
   const skillEntries = getLevelableSkillEntries(hp.hero, vocab.abilities.by_id);
   const earlySummary = summarizeEarlySkillBuild(hp.hero, hp.skills, vocab.abilities.by_id);
   const totalItemsCost = hp.items.reduce((sum, it) => sum + it.cost, 0);
@@ -350,21 +587,12 @@ function HeroDetailContent({
         map.set(tal.tier, tal);
       }
     }
-    const pickedTalents = hp.skills.filter((s) => s.kind === "talent");
-    const ascTalents = [...hp.talents].sort((a, b) => a.tier - b.tier);
-    pickedTalents.forEach((step, idx) => {
-      const tal = ascTalents[idx];
-      if (tal) {
-        map.set(step.level, tal);
-      }
-    });
     return map;
-  }, [hp.skills, hp.talents]);
+  }, [hp.talents]);
 
-  const showUltColumns = hp.hero.id !== 74;
+  const ultCheckpoints = getUltCheckpointsForHero(hp.hero.id);
   const hasBonusTrack =
-    talentByLevelMap.size > 0 ||
-    hp.skills.some((s) => s.kind === "talent" || s.kind === "attribute");
+    talentByLevelMap.size > 0 || hp.skills.some((s) => s.kind === "attribute");
 
   return (
     <div className="hero-detail-panel">
@@ -425,6 +653,20 @@ function HeroDetailContent({
               <strong>{formatTotalGold(totalItemsCost)}</strong>
             </span>
           ) : null}
+          <button
+            type="button"
+            className={`btn btn--quiet detail-copy-btn ${copiedBuild ? "is-copied" : ""}`}
+            onClick={() => void handleCopyBuild()}
+            aria-label={`Copy ${hp.hero.display_name} build summary`}
+            title="Copy build summary"
+          >
+            {copiedBuild ? (
+              <Check size={13} aria-hidden="true" />
+            ) : (
+              <Copy size={13} aria-hidden="true" />
+            )}
+            <span>{copiedBuild ? "Copied!" : "Copy build"}</span>
+          </button>
           {onCloseInline ? (
             <button
               type="button"
@@ -515,13 +757,12 @@ function HeroDetailContent({
                       Skill
                     </th>
                     {hp.skills.map((st) => {
-                      const isUltCol = showUltColumns && ULT_LEVEL_CHECKPOINTS.has(st.level);
-                      const isSkippedCol = st.kind === "empty";
+                      const isUltCol = ultCheckpoints.has(st.level);
                       return (
                         <th
                           key={st.level}
                           scope="col"
-                          className={`measured ${isUltCol ? "is-ult-col" : ""} ${isSkippedCol ? "is-skipped-col" : ""}`}
+                          className={`measured ${isUltCol ? "is-ult-col" : ""}`}
                         >
                           {st.level}
                         </th>
@@ -551,7 +792,7 @@ function HeroDetailContent({
                         {hp.skills.map((st) => {
                           const hit =
                             st.kind === "ability" && st.slotClass === entry.origSlotIdx;
-                          const isUltCol = showUltColumns && ULT_LEVEL_CHECKPOINTS.has(st.level);
+                          const isUltCol = ultCheckpoints.has(st.level);
                           return (
                             <td
                               key={st.level}
@@ -576,7 +817,6 @@ function HeroDetailContent({
                                       width={24}
                                       height={24}
                                       decorative
-                                      priority
                                     />
                                   </span>
                                   <span
@@ -606,8 +846,8 @@ function HeroDetailContent({
                       {hp.skills.map((st) => {
                         const isAttr = st.kind === "attribute";
                         const matchedTal = talentByLevelMap.get(st.level);
-                        const hasTalent = Boolean(matchedTal) || st.kind === "talent";
-                        const isUltCol = showUltColumns && ULT_LEVEL_CHECKPOINTS.has(st.level);
+                        const hasTalent = Boolean(matchedTal);
+                        const isUltCol = ultCheckpoints.has(st.level);
                         return (
                           <td
                             key={st.level}
@@ -835,6 +1075,7 @@ function HeroDetailContent({
             <CombatMeterRow
               label="Hero damage"
               stat={hp.combat.heroDamage}
+              sharePct={sharePcts.heroDamage}
               side={hp.side}
               unit="DPM"
               showShare
@@ -842,6 +1083,7 @@ function HeroDetailContent({
             <CombatMeterRow
               label="Tower damage"
               stat={hp.combat.towerDamage}
+              sharePct={sharePcts.towerDamage}
               side={hp.side}
               unit="DPM"
               showShare
@@ -849,6 +1091,7 @@ function HeroDetailContent({
             <CombatMeterRow
               label="Damage taken"
               stat={hp.combat.damageTaken}
+              sharePct={sharePcts.damageTaken}
               side={hp.side}
               unit="DPM"
               showShare
@@ -856,6 +1099,7 @@ function HeroDetailContent({
             <CombatMeterRow
               label="Healing"
               stat={hp.combat.healing}
+              sharePct={sharePcts.healing}
               side={hp.side}
               unit="HPM"
               showShare={hp.combat.showHealingShare}
@@ -867,75 +1111,143 @@ function HeroDetailContent({
   );
 }
 
+const DEFAULT_SHARES: RoundedCombatShares = {
+  heroDamage: 0,
+  towerDamage: 0,
+  damageTaken: 0,
+  healing: 0,
+};
+
 export function BuildInspector({
   prediction,
   vocab,
-  matchPace,
 }: BuildInspectorProps) {
   const [primaryTab, setPrimaryTab] = useState<PrimaryTab>("builds");
   const [buildsSubTab, setBuildsSubTab] = useState<BuildsSubTab>("summary");
   const [teamFilter, setTeamFilter] = useState<TeamFilter>("all");
   const [selectedSlotIdx, setSelectedSlotIdx] = useState<number>(0);
   const [expandedSlotIdx, setExpandedSlotIdx] = useState<number | null>(null);
-  const [tooltip, setTooltip] = useState<TooltipData | null>(null);
+  const tooltipRef = useRef<FloatingTooltipHandle | null>(null);
+  const isMobile = useMediaQuery("(max-width: 56rem)");
+
+  const hideTooltip = useCallback(() => {
+    tooltipRef.current?.hide();
+  }, []);
 
   useEffect(() => {
     if (prediction && !prediction.heroes.some((h) => h.slotIdx === selectedSlotIdx)) {
       setSelectedSlotIdx(0);
     }
-    setTooltip(null);
-  }, [prediction, selectedSlotIdx]);
+    hideTooltip();
+  }, [prediction, selectedSlotIdx, hideTooltip]);
 
-  useEffect(() => {
-    if (!tooltip) return;
-    const clear = () => setTooltip(null);
-    window.addEventListener("scroll", clear, { passive: true, capture: true });
-    window.addEventListener("resize", clear, { passive: true });
-    return () => {
-      window.removeEventListener("scroll", clear, true);
-      window.removeEventListener("resize", clear);
+  const bindTip = useCallback(
+    (data: TooltipPayload) => ({
+      onPointerEnter: (e: PointerEvent<HTMLElement>) =>
+        tooltipRef.current?.showFromElement(e.currentTarget, data),
+      onPointerLeave: () => tooltipRef.current?.hide(),
+      onFocus: (e: FocusEvent<HTMLElement>) =>
+        tooltipRef.current?.showFromElement(e.currentTarget, data),
+      onBlur: () => tooltipRef.current?.hide(),
+    }),
+    [],
+  );
+
+  const derived = useMemo(() => {
+    if (!prediction) return null;
+    const radHeroesAll = prediction.heroes.filter((h) => h.side === "radiant");
+    const direHeroesAll = prediction.heroes.filter((h) => h.side === "dire");
+    const radTotalsAll = summarizeTeamCombat(radHeroesAll);
+    const direTotalsAll = summarizeTeamCombat(direHeroesAll);
+    const combatSharePcts = computeCombatSharePercentages(prediction.heroes);
+    const maxHeroGpm = Math.max(
+      1,
+      ...prediction.heroes.map((h) => Math.round(h.economy.gpm.mid)),
+    );
+    const maxHeroXpm = Math.max(
+      1,
+      ...prediction.heroes.map((h) => Math.round(h.economy.xpm.mid)),
+    );
+    const maxItemMinute = Math.max(
+      30,
+      Math.ceil(
+        Math.max(
+          prediction.effectiveDurationMinutes,
+          ...prediction.heroes.flatMap((h) => h.items.map((it) => it.expectedMinute)),
+        ) / 10,
+      ) * 10,
+    );
+    const timelineTicks = Array.from(
+      { length: Math.floor(maxItemMinute / 10) + 1 },
+      (_, i) => i * 10,
+    );
+    return {
+      radHeroesAll,
+      direHeroesAll,
+      radTotalsAll,
+      direTotalsAll,
+      combatSharePcts,
+      maxHeroGpm,
+      maxHeroXpm,
+      maxItemMinute,
+      timelineTicks,
     };
-  }, [tooltip]);
+  }, [prediction]);
 
-  if (!prediction || !vocab) {
+  const teamSections = useMemo(() => {
+    if (!derived) return [];
+    const sections: Array<{
+      side: TeamSide;
+      label: string;
+      heroes: HeroPrediction[];
+      totals: ReturnType<typeof summarizeTeamCombat>;
+    }> = [];
+    if (teamFilter !== "dire" && derived.radHeroesAll.length > 0) {
+      sections.push({
+        side: "radiant",
+        label: "Radiant",
+        heroes: derived.radHeroesAll,
+        totals: derived.radTotalsAll,
+      });
+    }
+    if (teamFilter !== "radiant" && derived.direHeroesAll.length > 0) {
+      sections.push({
+        side: "dire",
+        label: "Dire",
+        heroes: derived.direHeroesAll,
+        totals: derived.direTotalsAll,
+      });
+    }
+    return sections;
+  }, [derived, teamFilter]);
+
+  if (!prediction || !vocab || !derived) {
     return null;
   }
 
-  const visibleHeroes = prediction.heroes.filter((h) => {
-    if (teamFilter === "all") return true;
-    return h.side === teamFilter;
-  });
+  const {
+    radHeroesAll,
+    direHeroesAll,
+    radTotalsAll,
+    direTotalsAll,
+    combatSharePcts,
+    maxHeroGpm,
+    maxHeroXpm,
+    maxItemMinute,
+    timelineTicks,
+  } = derived;
+
+  const getSharePcts = (slotIdx: number): RoundedCombatShares =>
+    combatSharePcts.get(slotIdx) ?? DEFAULT_SHARES;
 
   const inspectedHero: HeroPrediction =
     prediction.heroes.find((h) => h.slotIdx === selectedSlotIdx) ??
-    visibleHeroes[0] ??
+    teamSections[0]?.heroes[0] ??
     prediction.heroes[0]!;
-
-  const maxHeroGpm = Math.max(
-    1,
-    ...prediction.heroes.map((h) => Math.round(h.economy.gpm.mid)),
-  );
-  const maxHeroXpm = Math.max(
-    1,
-    ...prediction.heroes.map((h) => Math.round(h.economy.xpm.mid)),
-  );
-  const maxItemMinute = Math.max(
-    30,
-    Math.ceil(
-      Math.max(
-        prediction.effectiveDurationMinutes,
-        ...prediction.heroes.flatMap((h) => h.items.map((it) => it.expectedMinute)),
-      ) / 10,
-    ) * 10,
-  );
-  const timelineTicks = Array.from(
-    { length: Math.floor(maxItemMinute / 10) + 1 },
-    (_, i) => i * 10,
-  );
 
   const handleFilterChange = (nextFilter: TeamFilter) => {
     setTeamFilter(nextFilter);
-    setTooltip(null);
+    hideTooltip();
     const matching = prediction.heroes.filter((h) =>
       nextFilter === "all" ? true : h.side === nextFilter,
     );
@@ -951,135 +1263,10 @@ export function BuildInspector({
   };
 
   const toggleRowExpand = (slotIdx: number) => {
-    setTooltip(null);
+    hideTooltip();
     setSelectedSlotIdx(slotIdx);
     setExpandedSlotIdx((prev) => (prev === slotIdx ? null : slotIdx));
   };
-
-  const showTipFromEl = (
-    el: HTMLElement,
-    data: Omit<TooltipData, "x" | "yTop" | "yBottom">,
-  ) => {
-    const rect = el.getBoundingClientRect();
-    setTooltip({
-      ...data,
-      x: rect.left + rect.width / 2,
-      yTop: rect.top,
-      yBottom: rect.bottom,
-    });
-  };
-
-  const bindTip = (data: Omit<TooltipData, "x" | "yTop" | "yBottom">) => ({
-    onPointerEnter: (e: PointerEvent<HTMLElement>) => showTipFromEl(e.currentTarget, data),
-    onPointerLeave: () => setTooltip(null),
-    onFocus: (e: FocusEvent<HTMLElement>) => showTipFromEl(e.currentTarget, data),
-    onBlur: () => setTooltip(null),
-  });
-
-  const renderFloatingTooltip = () => {
-    if (!tooltip || typeof window === "undefined") {
-      return null;
-    }
-    const hasTalents = Boolean(tooltip.talents && tooltip.talents.length > 0);
-    const placeBelow = tooltip.yTop < (hasTalents ? 150 : 90);
-    const desiredPad = hasTalents ? 260 : 135;
-    const halfPad = Math.min(desiredPad, window.innerWidth / 2);
-    const clampedX = Math.max(halfPad, Math.min(window.innerWidth - halfPad, tooltip.x));
-    const anchorY = placeBelow ? tooltip.yBottom + 8 : tooltip.yTop - 8;
-
-    return (
-      <div
-        className={`floating-tip ${placeBelow ? "is-below" : "is-above"} ${hasTalents ? "floating-tip--talents" : ""}`}
-        role="tooltip"
-        style={{ left: `${clampedX}px`, top: `${anchorY}px` }}
-      >
-        {tooltip.kicker ? (
-          <span className="floating-tip__kicker measured">{tooltip.kicker}</span>
-        ) : null}
-        {tooltip.title ? (
-          <div className="floating-tip__head">
-            {tooltip.skillBadge ? (
-              <span
-                className={`ability-matrix__key ability-matrix__key--${tooltip.skillColorKey ?? "q"} measured`}
-              >
-                {tooltip.skillBadge}
-              </span>
-            ) : null}
-            <span className="floating-tip__title">{tooltip.title}</span>
-          </div>
-        ) : null}
-        {tooltip.detail ? (
-          <span className="floating-tip__detail measured">{tooltip.detail}</span>
-        ) : null}
-        {tooltip.skillLevels !== undefined ? (
-          tooltip.skillLevels.length > 0 ? (
-            <div className="floating-skill-levels">
-              <span className="floating-skill-levels__label">Leveled at</span>
-              <div className="floating-skill-levels__pills">
-                {tooltip.skillLevels.map((lvl) => (
-                  <span
-                    key={lvl}
-                    className={`floating-lvl-pill measured ${lvl <= 6 ? "is-early" : ""}`}
-                  >
-                    {lvl}
-                  </span>
-                ))}
-              </div>
-            </div>
-          ) : (
-            <span className="floating-tip__muted">Not leveled</span>
-          )
-        ) : null}
-        {hasTalents && tooltip.talents ? (
-          <div className="floating-talent-grid">
-            {tooltip.talents.map((tal, idx) => {
-              const leftOpt = tal.options[0];
-              const rightOpt = tal.options[1];
-              const rowStyle = { gridRow: idx + 1 };
-              return (
-                <Fragment key={tal.tier}>
-                  <span
-                    style={{ ...rowStyle, gridColumn: 1 }}
-                    className={`floating-talent-text is-left ${leftOpt?.chosen ? "is-chosen" : "is-unchosen"}`}
-                  >
-                    {leftOpt ? renderSlashBreakText(leftOpt.displayName) : "—"}
-                  </span>
-                  <span
-                    style={{ ...rowStyle, gridColumn: 3 }}
-                    className={`floating-talent-text is-right ${rightOpt?.chosen ? "is-chosen" : "is-unchosen"}`}
-                  >
-                    {rightOpt ? renderSlashBreakText(rightOpt.displayName) : "—"}
-                  </span>
-                </Fragment>
-              );
-            })}
-            <div className="floating-talent-center">
-              <TalentTreeGlyph talents={tooltip.talents} size={74} />
-            </div>
-          </div>
-        ) : null}
-      </div>
-    );
-  };
-
-  const teamSections: Array<{ side: TeamSide; label: string; heroes: HeroPrediction[] }> = [];
-  if (teamFilter !== "dire") {
-    const rad = visibleHeroes.filter((h) => h.side === "radiant");
-    if (rad.length > 0) {
-      teamSections.push({ side: "radiant", label: "Radiant", heroes: rad });
-    }
-  }
-  if (teamFilter !== "radiant") {
-    const dire = visibleHeroes.filter((h) => h.side === "dire");
-    if (dire.length > 0) {
-      teamSections.push({ side: "dire", label: "Dire", heroes: dire });
-    }
-  }
-
-  const radHeroesAll = prediction.heroes.filter((h) => h.side === "radiant");
-  const direHeroesAll = prediction.heroes.filter((h) => h.side === "dire");
-  const radTotalsAll = summarizeTeamCombat(radHeroesAll);
-  const direTotalsAll = summarizeTeamCombat(direHeroesAll);
 
   const renderItemChip = (item: PredictedItem, idx: number, kicker: string) => (
     <span
@@ -1110,38 +1297,13 @@ export function BuildInspector({
   );
 
   const renderAbilitiesLevelRow = (hp: HeroPrediction) => {
-    const ascTalents = [...hp.talents].sort((a, b) => a.tier - b.tier);
     const talentByTier = new Map<number, (typeof hp.talents)[number]>(
       hp.talents.map((t) => [t.tier, t]),
     );
-    let talentCursor = 0;
+    const ultCheckpoints = getUltCheckpointsForHero(hp.hero.id);
 
     return hp.skills.map((step) => {
-      const isUltCol = hp.hero.id !== 74 && ULT_LEVEL_CHECKPOINTS.has(step.level);
-      if (step.kind === "talent") {
-        const tal = ascTalents[talentCursor];
-        talentCursor += 1;
-        return (
-          <td key={step.level} className={`ab-grid__cell ${isUltCol ? "is-ult-col" : ""}`}>
-            <span
-              tabIndex={0}
-              className="ab-grid__talent"
-              aria-label={`Level ${step.level} talent${tal ? `: ${tal.displayName}` : ""}`}
-              {...bindTip({
-                kicker: `Level ${step.level} Talent`,
-                title: tal?.displayName ?? "Talent choice",
-              })}
-            >
-              <TalentTreeGlyph
-                talents={hp.talents}
-                size={20}
-                highlightTier={tal?.tier}
-              />
-            </span>
-          </td>
-        );
-      }
-
+      const isUltCol = ultCheckpoints.has(step.level);
       const pairedTalent =
         step.level === 10 || step.level === 15 ? talentByTier.get(step.level) : undefined;
       const renderPairedTalent = () =>
@@ -1190,18 +1352,7 @@ export function BuildInspector({
           </td>
         );
       }
-      if (step.kind === "empty") {
-        return (
-          <td
-            key={step.level}
-            className={`ab-grid__cell is-empty ${isUltCol ? "is-ult-col" : ""}`}
-          >
-            <span className="ab-grid__empty" aria-hidden="true">
-              ·
-            </span>
-          </td>
-        );
-      }
+
       const colorKey = getAbilityColorKey(step.shortTag, step.isUltimate);
       const skillNode = (
         <span
@@ -1221,7 +1372,6 @@ export function BuildInspector({
             width={26}
             height={26}
             decorative
-            priority
           />
           <span className={`ab-grid__tag ab-grid__tag--${colorKey} measured`} aria-hidden="true">
             {step.shortTag}
@@ -1250,28 +1400,24 @@ export function BuildInspector({
         radVal: radTotalsAll.gpmTotal,
         direVal: direTotalsAll.gpmTotal,
         unit: "GPM",
-        accent: "gold",
       },
       {
         label: "Projected Kills",
         radVal: radTotalsAll.kills,
         direVal: direTotalsAll.kills,
         unit: "Kills",
-        accent: "side",
       },
       {
         label: "Hero Damage / min",
         radVal: radTotalsAll.heroDmg,
         direVal: direTotalsAll.heroDmg,
         unit: "DPM",
-        accent: "side",
       },
       {
         label: "Building Damage / min",
         radVal: radTotalsAll.towerDmg,
         direVal: direTotalsAll.towerDmg,
         unit: "DPM",
-        accent: "side",
       },
     ];
 
@@ -1281,7 +1427,8 @@ export function BuildInspector({
           const sum = Math.max(1, cmp.radVal + cmp.direVal);
           const radPct = (cmp.radVal / sum) * 100;
           const direPct = 100 - radPct;
-          const radLeads = cmp.radVal >= cmp.direVal;
+          const radLeads = cmp.radVal > cmp.direVal;
+          const direLeads = cmp.direVal > cmp.radVal;
           return (
             <div key={cmp.label} className="compare-kpi-card">
               <div className="compare-kpi-card__head">
@@ -1292,7 +1439,7 @@ export function BuildInspector({
                 <span className={`compare-num compare-num--radiant ${radLeads ? "is-leader" : ""}`}>
                   {cmp.radVal.toLocaleString()}
                 </span>
-                <span className={`compare-num compare-num--dire ${!radLeads ? "is-leader" : ""}`}>
+                <span className={`compare-num compare-num--dire ${direLeads ? "is-leader" : ""}`}>
                   {cmp.direVal.toLocaleString()}
                 </span>
               </div>
@@ -1330,7 +1477,7 @@ export function BuildInspector({
                 aria-pressed={primaryTab === "builds"}
                 onClick={() => {
                   setPrimaryTab("builds");
-                  setTooltip(null);
+                  hideTooltip();
                 }}
               >
                 <span>Builds</span>
@@ -1345,7 +1492,7 @@ export function BuildInspector({
                     aria-pressed={buildsSubTab === "summary"}
                     onClick={() => {
                       setBuildsSubTab("summary");
-                      setTooltip(null);
+                      hideTooltip();
                     }}
                   >
                     Summary
@@ -1356,7 +1503,7 @@ export function BuildInspector({
                     aria-pressed={buildsSubTab === "timeline"}
                     onClick={() => {
                       setBuildsSubTab("timeline");
-                      setTooltip(null);
+                      hideTooltip();
                     }}
                   >
                     Timeline
@@ -1367,7 +1514,7 @@ export function BuildInspector({
                     aria-pressed={buildsSubTab === "abilities"}
                     onClick={() => {
                       setBuildsSubTab("abilities");
-                      setTooltip(null);
+                      hideTooltip();
                     }}
                   >
                     Abilities
@@ -1382,7 +1529,7 @@ export function BuildInspector({
               aria-pressed={primaryTab === "scoreboard"}
               onClick={() => {
                 setPrimaryTab("scoreboard");
-                setTooltip(null);
+                hideTooltip();
               }}
             >
               Scoreboard
@@ -1394,18 +1541,12 @@ export function BuildInspector({
               aria-pressed={primaryTab === "focus"}
               onClick={() => {
                 setPrimaryTab("focus");
-                setTooltip(null);
+                hideTooltip();
               }}
             >
               Focus
             </button>
           </nav>
-
-          {matchPace !== 0 ? (
-            <span className="summary-badge summary-badge--pace measured nowrap">
-              Builds @ {matchPace}m
-            </span>
-          ) : null}
         </div>
 
         <div className="forecast-nav-bar__right">
@@ -1456,7 +1597,7 @@ export function BuildInspector({
                     className={`focus-circle-btn focus-circle-btn--radiant ${isSelected ? "is-selected" : ""}`}
                     onClick={() => {
                       setSelectedSlotIdx(hp.slotIdx);
-                      setTooltip(null);
+                      hideTooltip();
                     }}
                   >
                     <span className="focus-circle-btn__avatar">
@@ -1492,7 +1633,7 @@ export function BuildInspector({
                     className={`focus-circle-btn focus-circle-btn--dire ${isSelected ? "is-selected" : ""}`}
                     onClick={() => {
                       setSelectedSlotIdx(hp.slotIdx);
-                      setTooltip(null);
+                      hideTooltip();
                     }}
                   >
                     <span className="focus-circle-btn__avatar">
@@ -1519,6 +1660,7 @@ export function BuildInspector({
             hp={inspectedHero}
             prediction={prediction}
             vocab={vocab}
+            sharePcts={getSharePcts(inspectedHero.slotIdx)}
             bindTip={bindTip}
           />
         </div>
@@ -1526,7 +1668,7 @@ export function BuildInspector({
 
       {/* VIEW 2: BUILDS > SUMMARY */}
       {primaryTab === "builds" && buildsSubTab === "summary" ? (
-        <>
+        !isMobile ? (
           <div className="builds-table-wrap">
             <table className="builds-table builds-summary-table">
               <thead>
@@ -1689,6 +1831,7 @@ export function BuildInspector({
                                   hp={hp}
                                   prediction={prediction}
                                   vocab={vocab}
+                                  sharePcts={getSharePcts(hp.slotIdx)}
                                   bindTip={bindTip}
                                   onCloseInline={() => setExpandedSlotIdx(null)}
                                 />
@@ -1703,7 +1846,7 @@ export function BuildInspector({
               </tbody>
             </table>
           </div>
-
+        ) : (
           <div className="mobile-forecast-cards">
             {teamSections.map((section) => (
               <div key={section.side} className="mobile-team-group">
@@ -1803,6 +1946,7 @@ export function BuildInspector({
                             hp={hp}
                             prediction={prediction}
                             vocab={vocab}
+                            sharePcts={getSharePcts(hp.slotIdx)}
                             bindTip={bindTip}
                           />
                         </div>
@@ -1813,12 +1957,12 @@ export function BuildInspector({
               </div>
             ))}
           </div>
-        </>
+        )
       ) : null}
 
       {/* VIEW 3: BUILDS > TIMELINE (horizontal time-axis item spikes) */}
       {primaryTab === "builds" && buildsSubTab === "timeline" ? (
-        <>
+        !isMobile ? (
           <div className="timeline-panel builds-table-wrap">
             <div className="timeline-axis-row">
               <div className="timeline-axis-row__corner">Hero</div>
@@ -1923,6 +2067,7 @@ export function BuildInspector({
                             hp={hp}
                             prediction={prediction}
                             vocab={vocab}
+                            sharePcts={getSharePcts(hp.slotIdx)}
                             bindTip={bindTip}
                             onCloseInline={() => setExpandedSlotIdx(null)}
                           />
@@ -1934,7 +2079,7 @@ export function BuildInspector({
               </div>
             ))}
           </div>
-
+        ) : (
           <div className="mobile-forecast-cards">
             {teamSections.map((section) => (
               <div key={section.side} className="mobile-team-group">
@@ -1942,47 +2087,81 @@ export function BuildInspector({
                   <FactionEmblem side={section.side} size={14} />
                   <span>{section.label}</span>
                 </div>
-                {section.heroes.map((hp) => (
-                  <article key={hp.slotIdx} className={`mobile-hero-card mobile-hero-card--${hp.side}`}>
-                    <div className="mobile-hero-card__head mobile-hero-card__head--static">
-                      <span className="mobile-hero-card__id">
-                        <RoleIcon position={hp.position} size={14} />
-                        <span className="hero-cell__thumb">
-                          <HeroPortraitImg
-                            src={hp.hero.img}
-                            alt={hp.hero.display_name}
-                            fallbackText={hp.hero.display_name.slice(0, 2)}
-                            width={40}
-                            height={22}
-                            decorative
-                          />
+                {section.heroes.map((hp) => {
+                  const isExpanded = expandedSlotIdx === hp.slotIdx;
+                  return (
+                    <article
+                      key={hp.slotIdx}
+                      className={`mobile-hero-card mobile-hero-card--${hp.side} ${isExpanded ? "is-expanded" : ""}`}
+                    >
+                      <button
+                        type="button"
+                        className="mobile-hero-card__head"
+                        aria-expanded={isExpanded}
+                        onClick={() => toggleRowExpand(hp.slotIdx)}
+                      >
+                        <span className="mobile-hero-card__id">
+                          <RoleIcon position={hp.position} size={14} />
+                          <span className="hero-cell__thumb">
+                            <HeroPortraitImg
+                              src={hp.hero.img}
+                              alt={hp.hero.display_name}
+                              fallbackText={hp.hero.display_name.slice(0, 2)}
+                              width={40}
+                              height={22}
+                              decorative
+                            />
+                          </span>
+                          <span className="hero-cell__meta">
+                            <span className="hero-cell__name">{hp.hero.display_name}</span>
+                            <span className="hero-cell__role">
+                              {ROLE_NAMES[hp.position].short}
+                            </span>
+                          </span>
                         </span>
-                        <span className="hero-cell__name">{hp.hero.display_name}</span>
-                      </span>
-                    </div>
-                    <div className="mobile-hero-card__body">
-                      <ol className="item-chevron-strip">
-                        {hp.items.map((item, idx) => (
-                          <li key={`${item.itemToken}-m-${idx}`} className="item-chevron-strip__node">
-                            {idx > 0 ? (
-                              <ChevronRight size={11} className="item-chevron-strip__arrow" aria-hidden="true" />
-                            ) : null}
-                            {renderItemChip(item, idx, `${hp.hero.display_name} · #${idx + 1}`)}
-                          </li>
-                        ))}
-                      </ol>
-                    </div>
-                  </article>
-                ))}
+                        <span className="mobile-hero-card__chevron" aria-hidden="true">
+                          {isExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+                        </span>
+                      </button>
+                      <div className="mobile-hero-card__body">
+                        {hp.items.length === 0 ? (
+                          <span className="muted-note">No key items</span>
+                        ) : (
+                          <ol className="item-chevron-strip">
+                            {hp.items.map((item, idx) => (
+                              <li key={`${item.itemToken}-m-${idx}`} className="item-chevron-strip__node">
+                                {idx > 0 ? (
+                                  <ChevronRight size={11} className="item-chevron-strip__arrow" aria-hidden="true" />
+                                ) : null}
+                                {renderItemChip(item, idx, `${hp.hero.display_name} · #${idx + 1}`)}
+                              </li>
+                            ))}
+                          </ol>
+                        )}
+                      </div>
+                      {isExpanded ? (
+                        <div className="mobile-hero-card__drawer">
+                          <HeroDetailContent
+                            hp={hp}
+                            prediction={prediction}
+                            vocab={vocab}
+                            sharePcts={getSharePcts(hp.slotIdx)}
+                            bindTip={bindTip}
+                          />
+                        </div>
+                      ) : null}
+                    </article>
+                  );
+                })}
               </div>
             ))}
           </div>
-        </>
+        )
       ) : null}
 
       {/* VIEW 4: BUILDS > ABILITIES (1..18 unified icon matrix) */}
       {primaryTab === "builds" && buildsSubTab === "abilities" ? (
-        <>
+        !isMobile ? (
           <div className="builds-table-wrap">
             <table className="builds-table abilities-grid-table">
               <thead>
@@ -1992,7 +2171,7 @@ export function BuildInspector({
                     <th
                       key={lvl}
                       scope="col"
-                      className={`ab-grid__th measured ${ULT_LEVEL_CHECKPOINTS.has(lvl) ? "is-ult-col" : ""}`}
+                      className={`ab-grid__th measured ${STANDARD_ULT_LEVEL_CHECKPOINTS.has(lvl) ? "is-ult-col" : ""}`}
                     >
                       {lvl}
                     </th>
@@ -2030,7 +2209,7 @@ export function BuildInspector({
                               onClick={() => {
                                 setSelectedSlotIdx(hp.slotIdx);
                                 setPrimaryTab("focus");
-                                setTooltip(null);
+                                hideTooltip();
                               }}
                               title={`Open ${hp.hero.display_name} in Focus`}
                             >
@@ -2072,7 +2251,7 @@ export function BuildInspector({
               </tbody>
             </table>
           </div>
-
+        ) : (
           <div className="mobile-forecast-cards">
             {teamSections.map((section) => (
               <div key={section.side} className="mobile-team-group">
@@ -2094,6 +2273,7 @@ export function BuildInspector({
                         onClick={() => {
                           setSelectedSlotIdx(hp.slotIdx);
                           setPrimaryTab("focus");
+                          hideTooltip();
                         }}
                       >
                         <span className="mobile-hero-card__id">
@@ -2119,39 +2299,36 @@ export function BuildInspector({
                       </button>
                       <div className="mobile-hero-card__body">
                         <ol className="mobile-skill-sequence">
-                          {hp.skills
-                            .filter((s) => s.kind !== "empty")
-                            .flatMap((step) => {
-                              const colorKey =
-                                step.kind === "ability"
-                                  ? getAbilityColorKey(step.shortTag, step.isUltimate)
-                                  : step.kind;
-                              const nodes = [
+                          {hp.skills.flatMap((step) => {
+                            const colorKey =
+                              step.kind === "ability"
+                                ? getAbilityColorKey(step.shortTag, step.isUltimate)
+                                : step.kind;
+                            const nodes = [
+                              <li
+                                key={step.level}
+                                className={`mobile-skill-chip mobile-skill-chip--${colorKey} measured`}
+                              >
+                                <span className="mobile-skill-chip__lvl">{step.level}</span>
+                                <span>{step.shortTag}</span>
+                              </li>,
+                            ];
+                            if (
+                              (step.level === 10 || step.level === 15) &&
+                              hp.talents.some((t) => t.tier === step.level)
+                            ) {
+                              nodes.push(
                                 <li
-                                  key={step.level}
-                                  className={`mobile-skill-chip mobile-skill-chip--${colorKey} measured`}
+                                  key={`${step.level}-talent`}
+                                  className="mobile-skill-chip mobile-skill-chip--talent measured"
                                 >
                                   <span className="mobile-skill-chip__lvl">{step.level}</span>
-                                  <span>{step.kind === "talent" ? "T" : step.shortTag}</span>
+                                  <span>T</span>
                                 </li>,
-                              ];
-                              if (
-                                (step.level === 10 || step.level === 15) &&
-                                step.kind !== "talent" &&
-                                hp.talents.some((t) => t.tier === step.level)
-                              ) {
-                                nodes.push(
-                                  <li
-                                    key={`${step.level}-talent`}
-                                    className="mobile-skill-chip mobile-skill-chip--talent measured"
-                                  >
-                                    <span className="mobile-skill-chip__lvl">{step.level}</span>
-                                    <span>T</span>
-                                  </li>,
-                                );
-                              }
-                              return nodes;
-                            })}
+                              );
+                            }
+                            return nodes;
+                          })}
                         </ol>
                       </div>
                     </article>
@@ -2160,7 +2337,7 @@ export function BuildInspector({
               </div>
             ))}
           </div>
-        </>
+        )
       ) : null}
 
       {/* VIEW 5: SCOREBOARD (team comparison + proportional GPM/XPM bars) */}
@@ -2168,366 +2345,405 @@ export function BuildInspector({
         <>
           {teamFilter === "all" ? renderTeamCompareCards() : null}
 
-          <div className="builds-table-wrap">
-            <table className="builds-table combat-table">
-              <thead>
-                <tr>
-                  <th scope="col">Hero</th>
-                  <th scope="col">K / D / A</th>
-                  <th scope="col">GPM</th>
-                  <th scope="col">XPM</th>
-                  <th scope="col">CS</th>
-                  <th scope="col">Hero dmg</th>
-                  <th scope="col">Tower dmg</th>
-                  <th scope="col">Taken</th>
-                  <th scope="col">Heal</th>
-                  <th scope="col" className="expand-th">
-                    <span className="visually-hidden">Details</span>
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {teamSections.map((section, sIdx) => {
-                  const totals = summarizeTeamCombat(section.heroes);
-                  return (
-                    <Fragment key={section.side}>
-                      {sIdx > 0 ? (
-                        <tr className="team-spacer-row" aria-hidden="true">
-                          <td colSpan={10} />
-                        </tr>
-                      ) : null}
-                      <tr className={`team-band-row team-band-row--${section.side}`}>
-                        <th scope="colgroup" colSpan={10}>
-                          <span className="team-band-row__inner">
-                            <FactionEmblem side={section.side} size={15} />
-                            <span className="team-band-row__label">{section.label}</span>
-                            <span className="team-band-row__score measured">
-                              {totals.kills} Kills · {totals.gpmTotal.toLocaleString()} Team GPM
+          {!isMobile ? (
+            <div className="builds-table-wrap">
+              <table className="builds-table combat-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Hero</th>
+                    <th scope="col">K / D / A</th>
+                    <th scope="col">GPM</th>
+                    <th scope="col">XPM</th>
+                    <th scope="col">CS</th>
+                    <th scope="col">Hero dmg</th>
+                    <th scope="col">Tower dmg</th>
+                    <th scope="col">Taken</th>
+                    <th scope="col">Heal</th>
+                    <th scope="col" className="expand-th">
+                      <span className="visually-hidden">Details</span>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {teamSections.map((section, sIdx) => {
+                    const { totals } = section;
+                    return (
+                      <Fragment key={section.side}>
+                        {sIdx > 0 ? (
+                          <tr className="team-spacer-row" aria-hidden="true">
+                            <td colSpan={10} />
+                          </tr>
+                        ) : null}
+                        <tr className={`team-band-row team-band-row--${section.side}`}>
+                          <th scope="colgroup" colSpan={10}>
+                            <span className="team-band-row__inner">
+                              <FactionEmblem side={section.side} size={15} />
+                              <span className="team-band-row__label">{section.label}</span>
+                              <span className="team-band-row__score measured">
+                                {totals.kills} Kills · {totals.gpmTotal.toLocaleString()} Team GPM
+                              </span>
                             </span>
-                          </span>
-                        </th>
-                      </tr>
-                      {section.heroes.map((hp) => {
-                        const isExpanded = expandedSlotIdx === hp.slotIdx;
-                        const gpmRatio = Math.min(
-                          100,
-                          Math.max(8, (hp.economy.gpm.mid / maxHeroGpm) * 100),
-                        );
-                        const xpmRatio = Math.min(
-                          100,
-                          Math.max(8, (hp.economy.xpm.mid / maxHeroXpm) * 100),
-                        );
-                        return (
-                          <Fragment key={hp.slotIdx}>
-                            <tr
-                              className={`row-side--${hp.side} ${isExpanded ? "is-expanded-row" : ""}`}
-                            >
-                              <th scope="row" className="hero-cell">
-                                <button
-                                  type="button"
-                                  className="hero-row-trigger"
-                                  aria-expanded={isExpanded}
-                                  onClick={() => toggleRowExpand(hp.slotIdx)}
-                                >
-                                  <span className="hero-cell__role-icon" aria-hidden="true">
-                                    <RoleIcon position={hp.position} size={15} />
+                          </th>
+                        </tr>
+                        {section.heroes.map((hp) => {
+                          const isExpanded = expandedSlotIdx === hp.slotIdx;
+                          const shares = getSharePcts(hp.slotIdx);
+                          const gpmRatio = Math.min(
+                            100,
+                            Math.max(8, (hp.economy.gpm.mid / maxHeroGpm) * 100),
+                          );
+                          const xpmRatio = Math.min(
+                            100,
+                            Math.max(8, (hp.economy.xpm.mid / maxHeroXpm) * 100),
+                          );
+                          return (
+                            <Fragment key={hp.slotIdx}>
+                              <tr
+                                className={`row-side--${hp.side} ${isExpanded ? "is-expanded-row" : ""}`}
+                              >
+                                <th scope="row" className="hero-cell">
+                                  <button
+                                    type="button"
+                                    className="hero-row-trigger"
+                                    aria-expanded={isExpanded}
+                                    onClick={() => toggleRowExpand(hp.slotIdx)}
+                                  >
+                                    <span className="hero-cell__role-icon" aria-hidden="true">
+                                      <RoleIcon position={hp.position} size={15} />
+                                    </span>
+                                    <span className="hero-cell__thumb">
+                                      <HeroPortraitImg
+                                        src={hp.hero.img}
+                                        alt={hp.hero.display_name}
+                                        fallbackText={hp.hero.display_name.slice(0, 2)}
+                                        width={44}
+                                        height={25}
+                                        decorative
+                                      />
+                                    </span>
+                                    <span className="hero-cell__meta">
+                                      <span className="hero-cell__name">
+                                        {hp.hero.display_name}
+                                      </span>
+                                      <span className="hero-cell__role">
+                                        {ROLE_NAMES[hp.position].full}
+                                      </span>
+                                    </span>
+                                  </button>
+                                </th>
+
+                                <td className="metric-cell measured">
+                                  <span className="metric-cell__main kda-inline">
+                                    <span className="kda-k">
+                                      {Math.round(hp.economy.kills.mid)}
+                                    </span>
+                                    <span className="kda-sep">/</span>
+                                    <span className="kda-d">
+                                      {Math.round(hp.economy.deaths.mid)}
+                                    </span>
+                                    <span className="kda-sep">/</span>
+                                    <span className="kda-a">
+                                      {Math.round(hp.economy.assists.mid)}
+                                    </span>
                                   </span>
-                                  <span className="hero-cell__thumb">
-                                    <HeroPortraitImg
-                                      src={hp.hero.img}
-                                      alt={hp.hero.display_name}
-                                      fallbackText={hp.hero.display_name.slice(0, 2)}
-                                      width={44}
-                                      height={25}
-                                      decorative
+                                  <span className="metric-cell__sub">
+                                    {formatRangeText(hp.economy.kills)} ·{" "}
+                                    {formatRangeText(hp.economy.deaths)} ·{" "}
+                                    {formatRangeText(hp.economy.assists)}
+                                  </span>
+                                </td>
+
+                                <td className="metric-cell metric-cell--bar measured">
+                                  <span className="metric-cell__main metric-cell__main--gold">
+                                    {formatRangeText(hp.economy.gpm)}
+                                  </span>
+                                  <div className="micro-bar" aria-hidden="true">
+                                    <span
+                                      className="micro-bar__fill micro-bar__fill--gold"
+                                      style={{ width: `${gpmRatio}%` }}
                                     />
-                                  </span>
-                                  <span className="hero-cell__meta">
-                                    <span className="hero-cell__name">
-                                      {hp.hero.display_name}
-                                    </span>
-                                    <span className="hero-cell__role">
-                                      {ROLE_NAMES[hp.position].full}
-                                    </span>
-                                  </span>
-                                </button>
-                              </th>
+                                  </div>
+                                </td>
 
-                              <td className="metric-cell measured">
-                                <span className="metric-cell__main kda-inline">
-                                  <span className="kda-k">
-                                    {Math.round(hp.economy.kills.mid)}
+                                <td className="metric-cell metric-cell--bar measured">
+                                  <span className="metric-cell__main metric-cell__main--xp">
+                                    {formatRangeText(hp.economy.xpm)}
                                   </span>
-                                  <span className="kda-sep">/</span>
-                                  <span className="kda-d">
-                                    {Math.round(hp.economy.deaths.mid)}
+                                  <div className="micro-bar" aria-hidden="true">
+                                    <span
+                                      className="micro-bar__fill micro-bar__fill--xp"
+                                      style={{ width: `${xpmRatio}%` }}
+                                    />
+                                  </div>
+                                </td>
+
+                                <td className="metric-cell measured">
+                                  <span className="metric-cell__main">
+                                    {formatRangeText(hp.economy.csTotal)}
                                   </span>
-                                  <span className="kda-sep">/</span>
-                                  <span className="kda-a">
-                                    {Math.round(hp.economy.assists.mid)}
+                                  <span className="metric-cell__sub">
+                                    {formatRangeText(hp.economy.csPerMin, 1)}/min
                                   </span>
-                                </span>
-                                <span className="metric-cell__sub">
-                                  {formatRangeText(hp.economy.kills)} ·{" "}
-                                  {formatRangeText(hp.economy.deaths)} ·{" "}
-                                  {formatRangeText(hp.economy.assists)}
-                                </span>
-                              </td>
+                                </td>
 
-                              <td className="metric-cell metric-cell--bar measured">
-                                <span className="metric-cell__main metric-cell__main--gold">
-                                  {formatRangeText(hp.economy.gpm)}
-                                </span>
-                                <div className="micro-bar" aria-hidden="true">
-                                  <span
-                                    className="micro-bar__fill micro-bar__fill--gold"
-                                    style={{ width: `${gpmRatio}%` }}
-                                  />
-                                </div>
-                              </td>
-
-                              <td className="metric-cell metric-cell--bar measured">
-                                <span className="metric-cell__main metric-cell__main--xp">
-                                  {formatRangeText(hp.economy.xpm)}
-                                </span>
-                                <div className="micro-bar" aria-hidden="true">
-                                  <span
-                                    className="micro-bar__fill micro-bar__fill--xp"
-                                    style={{ width: `${xpmRatio}%` }}
-                                  />
-                                </div>
-                              </td>
-
-                              <td className="metric-cell measured">
-                                <span className="metric-cell__main">
-                                  {formatRangeText(hp.economy.csTotal)}
-                                </span>
-                                <span className="metric-cell__sub">
-                                  {formatRangeText(hp.economy.csPerMin, 1)}/min
-                                </span>
-                              </td>
-
-                              <td className="combat-cell measured">
-                                <CombatCellContent
-                                  stat={hp.combat.heroDamage}
-                                  side={hp.side}
-                                  showShare
-                                />
-                              </td>
-                              <td className="combat-cell measured">
-                                <CombatCellContent
-                                  stat={hp.combat.towerDamage}
-                                  side={hp.side}
-                                  showShare
-                                />
-                              </td>
-                              <td className="combat-cell measured">
-                                <CombatCellContent
-                                  stat={hp.combat.damageTaken}
-                                  side={hp.side}
-                                  showShare
-                                />
-                              </td>
-                              <td className="combat-cell measured">
-                                <CombatCellContent
-                                  stat={hp.combat.healing}
-                                  side={hp.side}
-                                  showShare={hp.combat.showHealingShare}
-                                  unit="HPM"
-                                />
-                              </td>
-                              <td className="expand-cell">
-                                <button
-                                  type="button"
-                                  className="btn btn--icon expand-row-btn"
-                                  aria-expanded={isExpanded}
-                                  aria-label={
-                                    isExpanded
-                                      ? `Hide ${hp.hero.display_name} details`
-                                      : `Inspect ${hp.hero.display_name} details`
-                                  }
-                                  onClick={() => toggleRowExpand(hp.slotIdx)}
-                                >
-                                  {isExpanded ? (
-                                    <ChevronUp size={15} aria-hidden="true" />
-                                  ) : (
-                                    <ChevronDown size={15} aria-hidden="true" />
-                                  )}
-                                </button>
-                              </td>
-                            </tr>
-                            {isExpanded ? (
-                              <tr className="detail-drawer-row">
-                                <td colSpan={10} className="detail-drawer-cell">
-                                  <HeroDetailContent
-                                    hp={hp}
-                                    prediction={prediction}
-                                    vocab={vocab}
-                                    bindTip={bindTip}
-                                    onCloseInline={() => setExpandedSlotIdx(null)}
+                                <td className="combat-cell measured">
+                                  <CombatCellContent
+                                    stat={hp.combat.heroDamage}
+                                    sharePct={shares.heroDamage}
+                                    side={hp.side}
+                                    showShare
                                   />
                                 </td>
+                                <td className="combat-cell measured">
+                                  <CombatCellContent
+                                    stat={hp.combat.towerDamage}
+                                    sharePct={shares.towerDamage}
+                                    side={hp.side}
+                                    showShare
+                                  />
+                                </td>
+                                <td className="combat-cell measured">
+                                  <CombatCellContent
+                                    stat={hp.combat.damageTaken}
+                                    sharePct={shares.damageTaken}
+                                    side={hp.side}
+                                    showShare
+                                  />
+                                </td>
+                                <td className="combat-cell measured">
+                                  <CombatCellContent
+                                    stat={hp.combat.healing}
+                                    sharePct={shares.healing}
+                                    side={hp.side}
+                                    showShare={hp.combat.showHealingShare}
+                                    unit="HPM"
+                                  />
+                                </td>
+                                <td className="expand-cell">
+                                  <button
+                                    type="button"
+                                    className="btn btn--icon expand-row-btn"
+                                    aria-expanded={isExpanded}
+                                    aria-label={
+                                      isExpanded
+                                        ? `Hide ${hp.hero.display_name} details`
+                                        : `Inspect ${hp.hero.display_name} details`
+                                    }
+                                    onClick={() => toggleRowExpand(hp.slotIdx)}
+                                  >
+                                    {isExpanded ? (
+                                      <ChevronUp size={15} aria-hidden="true" />
+                                    ) : (
+                                      <ChevronDown size={15} aria-hidden="true" />
+                                    )}
+                                  </button>
+                                </td>
                               </tr>
-                            ) : null}
-                          </Fragment>
-                        );
-                      })}
-                      <tr className={`team-totals-row team-totals-row--${section.side}`}>
-                        <th scope="row" className="team-totals-row__head">
-                          {section.label} totals
-                        </th>
-                        <td className="metric-cell measured">
-                          <span className="metric-cell__main kda-inline">
-                            <span className="kda-k">{totals.kills}</span>
-                            <span className="kda-sep">/</span>
-                            <span className="kda-d">{totals.deaths}</span>
-                            <span className="kda-sep">/</span>
-                            <span className="kda-a">{totals.assists}</span>
-                          </span>
-                        </td>
-                        <td className="metric-cell measured">
-                          <span className="metric-cell__main metric-cell__main--gold">
-                            {totals.gpmTotal.toLocaleString()}
-                          </span>
-                          <span className="metric-cell__sub">{totals.gpmAvg} avg</span>
-                        </td>
-                        <td className="metric-cell measured">
-                          <span className="metric-cell__main metric-cell__main--xp">
-                            {totals.xpmTotal.toLocaleString()}
-                          </span>
-                          <span className="metric-cell__sub">{totals.xpmAvg} avg</span>
-                        </td>
-                        <td className="metric-cell measured">
-                          <span className="metric-cell__main">
-                            {totals.csTotal.toLocaleString()}
-                          </span>
-                          <span className="metric-cell__sub">{totals.csPerMin}/min</span>
-                        </td>
-                        <td className="metric-cell measured">
-                          <span className="metric-cell__main">
-                            {totals.heroDmg.toLocaleString()} DPM
-                          </span>
-                        </td>
-                        <td className="metric-cell measured">
-                          <span className="metric-cell__main">
-                            {totals.towerDmg.toLocaleString()} DPM
-                          </span>
-                        </td>
-                        <td className="metric-cell measured">
-                          <span className="metric-cell__main">
-                            {totals.taken.toLocaleString()} DPM
-                          </span>
-                        </td>
-                        <td className="metric-cell measured">
-                          <span className="metric-cell__main">
-                            {totals.showHeal ? `${totals.heal.toLocaleString()} HPM` : "—"}
-                          </span>
-                        </td>
-                        <td className="expand-cell" />
-                      </tr>
-                    </Fragment>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                              {isExpanded ? (
+                                <tr className="detail-drawer-row">
+                                  <td colSpan={10} className="detail-drawer-cell">
+                                    <HeroDetailContent
+                                      hp={hp}
+                                      prediction={prediction}
+                                      vocab={vocab}
+                                      sharePcts={shares}
+                                      bindTip={bindTip}
+                                      onCloseInline={() => setExpandedSlotIdx(null)}
+                                    />
+                                  </td>
+                                </tr>
+                              ) : null}
+                            </Fragment>
+                          );
+                        })}
+                        <tr className={`team-totals-row team-totals-row--${section.side}`}>
+                          <th scope="row" className="team-totals-row__head">
+                            {section.label} totals
+                          </th>
+                          <td className="metric-cell measured">
+                            <span className="metric-cell__main kda-inline">
+                              <span className="kda-k">{totals.kills}</span>
+                              <span className="kda-sep">/</span>
+                              <span className="kda-d">{totals.deaths}</span>
+                              <span className="kda-sep">/</span>
+                              <span className="kda-a">{totals.assists}</span>
+                            </span>
+                          </td>
+                          <td className="metric-cell measured">
+                            <span className="metric-cell__main metric-cell__main--gold">
+                              {totals.gpmTotal.toLocaleString()}
+                            </span>
+                            <span className="metric-cell__sub">{totals.gpmAvg} avg</span>
+                          </td>
+                          <td className="metric-cell measured">
+                            <span className="metric-cell__main metric-cell__main--xp">
+                              {totals.xpmTotal.toLocaleString()}
+                            </span>
+                            <span className="metric-cell__sub">{totals.xpmAvg} avg</span>
+                          </td>
+                          <td className="metric-cell measured">
+                            <span className="metric-cell__main">
+                              {totals.csTotal.toLocaleString()}
+                            </span>
+                            <span className="metric-cell__sub">{totals.csPerMin}/min</span>
+                          </td>
+                          <td className="metric-cell measured">
+                            <span className="metric-cell__main">
+                              {totals.heroDmg.toLocaleString()} DPM
+                            </span>
+                          </td>
+                          <td className="metric-cell measured">
+                            <span className="metric-cell__main">
+                              {totals.towerDmg.toLocaleString()} DPM
+                            </span>
+                          </td>
+                          <td className="metric-cell measured">
+                            <span className="metric-cell__main">
+                              {totals.taken.toLocaleString()} DPM
+                            </span>
+                          </td>
+                          <td className="metric-cell measured">
+                            <span className="metric-cell__main">
+                              {totals.showHeal ? `${totals.heal.toLocaleString()} HPM` : "—"}
+                            </span>
+                          </td>
+                          <td className="expand-cell" />
+                        </tr>
+                      </Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="mobile-forecast-cards">
+              {teamSections.map((section) => (
+                <div key={section.side} className="mobile-team-group">
+                  <div className={`mobile-team-group__head mobile-team-group__head--${section.side}`}>
+                    <FactionEmblem side={section.side} size={14} />
+                    <span>{section.label}</span>
+                  </div>
 
-          <div className="mobile-forecast-cards">
-            {teamSections.map((section) => (
-              <div key={section.side} className="mobile-team-group">
-                <div className={`mobile-team-group__head mobile-team-group__head--${section.side}`}>
-                  <FactionEmblem side={section.side} size={14} />
-                  <span>{section.label}</span>
-                </div>
-
-                {section.heroes.map((hp) => {
-                  const isExpanded = expandedSlotIdx === hp.slotIdx;
-                  return (
-                    <article
-                      key={hp.slotIdx}
-                      className={`mobile-hero-card mobile-hero-card--${hp.side} ${isExpanded ? "is-expanded" : ""}`}
-                    >
-                      <button
-                        type="button"
-                        className="mobile-hero-card__head"
-                        aria-expanded={isExpanded}
-                        onClick={() => toggleRowExpand(hp.slotIdx)}
+                  {section.heroes.map((hp) => {
+                    const isExpanded = expandedSlotIdx === hp.slotIdx;
+                    const shares = getSharePcts(hp.slotIdx);
+                    const quietHeal = isQuietHeal(
+                      hp.combat.healing,
+                      hp.combat.showHealingShare,
+                    );
+                    return (
+                      <article
+                        key={hp.slotIdx}
+                        className={`mobile-hero-card mobile-hero-card--${hp.side} ${isExpanded ? "is-expanded" : ""}`}
                       >
-                        <span className="mobile-hero-card__id">
-                          <RoleIcon position={hp.position} size={14} />
-                          <span className="hero-cell__thumb">
-                            <HeroPortraitImg
-                              src={hp.hero.img}
-                              alt={hp.hero.display_name}
-                              fallbackText={hp.hero.display_name.slice(0, 2)}
-                              width={44}
-                              height={25}
-                              decorative
-                            />
-                          </span>
-                          <span className="hero-cell__meta">
-                            <span className="hero-cell__name">{hp.hero.display_name}</span>
-                            <span className="hero-cell__role">
-                              {ROLE_NAMES[hp.position].full}
+                        <button
+                          type="button"
+                          className="mobile-hero-card__head"
+                          aria-expanded={isExpanded}
+                          onClick={() => toggleRowExpand(hp.slotIdx)}
+                        >
+                          <span className="mobile-hero-card__id">
+                            <RoleIcon position={hp.position} size={14} />
+                            <span className="hero-cell__thumb">
+                              <HeroPortraitImg
+                                src={hp.hero.img}
+                                alt={hp.hero.display_name}
+                                fallbackText={hp.hero.display_name.slice(0, 2)}
+                                width={44}
+                                height={25}
+                                decorative
+                              />
+                            </span>
+                            <span className="hero-cell__meta">
+                              <span className="hero-cell__name">{hp.hero.display_name}</span>
+                              <span className="hero-cell__role">
+                                {ROLE_NAMES[hp.position].full}
+                              </span>
                             </span>
                           </span>
-                        </span>
-                        <span className="mobile-hero-card__chevron" aria-hidden="true">
-                          {isExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
-                        </span>
-                      </button>
+                          <span className="mobile-hero-card__chevron" aria-hidden="true">
+                            {isExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+                          </span>
+                        </button>
 
-                      <div className="mobile-hero-card__combat measured">
-                        <div className="mobile-stat-pill">
-                          <span className="mobile-stat-pill__k">GPM</span>
-                          <strong className="metric-cell__main--gold">
-                            {formatRangeText(hp.economy.gpm)}
-                          </strong>
+                        <div className="mobile-hero-card__combat measured">
+                          <div className="mobile-stat-pill">
+                            <span className="mobile-stat-pill__k">K/D/A</span>
+                            <strong>
+                              {Math.round(hp.economy.kills.mid)}/
+                              {Math.round(hp.economy.deaths.mid)}/
+                              {Math.round(hp.economy.assists.mid)}
+                            </strong>
+                          </div>
+                          <div className="mobile-stat-pill">
+                            <span className="mobile-stat-pill__k">GPM</span>
+                            <strong className="metric-cell__main--gold">
+                              {formatRangeText(hp.economy.gpm)}
+                            </strong>
+                          </div>
+                          <div className="mobile-stat-pill">
+                            <span className="mobile-stat-pill__k">XPM</span>
+                            <strong className="metric-cell__main--xp">
+                              {formatRangeText(hp.economy.xpm)}
+                            </strong>
+                          </div>
+                          <div className="mobile-stat-pill">
+                            <span className="mobile-stat-pill__k">CS</span>
+                            <strong>
+                              {formatRangeText(hp.economy.csTotal)} (
+                              {formatRangeText(hp.economy.csPerMin, 1)}/m)
+                            </strong>
+                          </div>
+                          <div className="mobile-stat-pill">
+                            <span className="mobile-stat-pill__k">Hero dmg</span>
+                            <strong>
+                              {Math.round(hp.combat.heroDamage.dpm)} DPM ({shares.heroDamage}%)
+                            </strong>
+                          </div>
+                          <div className="mobile-stat-pill">
+                            <span className="mobile-stat-pill__k">Tower dmg</span>
+                            <strong>
+                              {Math.round(hp.combat.towerDamage.dpm)} DPM ({shares.towerDamage}%)
+                            </strong>
+                          </div>
+                          <div className="mobile-stat-pill">
+                            <span className="mobile-stat-pill__k">Taken</span>
+                            <strong>
+                              {Math.round(hp.combat.damageTaken.dpm)} DPM ({shares.damageTaken}%)
+                            </strong>
+                          </div>
+                          <div className="mobile-stat-pill">
+                            <span className="mobile-stat-pill__k">Heal</span>
+                            <strong>
+                              {quietHeal
+                                ? "—"
+                                : `${Math.round(hp.combat.healing.dpm)} HPM (${shares.healing}%)`}
+                            </strong>
+                          </div>
                         </div>
-                        <div className="mobile-stat-pill">
-                          <span className="mobile-stat-pill__k">K/D/A</span>
-                          <strong>
-                            {Math.round(hp.economy.kills.mid)}/
-                            {Math.round(hp.economy.deaths.mid)}/
-                            {Math.round(hp.economy.assists.mid)}
-                          </strong>
-                        </div>
-                        <div className="mobile-stat-pill">
-                          <span className="mobile-stat-pill__k">Hero dmg</span>
-                          <strong>
-                            {Math.round(hp.combat.heroDamage.dpm)} DPM (
-                            {Math.round(hp.combat.heroDamage.teamShare * 100)}%)
-                          </strong>
-                        </div>
-                        <div className="mobile-stat-pill">
-                          <span className="mobile-stat-pill__k">Tower dmg</span>
-                          <strong>
-                            {Math.round(hp.combat.towerDamage.dpm)} DPM (
-                            {Math.round(hp.combat.towerDamage.teamShare * 100)}%)
-                          </strong>
-                        </div>
-                      </div>
 
-                      {isExpanded ? (
-                        <div className="mobile-hero-card__drawer">
-                          <HeroDetailContent
-                            hp={hp}
-                            prediction={prediction}
-                            vocab={vocab}
-                            bindTip={bindTip}
-                          />
-                        </div>
-                      ) : null}
-                    </article>
-                  );
-                })}
-              </div>
-            ))}
-          </div>
+                        {isExpanded ? (
+                          <div className="mobile-hero-card__drawer">
+                            <HeroDetailContent
+                              hp={hp}
+                              prediction={prediction}
+                              vocab={vocab}
+                              sharePcts={shares}
+                              bindTip={bindTip}
+                            />
+                          </div>
+                        ) : null}
+                      </article>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          )}
         </>
       ) : null}
 
-      {renderFloatingTooltip()}
+      <FloatingTooltipOverlay ref={tooltipRef} />
     </section>
   );
 }

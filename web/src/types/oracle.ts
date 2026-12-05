@@ -127,11 +127,14 @@ export interface ModelConfigJson {
   num_decoder_layers: number;
   dim_feedforward: number;
   dropout: number;
+  stage2_num_layers?: number;
   stage1_pair_dim?: number;
   stage1_pair_dropout?: number;
+  stage1_win_trunk_scale?: number;
   use_stage2_block?: boolean;
   eos_logit_penalty?: number;
   eos_stop_prob?: number;
+  eos_stop_prob_by_pos?: number[];
   target_scales: TargetScalesJson;
   model_summary?: ModelSummaryJson;
 }
@@ -250,4 +253,10 @@ export interface DraftPrediction {
   matchPaceMinutes: MatchPaceOption;
   effectiveDurationMinutes: number;
   heroes: HeroPrediction[];
+}
+
+export interface HeroSuggestion {
+  hero: HeroMeta;
+  winProb: number;
+  deltaProb: number | null;
 }

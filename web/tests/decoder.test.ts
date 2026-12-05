@@ -23,13 +23,17 @@ import {
   createEmptyDraft,
   createRandomDraft,
   parseDraftFromSearch,
+  sanitizeModelUrlParam,
   serializeDraftToSearch,
+  swapSides,
   swapSlotHeroes,
 } from "../src/data/draftPresets";
+import { matchesHeroQuery, normalizeHeroSearchText } from "../src/data/heroSearch";
 import {
   BOS_ITEM_ID,
   EOS_ITEM_ID,
   PAD_ITEM_ID,
+  computeCombatSharePercentages,
   decodeCombatStats,
   decodeEconomyStatsForDuration,
   decodeItemsGreedy,
@@ -41,6 +45,7 @@ import {
   formatWinOddsPair,
   getMaxUltRankForLevel,
   getSkippedSkillLevel,
+  resolveEosStopProbForSlot,
   roundPercentagesTo100,
   sanitizeDisplayText,
   selectNextItemToken,
@@ -48,9 +53,11 @@ import {
 } from "../src/ml/decoder";
 import {
   predictDraft,
+  suggestHeroesForSlot,
   validateBundleMetadata,
   type LoadedOracleBundle,
 } from "../src/ml/inference";
+import { formatHeroBuildText, getUltCheckpointsForHero } from "../src/components/BuildInspector";
 import { buildModelInfoViewData } from "../src/components/ModelInfoModal";
 import { configureOrtEnvironment, normalizeModelBaseUrl } from "../src/ml/ortSetup";
 import type { AbilityMeta, HeroMeta, ModelConfigJson, VocabJson } from "../src/types/oracle";
@@ -241,6 +248,81 @@ describe("selectNextItemToken & decodeItemsGreedy", () => {
       { itemToken: 3, expectedMinute: 14.0 },
       { itemToken: 4, expectedMinute: 22.5 },
     ]);
+  });
+
+  it("guards against NaN/Infinity minutes, compacts finished streams, and honors per-position eos_stop_prob_by_pos", async () => {
+    const dModel = 4;
+    const vocabSize = 6;
+    const mem = new Float32Array(10 * dModel).fill(0.1);
+    const observedBatchSizes: number[] = [];
+
+    // Per-position thresholds: pos1 (slot 0 & 5) has high 0.60 stop prob (keeps decoding),
+    // pos5 (slot 4 & 9) has 0.10 stop prob (stops early on EOS).
+    const posThresholds = [0.6, 0.25, 0.25, 0.25, 0.1];
+    expect(resolveEosStopProbForSlot(posThresholds, 0)).toBeCloseTo(0.6, 5);
+    expect(resolveEosStopProbForSlot(posThresholds, 5)).toBeCloseTo(0.6, 5);
+    expect(resolveEosStopProbForSlot(posThresholds, 4)).toBeCloseTo(0.1, 5);
+    expect(resolveEosStopProbForSlot(posThresholds, 9)).toBeCloseTo(0.1, 5);
+
+    const decoded = await decodeItemsGreedy(
+      async (_mem, batchSize, _d, targetSlots, _seq, seqLen) => {
+        observedBatchSizes.push(batchSize);
+        const logits = new Float32Array(batchSize * seqLen * vocabSize).fill(-10);
+        const minutes = new Float32Array(batchSize * seqLen * vocabSize).fill(0);
+        for (let b = 0; b < batchSize; b++) {
+          const slotIdx = Number(targetSlots[b]!);
+          const offset = (b * seqLen + (seqLen - 1)) * vocabSize;
+          if (seqLen === 1) {
+            logits[offset + 3] = 5.0;
+            minutes[offset + 3] = 10.0 + slotIdx;
+          } else if (seqLen === 2) {
+            // Diffuse EOS (~0.42 prob): pos1 (0.60 threshold) ignores EOS and picks item 4;
+            // other positions (<=0.25 threshold) stop at EOS.
+            logits[offset + EOS_ITEM_ID] = 1.0;
+            logits[offset + 4] = 0.6;
+            logits[offset + 5] = 0.5;
+            // Inject NaN on slot 0 and Infinity on slot 5 to test NaN guard.
+            minutes[offset + 4] = slotIdx === 0 ? Number.NaN : Number.POSITIVE_INFINITY;
+          } else if (seqLen === 3) {
+            logits[offset + 5] = 6.0;
+            minutes[offset + 5] = 24.0;
+          } else {
+            logits[offset + EOS_ITEM_ID] = 9.0;
+          }
+        }
+        return { logits, minutes };
+      },
+      mem,
+      dModel,
+      vocabSize,
+      5,
+      BOS_ITEM_ID,
+      EOS_ITEM_ID,
+      0,
+      null,
+      posThresholds,
+    );
+
+    // Step 0: all 10 active; Step 1: all 10 active (8 finish); Step 2: only slots 0 & 5 active (batchSize=2)!
+    expect(observedBatchSizes[0]).toBe(10);
+    expect(observedBatchSizes[1]).toBe(10);
+    expect(observedBatchSizes[2]).toBe(2);
+    expect(observedBatchSizes[3]).toBe(2);
+
+    // Slots 0 and 5 survived NaN/Infinity minute on step 2 by falling back cleanly to step 1 minute.
+    expect(decoded[0]).toEqual([
+      { itemToken: 3, expectedMinute: 10.0 },
+      { itemToken: 4, expectedMinute: 10.0 },
+      { itemToken: 5, expectedMinute: 24.0 },
+    ]);
+    expect(decoded[5]).toEqual([
+      { itemToken: 3, expectedMinute: 15.0 },
+      { itemToken: 4, expectedMinute: 15.0 },
+      { itemToken: 5, expectedMinute: 24.0 },
+    ]);
+    // Support slots stopped after step 1.
+    expect(decoded[4]).toEqual([{ itemToken: 3, expectedMinute: 14.0 }]);
+    expect(decoded[9]).toEqual([{ itemToken: 3, expectedMinute: 19.0 }]);
   });
 });
 
@@ -575,12 +657,31 @@ describe("draftPresets & ortSetup", () => {
     const ids = full.map((s) => s.heroId);
     expect(new Set(ids).size).toBe(10);
 
+    // swapSides mirrors Radiant (0..4) <-> Dire (5..9) while preserving slot indices and positions.
+    const mirrored = swapSides(full);
+    expect(mirrored.slice(0, 5).map((s) => s.heroId)).toEqual(ids.slice(5, 10));
+    expect(mirrored.slice(5, 10).map((s) => s.heroId)).toEqual(ids.slice(0, 5));
+    expect(mirrored.map((s) => s.position)).toEqual([1, 2, 3, 4, 5, 1, 2, 3, 4, 5]);
+
     const searchDefault = serializeDraftToSearch(full, 0);
     expect(searchDefault).not.toContain("pace=");
     expect(searchDefault).not.toContain("pro=");
     const parsedDefault = parseDraftFromSearch(searchDefault, heroesById);
     expect(parsedDefault).not.toBeNull();
     expect(parsedDefault!.matchPace).toBe(0);
+
+    // Preserve safe relative ?model= query param and reject unsafe cross-origin / scheme URLs.
+    expect(sanitizeModelUrlParam("./models/v5")).toBe("./models/v5");
+    expect(sanitizeModelUrlParam("https://d2oracle.example/models", "https://d2oracle.example")).toBe(
+      "https://d2oracle.example/models",
+    );
+    expect(sanitizeModelUrlParam("https://evil.example/models", "https://d2oracle.example")).toBeNull();
+    expect(sanitizeModelUrlParam("//evil.example/models")).toBeNull();
+    expect(sanitizeModelUrlParam("javascript:alert(1)")).toBeNull();
+
+    const searchWithModel = serializeDraftToSearch(full, 35, "./models/v5");
+    expect(searchWithModel).toContain("model=.%2Fmodels%2Fv5");
+    expect(searchWithModel).toContain("pace=35");
 
     const search50 = serializeDraftToSearch(full, 50);
     expect(search50).toContain("pace=50");
@@ -677,6 +778,27 @@ describe("draftPresets & ortSetup", () => {
       isLevelableAbility({ id: 6, name: "some_hero_skill_hidden1", display_name: "Hidden", is_talent: false, img: null }),
     ).toBe(false);
   });
+
+  it("matches Dota 2 hero search aliases and folds apostrophes/hyphens cleanly", () => {
+    const antiMage = makeStandardHero({ id: 1, short_name: "antimage", display_name: "Anti-Mage" });
+    const furion = makeStandardHero({ id: 53, short_name: "furion", display_name: "Nature's Prophet" });
+    const qop = makeStandardHero({ id: 39, short_name: "queenofpain", display_name: "Queen of Pain" });
+    const sf = makeStandardHero({ id: 11, short_name: "nevermore", display_name: "Shadow Fiend" });
+    const kotl = makeStandardHero({ id: 90, short_name: "keeper_of_the_light", display_name: "Keeper of the Light" });
+    const zeus = makeStandardHero({ id: 22, short_name: "zuus", display_name: "Zeus" });
+
+    expect(normalizeHeroSearchText("Nature's Prophet")).toBe("natures prophet");
+    expect(matchesHeroQuery(furion, "natures")).toBe(true);
+    expect(matchesHeroQuery(furion, "np")).toBe(true);
+    expect(matchesHeroQuery(antiMage, "am")).toBe(true);
+    expect(matchesHeroQuery(antiMage, "anti mage")).toBe(true);
+    expect(matchesHeroQuery(antiMage, "antimage")).toBe(true);
+    expect(matchesHeroQuery(qop, "qop")).toBe(true);
+    expect(matchesHeroQuery(sf, "sf")).toBe(true);
+    expect(matchesHeroQuery(kotl, "kotl")).toBe(true);
+    expect(matchesHeroQuery(zeus, "zeus")).toBe(true);
+    expect(matchesHeroQuery(antiMage, "qop")).toBe(false);
+  });
 });
 
 describe("real v2 ONNX bundle inference in Node/WASM", () => {
@@ -698,6 +820,9 @@ describe("real v2 ONNX bundle inference in Node/WASM", () => {
     ).toThrow(/Incompatible encoder architecture version/);
     expect(() =>
       validateBundleMetadata(vocab, { ...modelConfig, encoder_arch_version: 5 }),
+    ).not.toThrow();
+    expect(() =>
+      validateBundleMetadata(vocab, { ...modelConfig, encoder_arch_version: 6 }),
     ).toThrow(/Incompatible encoder architecture version/);
     expect(() =>
       validateBundleMetadata(vocab, { ...modelConfig, encoder_arch_version: undefined }),
@@ -731,6 +856,7 @@ describe("real v2 ONNX bundle inference in Node/WASM", () => {
       baseUrl: MODELS_DIR,
       vocab,
       modelConfig,
+      cacheVersionKey: `${modelConfig.game_version_id}_test`,
       encoderSession,
       decoderSession,
       heroesList: Object.values(vocab.heroes.by_id).sort((a, b) =>
@@ -797,7 +923,8 @@ describe("real v2 ONNX bundle inference in Node/WASM", () => {
       }
     }
 
-    // Team shares across each 5-hero side sum to ~1.0
+    // Team shares across each 5-hero side sum to ~1.0 AND rounded integer combat shares sum to exact 100%.
+    const roundedShares = computeCombatSharePercentages(predAuto.heroes);
     for (const teamSlice of [predAuto.heroes.slice(0, 5), predAuto.heroes.slice(5, 10)]) {
       const heroDmgSum = teamSlice.reduce((s, h) => s + h.combat.heroDamage.teamShare, 0);
       const towerDmgSum = teamSlice.reduce((s, h) => s + h.combat.towerDamage.teamShare, 0);
@@ -805,7 +932,46 @@ describe("real v2 ONNX bundle inference in Node/WASM", () => {
       expect(heroDmgSum).toBeCloseTo(1.0, 2);
       expect(towerDmgSum).toBeCloseTo(1.0, 2);
       expect(takenSum).toBeCloseTo(1.0, 2);
+
+      const sumMetric = (key: "heroDamage" | "towerDamage" | "damageTaken" | "healing") =>
+        teamSlice.reduce((acc, h) => acc + (roundedShares.get(h.slotIdx)?.[key] ?? 0), 0);
+      expect(sumMetric("heroDamage")).toBe(100);
+      expect(sumMetric("towerDamage")).toBe(100);
+      expect(sumMetric("damageTaken")).toBe(100);
+      expect(sumMetric("healing")).toBe(100);
     }
+
+    // Copy build formatter produces clean human-readable build text.
+    const buildCopy = formatHeroBuildText(predAuto.heroes[0]!);
+    expect(buildCopy).toContain(predAuto.heroes[0]!.hero.display_name);
+    expect(buildCopy).toContain("Items:");
+    expect(buildCopy).toContain("Skills (1–18):");
+    expect(buildCopy).toContain("Talents:");
+
+    // Batched last-pick & replacement suggestions on real ONNX encoder.
+    const nineSlotDraft = assignHeroToSlot(slots, 9, null);
+    const direLastPicks = await suggestHeroesForSlot(bundle, nineSlotDraft, 9, 6, 0);
+    expect(direLastPicks).toHaveLength(6);
+    const taken9 = new Set(nineSlotDraft.map((s) => s.heroId).filter((id): id is number => id !== null));
+    for (let i = 0; i < direLastPicks.length; i++) {
+      const s = direLastPicks[i]!;
+      expect(taken9.has(s.hero.id)).toBe(false);
+      expect(s.winProb).toBeGreaterThan(0);
+      expect(s.winProb).toBeLessThan(1);
+      expect(Number.isFinite(s.deltaProb)).toBe(true);
+      if (i > 0) {
+        expect(direLastPicks[i - 1]!.winProb).toBeGreaterThanOrEqual(s.winProb);
+      }
+    }
+
+    // Slot-replacement suggestions on 10/10 draft exclude current slot hero and compare against it.
+    const radReplacePicks = await suggestHeroesForSlot(bundle, slots, 0, 6, 0);
+    expect(radReplacePicks).toHaveLength(6);
+    expect(radReplacePicks.some((s) => s.hero.id === slots[0]!.heroId)).toBe(false);
+    // Spot check top suggestion matches single-draft predictDraft Radiant winProb closely.
+    const topReplacedSlots = assignHeroToSlot(slots, 0, radReplacePicks[0]!.hero.id);
+    const singleCheck = await predictDraft(bundle, topReplacedSlots, 0);
+    expect(radReplacePicks[0]!.winProb).toBeCloseTo(singleCheck.radiantWinProb, 4);
 
     // Switching pace to Late 50m preserves Stage 1 outputs identically and sets effective duration to 50m
     const predLate = await predictDraft(bundle, slots, 50);
@@ -838,9 +1004,9 @@ describe("real v2 ONNX bundle inference in Node/WASM", () => {
     expect(fullView.overviewTiles.map((t) => t.value)).toContain(
       summary.total_matches!.toLocaleString("en-US"),
     );
-    expect(fullView.overviewTiles.map((t) => t.value)).toContain(
-      `${summary.bundle_size_mb!.toFixed(1)} MB`,
-    );
+    expect(fullView.overviewTiles.some((t) => t.label === "Browser Footprint")).toBe(false);
+    expect(fullView.validationCaption).toContain("Tested on");
+    expect(fullView.validationCaption).not.toContain("holdout");
     expect(fullView.accuracyTiles.length).toBeGreaterThanOrEqual(5);
     expect(
       fullView.overviewTiles.concat(fullView.accuracyTiles).every(
@@ -916,5 +1082,20 @@ describe("real v2 ONNX bundle inference in Node/WASM", () => {
     expect(rLevels).toEqual([6, 12, 18]);
     expect(getMaxAbilityRanks(hero.id, entries[0]!, qLevels.length)).toBe(4);
     expect(getMaxAbilityRanks(hero.id, entries[3]!, rLevels.length)).toBe(3);
+
+    // Invoker (id=74) orbs scale to rank 8; Meepo (id=82) ult checkpoints are [2, 10, 17].
+    const invokerOrbEntry = {
+      abilityId: 5370,
+      origSlotIdx: 0,
+      filteredIdx: 0,
+      ability: undefined,
+      shortTag: "Q",
+      isUltimate: false,
+      colorKey: "q" as const,
+    };
+    expect(getMaxAbilityRanks(74, invokerOrbEntry, 4)).toBe(8);
+    expect(Array.from(getUltCheckpointsForHero(82))).toEqual([2, 10, 17]);
+    expect(Array.from(getUltCheckpointsForHero(74))).toEqual([]);
+    expect(Array.from(getUltCheckpointsForHero(2))).toEqual([6, 12, 18]);
   });
 });

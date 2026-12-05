@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 
-from collector.clients.hf_storage import HFDatasetStorage
+from collector.clients.hf_storage import HFDatasetStorage, is_hf_auth_error
 from collector.clients.opendota import OpenDotaClient, OpenDotaTransientError
 from collector.clients.steam import SteamAPIError, SteamClient, SteamTransientError
 from collector.clients.stratz import (
@@ -35,16 +35,41 @@ from collector.rate_limit import (
     build_stratz_rate_limiter,
 )
 from collector.validator import (
+    _parse_league_id,
     find_missing_key_items_from_finals,
     prevalidate_stratz_match,
     validate_and_transform_match,
 )
-from shared.constants import PRO_GAME_MODE
+from shared.constants import PRO_GAME_MODE, STEAM_GAME_MODE_TO_NAME
 
 logger = logging.getLogger("d2oracle.collector")
 STRATZ_MATCH_BATCH_SIZE: int = 20
 STRATZ_FETCH_CAP: int = 40
 PUBLIC_DISCOVERY_PENDING_THRESHOLD: int = 15
+STEAM_HISTORY_PENDING_THRESHOLD: int = 5
+PUB_OPENDOTA_RECOVERY_PER_CYCLE_CAP: int = 3
+PRO_MATCH_SOURCES: frozenset[str] = frozenset({"opendota_pro", "steam_live_league"})
+
+
+def _retry_max_attempts(source: str, reason: str | None) -> int:
+    """Return retry attempt cap (higher for pro matches whose replays parse slower)."""
+    if source in PRO_MATCH_SOURCES:
+        return 4
+    if source == "opendota_public" and reason == "unparsed":
+        return 1
+    return 2
+
+
+def _is_auth_error(exc: BaseException) -> bool:
+    """Return True for non-retryable HTTP 401/403 authentication errors across upstream APIs."""
+    if is_hf_auth_error(exc):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
+        return True
+    if isinstance(exc, (StratzGraphQLError, SteamAPIError)):
+        err_text = str(exc)
+        return "HTTP 401" in err_text or "HTTP 403" in err_text
+    return False
 
 
 @dataclass
@@ -90,6 +115,7 @@ class CollectorRunner:
         self._last_pro_discovery_at: float | None = None
         self._last_public_discovery_at: float | None = None
         self._last_steam_live_discovery_at: float | None = None
+        self._pub_od_recovery_this_cycle: int = 0
 
     def request_stop(self) -> None:
         self._stop_requested = True
@@ -113,8 +139,14 @@ class CollectorRunner:
             or (now - self._last_pro_discovery_at)
             >= self.settings.pro_discovery_interval_seconds
         ):
-            await self.discovery.discover_pro_matches(effective_start)
-            self._last_pro_discovery_at = self._clock()
+            try:
+                await self.discovery.discover_pro_matches(effective_start)
+            except QuotaExhaustedError as exc:
+                logger.warning("Pro discovery skipped (OpenDota quota): %s", exc)
+            except (OpenDotaTransientError, httpx.HTTPError) as exc:
+                logger.warning("Pro discovery skipped (transient error): %s", exc)
+            else:
+                self._last_pro_discovery_at = self._clock()
 
         if self.steam is not None and (
             self._last_steam_live_discovery_at is None
@@ -129,8 +161,14 @@ class CollectorRunner:
             or (now - self._last_public_discovery_at)
             >= self.settings.public_discovery_interval_seconds
         ):
-            await self.discovery.discover_public_seeds(effective_start)
-            self._last_public_discovery_at = self._clock()
+            try:
+                await self.discovery.discover_public_seeds(effective_start)
+            except QuotaExhaustedError as exc:
+                logger.warning("Public discovery skipped (OpenDota quota): %s", exc)
+            except (OpenDotaTransientError, httpx.HTTPError) as exc:
+                logger.warning("Public discovery skipped (transient error): %s", exc)
+            else:
+                self._last_public_discovery_at = self._clock()
 
     async def _ensure_queue_has_matches(self, ctx: ActivePatchContext) -> int:
         cooldown = self.settings.match_retry_cooldown_seconds
@@ -158,7 +196,7 @@ class CollectorRunner:
             pending_count = self.db.count_pending_matches(retry_cooldown_seconds=cooldown)
             if (
                 bfs_added == 0
-                and pending_count < PUBLIC_DISCOVERY_PENDING_THRESHOLD
+                and pending_count < STEAM_HISTORY_PENDING_THRESHOLD
                 and self.steam is not None
             ):
                 await self.discovery.discover_steam_player_history(effective_start)
@@ -194,20 +232,40 @@ class CollectorRunner:
         """Fetch OpenDota match details on demand when Steam finals hold key items omitted by STRATZ."""
         if steam_match is None:
             return None
-        is_pro = (stratz_match.get("leagueId") is not None) and (
-            str(stratz_match.get("gameMode") or "") == PRO_GAME_MODE
+        league_id = _parse_league_id(stratz_match.get("leagueId")) or _parse_league_id(
+            steam_match.get("leagueid")
         )
-        if not find_missing_key_items_from_finals(stratz_match, steam_match, vocab):
+        game_mode = str(stratz_match.get("gameMode") or "")
+        if steam_match.get("game_mode") is not None:
+            game_mode = STEAM_GAME_MODE_TO_NAME.get(int(steam_match["game_mode"]), game_mode)
+        is_pro = (league_id is not None) and (game_mode == PRO_GAME_MODE)
+
+        missing_ids = find_missing_key_items_from_finals(stratz_match, steam_match, vocab)
+        if not missing_ids:
             return None
         if is_pro:
             if not self.opendota.rate_limiter.has_spare_capacity(
                 min_day_remaining=100, min_minute_remaining=5
             ):
                 return None
-        elif not self.opendota.rate_limiter.has_spare_capacity(
-            min_day_remaining=400, min_minute_remaining=15
-        ):
-            return None
+        else:
+            # Avoid burning pub OpenDota quota solely for Tormentor-granted Aghanim's Shard
+            items_by_id = (vocab.get("items") or {}).get("by_id") or {}
+            non_shard_missing = [
+                iid
+                for iid in missing_ids
+                if str((items_by_id.get(str(iid)) or {}).get("short_name") or "")
+                != "aghanims_shard"
+            ]
+            if not non_shard_missing:
+                return None
+            if self._pub_od_recovery_this_cycle >= PUB_OPENDOTA_RECOVERY_PER_CYCLE_CAP:
+                return None
+            if not self.opendota.rate_limiter.has_spare_capacity(
+                min_day_remaining=600, min_minute_remaining=20
+            ):
+                return None
+            self._pub_od_recovery_this_cycle += 1
         try:
             return await self.opendota.get_match(match_id)
         except (QuotaExhaustedError, OpenDotaTransientError, httpx.HTTPError) as exc:
@@ -238,12 +296,11 @@ class CollectorRunner:
             min_start_datetime=ctx.min_start_datetime,
             max_start_datetime=ctx.max_start_datetime,
             require_stratz_abilities=(self.steam is None),
+            allow_pro_league_from_steam=(self.steam is not None and source in PRO_MATCH_SOURCES),
         )
         if not pre.valid or raw_match is None:
             if pre.retryable:
-                max_attempts = (
-                    1 if source == "opendota_public" and pre.reason == "unparsed" else 2
-                )
+                max_attempts = _retry_max_attempts(source, pre.reason)
                 new_status = self.db.mark_match_retry(
                     match_id, pre.reason or "retry", max_attempts=max_attempts
                 )
@@ -256,17 +313,31 @@ class CollectorRunner:
             seq_num = raw_match.get("sequenceNum")
             if not seq_num or int(seq_num) <= 0:
                 new_status = self.db.mark_match_retry(
-                    match_id, "missing_steam_match", max_attempts=2
+                    match_id,
+                    "missing_steam_match",
+                    max_attempts=_retry_max_attempts(source, "missing_steam_match"),
                 )
                 return (0, 1, 0) if new_status == "rejected" else (0, 0, 1)
-            steam_map = await self.steam.get_matches_for_seq_nums(
-                {int(seq_num): match_id},
-                max_concurrency=self.settings.steam_match_concurrency,
-            )
+            try:
+                steam_map = await self.steam.get_matches_for_seq_nums(
+                    {int(seq_num): match_id},
+                    max_concurrency=self.settings.steam_match_concurrency,
+                )
+            except (QuotaExhaustedError, SteamTransientError, SteamAPIError, httpx.HTTPError) as exc:
+                if _is_auth_error(exc):
+                    raise
+                logger.warning(
+                    "Steam match enrichment failed for %d (%s); marking retryable",
+                    match_id,
+                    exc,
+                )
+                steam_map = {}
             steam_match = steam_map.get(match_id)
             if steam_match is None:
                 new_status = self.db.mark_match_retry(
-                    match_id, "missing_steam_match", max_attempts=2
+                    match_id,
+                    "missing_steam_match",
+                    max_attempts=_retry_max_attempts(source, "missing_steam_match"),
                 )
                 return (0, 1, 0) if new_status == "rejected" else (0, 0, 1)
 
@@ -303,9 +374,7 @@ class CollectorRunner:
             return 1, 0, 0
 
         if result.retryable:
-            max_attempts = (
-                1 if source == "opendota_public" and result.reason == "unparsed" else 2
-            )
+            max_attempts = _retry_max_attempts(source, result.reason)
             new_status = self.db.mark_match_retry(
                 match_id, result.reason or "retry", max_attempts=max_attempts
             )
@@ -336,12 +405,13 @@ class CollectorRunner:
             raw_match = await self.stratz.get_match(match_id)
             next_gql_errors = 0
         except StratzGraphQLError as exc:
-            err_text = str(exc)
             next_gql_errors = batch_gql_errors + 1
-            if "HTTP 401" in err_text or "HTTP 403" in err_text or next_gql_errors >= 3:
+            if _is_auth_error(exc) or next_gql_errors >= 3:
                 raise
             new_status = self.db.mark_match_retry(
-                match_id, "stratz_graphql_error", max_attempts=2
+                match_id,
+                "stratz_graphql_error",
+                max_attempts=_retry_max_attempts(source, "stratz_graphql_error"),
             )
             logger.warning(
                 "STRATZ GraphQL error on match %d -> %s: %s",
@@ -429,12 +499,13 @@ class CollectorRunner:
                 min_start_datetime=ctx.min_start_datetime,
                 max_start_datetime=ctx.max_start_datetime,
                 require_stratz_abilities=(self.steam is None),
+                allow_pro_league_from_steam=(
+                    self.steam is not None and source in PRO_MATCH_SOURCES
+                ),
             )
             if not pre.valid or raw_match is None:
                 if pre.retryable:
-                    max_att = (
-                        1 if source == "opendota_public" and pre.reason == "unparsed" else 2
-                    )
+                    max_att = _retry_max_attempts(source, pre.reason)
                     to_retry.append((match_id, pre.reason or "retry", max_att))
                 else:
                     to_reject.append((match_id, pre.reason or "invalid"))
@@ -449,21 +520,48 @@ class CollectorRunner:
             for match_id, source, raw_match in prevalid_items:
                 seq_num = raw_match.get("sequenceNum")
                 if not seq_num or int(seq_num) <= 0:
-                    to_retry.append((match_id, "missing_steam_match", 2))
+                    to_retry.append(
+                        (
+                            match_id,
+                            "missing_steam_match",
+                            _retry_max_attempts(source, "missing_steam_match"),
+                        )
+                    )
                 else:
                     seq_to_mid[int(seq_num)] = match_id
                     with_seq.append((match_id, source, raw_match))
 
             if seq_to_mid:
-                steam_by_mid = await self.steam.get_matches_for_seq_nums(
-                    seq_to_mid,
-                    max_concurrency=self.settings.steam_match_concurrency,
-                )
+                try:
+                    steam_by_mid = await self.steam.get_matches_for_seq_nums(
+                        seq_to_mid,
+                        max_concurrency=self.settings.steam_match_concurrency,
+                    )
+                except (
+                    QuotaExhaustedError,
+                    SteamTransientError,
+                    SteamAPIError,
+                    httpx.HTTPError,
+                ) as exc:
+                    if _is_auth_error(exc):
+                        raise
+                    logger.warning(
+                        "Steam batch enrichment failed for %d matches (%s); preserving STRATZ batch outcomes",
+                        len(seq_to_mid),
+                        exc,
+                    )
+                    steam_by_mid = {}
 
             for match_id, source, raw_match in with_seq:
                 steam_m = steam_by_mid.get(match_id)
                 if steam_m is None:
-                    to_retry.append((match_id, "missing_steam_match", 2))
+                    to_retry.append(
+                        (
+                            match_id,
+                            "missing_steam_match",
+                            _retry_max_attempts(source, "missing_steam_match"),
+                        )
+                    )
                 else:
                     steam_ready_items.append((match_id, source, raw_match, steam_m))
         else:
@@ -492,9 +590,7 @@ class CollectorRunner:
                 collect_logs.append((match_id, source, bool(result.record["is_pro"])))
                 bfs_players.extend(result.player_steam_ids)
             elif result.retryable:
-                max_att = (
-                    1 if source == "opendota_public" and result.reason == "unparsed" else 2
-                )
+                max_att = _retry_max_attempts(source, result.reason)
                 to_retry.append((match_id, result.reason or "retry", max_att))
             else:
                 to_reject.append((match_id, result.reason or "invalid"))
@@ -559,7 +655,7 @@ class CollectorRunner:
             )
             return 1, 0
         except Exception as exc:
-            if dry_run or once:
+            if dry_run or once or is_hf_auth_error(exc):
                 raise
             next_streak = hf_error_streak + 1
             base = max(1.0, float(error_backoff_seconds))
@@ -596,6 +692,7 @@ class CollectorRunner:
         while not self._stop_requested:
             if limit is not None and collected >= limit:
                 break
+            self._pub_od_recovery_this_cycle = 0
 
             try:
                 if ctx is None or self.patch_manager.should_check_patch(
@@ -736,14 +833,12 @@ class CollectorRunner:
             except (
                 StratzGraphQLError,
                 StratzTransientError,
+                OpenDotaTransientError,
                 SteamTransientError,
                 SteamAPIError,
                 httpx.HTTPError,
             ) as exc:
-                err_text = str(exc)
-                if isinstance(exc, SteamAPIError) and (
-                    "HTTP 401" in err_text or "HTTP 403" in err_text
-                ):
+                if _is_auth_error(exc):
                     raise
                 consecutive_errors += 1
                 if once:
@@ -875,6 +970,7 @@ async def _run_from_args(args: argparse.Namespace) -> int:
             http_client=http_client,
             constants_cache_dir=settings.constants_cache_dir,
             parquet_dir=settings.parquet_dir,
+            flush_batch_size=settings.batch_size,
         )
         discovery = DiscoveryEngine(
             db=db,

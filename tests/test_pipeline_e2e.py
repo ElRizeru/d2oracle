@@ -1431,3 +1431,289 @@ async def test_ensure_queue_has_matches_respects_discovery_intervals_when_queue_
             assert counts == {"public": 2, "pro": 2, "steam_live": 3}
 
     db.close()
+
+
+async def test_runner_auth_fail_fast_stratz_json_redaction_and_opendota_transient_recovery(
+    tmp_path: Path,
+) -> None:
+    import collector.clients.stratz as stratz_mod
+    from collector.clients.opendota import OpenDotaTransientError
+    from collector.clients.stratz import StratzGraphQLError, StratzTransientError
+    from collector.rate_limit import QuotaExhaustedError
+
+    # 1. STRATZ invalid JSON raises retryable StratzTransientError; HTTP 401 redacts token
+    secret_tok = "STRATZ_SUPER_SECRET_TOKEN_XYZ"
+    orig_wait = stratz_mod.wait_exponential_jitter
+    stratz_mod.wait_exponential_jitter = lambda **kwargs: orig_wait(multiplier=0.001, max=0.001)
+    try:
+        with respx.mock:
+            respx.post(STRATZ_GRAPHQL_URL).mock(
+                side_effect=[
+                    httpx.Response(200, text="<html>bad gateway</html>"),
+                    httpx.Response(200, text="<html>bad gateway</html>"),
+                    httpx.Response(200, text="<html>bad gateway</html>"),
+                    httpx.Response(200, text="<html>bad gateway</html>"),
+                ]
+            )
+            async with httpx.AsyncClient() as client:
+                stratz = StratzClient(secret_tok, build_stratz_rate_limiter(), http_client=client)
+                with pytest.raises(StratzTransientError, match="invalid JSON"):
+                    await stratz.get_game_versions()
+
+        with respx.mock:
+            respx.post(STRATZ_GRAPHQL_URL).mock(
+                return_value=httpx.Response(401, text=f"Unauthorized token {secret_tok}")
+            )
+            async with httpx.AsyncClient() as client:
+                stratz = StratzClient(secret_tok, build_stratz_rate_limiter(), http_client=client)
+                with pytest.raises(StratzGraphQLError) as auth_exc:
+                    await stratz.get_game_versions()
+                assert secret_tok not in str(auth_exc.value)
+                assert "[REDACTED]" in str(auth_exc.value)
+    finally:
+        stratz_mod.wait_exponential_jitter = orig_wait
+
+    # 2. CollectorRunner.run() fails fast on STRATZ 401 (does NOT swallow in outer except)
+    db = CollectorDB(tmp_path / "fail_fast.sqlite3")
+    hf = InMemoryHFStorage()
+    settings = CollectorSettings(
+        stratz_token=secret_tok,
+        hf_token="fake_hf",
+        batch_size=1,
+        sqlite_path=tmp_path / "fail_fast.sqlite3",
+        parquet_dir=tmp_path / "shards",
+        constants_cache_dir=tmp_path / "constants",
+    )
+
+    with respx.mock(assert_all_called=False) as router:
+        router.post(STRATZ_GRAPHQL_URL).mock(
+            return_value=httpx.Response(401, text="Unauthorized")
+        )
+        async with httpx.AsyncClient() as client:
+            stratz = StratzClient(secret_tok, build_stratz_rate_limiter(), http_client=client)
+            od = OpenDotaClient(build_opendota_rate_limiter(), http_client=client)
+            pm = PatchManager(
+                target_game_version="auto",
+                db=db,
+                stratz=stratz,
+                hf_storage=hf,  # type: ignore[arg-type]
+                http_client=client,
+                constants_cache_dir=settings.constants_cache_dir,
+                parquet_dir=settings.parquet_dir,
+                use_valve_datafeed=False,
+            )
+            runner = CollectorRunner(
+                settings=settings,
+                db=db,
+                stratz=stratz,
+                opendota=od,
+                hf_storage=hf,  # type: ignore[arg-type]
+                patch_manager=pm,
+                discovery=DiscoveryEngine(db=db, stratz=stratz, opendota=od),
+            )
+            with pytest.raises(StratzGraphQLError, match="HTTP 401"):
+                await runner.run(limit=1, dry_run=False, once=False, error_backoff_seconds=0.01)
+
+    # 3. _last_pro_discovery_at NOT advanced when discover_pro_matches raises QuotaExhaustedError
+    #    AND HF 401 fails fast in _flush_buffer_if_ready even when dry_run=False, once=False
+    async with httpx.AsyncClient() as client:
+        stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
+        od = OpenDotaClient(build_opendota_rate_limiter(), http_client=client)
+        pm = PatchManager(
+            target_game_version="auto",
+            db=db,
+            stratz=stratz,
+            hf_storage=hf,  # type: ignore[arg-type]
+            http_client=client,
+            constants_cache_dir=settings.constants_cache_dir,
+            parquet_dir=settings.parquet_dir,
+            use_valve_datafeed=False,
+        )
+        disc = DiscoveryEngine(db=db, stratz=stratz, opendota=od)
+        runner = CollectorRunner(
+            settings=settings,
+            db=db,
+            stratz=stratz,
+            opendota=od,
+            hf_storage=hf,  # type: ignore[arg-type]
+            patch_manager=pm,
+            discovery=disc,
+        )
+
+        async def _raise_pro_quota(_start: int) -> int:
+            raise QuotaExhaustedError("opendota", "day", 1200.0)
+
+        disc.discover_pro_matches = _raise_pro_quota  # type: ignore[method-assign]
+        ctx = ActivePatchContext(gv_id=190, gv_name="7.41f", as_of_datetime=1789430400, vocab={})
+        await runner._run_periodic_discovery(ctx, pending_count=20)
+        assert runner._last_pro_discovery_at is None
+
+        # HF 401 fails fast in _flush_buffer_if_ready
+        db.enqueue_matches([(95001, "bfs")])
+        db.mark_match_collected(95001, 190, {"match_id": 95001, "start_datetime": 1794000000})
+
+        async def _raise_hf_401(**kwargs):
+            raise RuntimeError("401 Client Error: Unauthorized for url")
+
+        pm.flush_buffer_for_patch = _raise_hf_401  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="401 Client Error"):
+            await runner._flush_buffer_if_ready(
+                ctx,
+                dry_run=False,
+                once=False,
+                no_upload=False,
+                hf_error_streak=0,
+                error_backoff_seconds=0.01,
+            )
+
+        # OpenDotaTransientError raised inside run() loop is recovered cleanly (no daemon crash)
+        calls = {"n": 0}
+
+        async def _flaky_sync(*, skip_hf_upload: bool = False) -> ActivePatchContext:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OpenDotaTransientError("OpenDota HTTP 503")
+            runner.request_stop()
+            return ctx
+
+        pm.sync_patch = _flaky_sync  # type: ignore[method-assign]
+        runner._ensure_queue_has_matches = lambda _c: _async_zero()  # type: ignore[method-assign]
+        summary = await runner.run(
+            limit=1, dry_run=False, once=False, no_upload=True, error_backoff_seconds=0.001
+        )
+        assert calls["n"] == 2
+        assert summary.gv_id == 190
+
+    db.close()
+
+
+async def _async_zero() -> int:
+    return 0
+
+
+async def test_pro_retry_allowance_pub_od_cap_and_steam_partial_batch_preservation(
+    tmp_path: Path, sample_vocab
+) -> None:
+    from collector.main import PUB_OPENDOTA_RECOVERY_PER_CYCLE_CAP, _retry_max_attempts
+    from collector.rate_limit import QuotaExhaustedError
+
+    # 1. Pro sources get 4 attempts, opendota_public unparsed gets 1, regular pub gets 2
+    assert _retry_max_attempts("opendota_pro", "unparsed") == 4
+    assert _retry_max_attempts("steam_live_league", "not_found") == 4
+    assert _retry_max_attempts("opendota_public", "unparsed") == 1
+    assert _retry_max_attempts("bfs", "unparsed") == 2
+
+    db = CollectorDB(tmp_path / "pro_cap_steam.sqlite3")
+    hf = InMemoryHFStorage()
+    settings = CollectorSettings(
+        stratz_token="fake_stratz",
+        steam_api_key="fake_steam",
+        hf_token="fake_hf",
+        sqlite_path=tmp_path / "pro_cap_steam.sqlite3",
+        parquet_dir=tmp_path / "shards",
+        constants_cache_dir=tmp_path / "constants",
+    )
+
+    # 2. Pub OpenDota recovery skips shard-only missing items and obeys per-cycle cap
+    od_calls: list[int] = []
+    vocab = {
+        "items": {
+            "by_id": {
+                "63": {"short_name": "power_treads"},
+                "609": {"short_name": "aghanims_shard"},
+                "1953": {"short_name": "berserkers_sabatons"},
+            },
+            "aliases": {},
+        }
+    }
+    raw_pub = make_raw_stratz_match(match_id=98001, gv_id=190)
+    for p in raw_pub["players"]:
+        p.pop("playbackData")
+        p["stats"]["itemPurchases"] = [{"time": 350, "itemId": 63}]
+        p["abilities"] = [{"abilityId": 5003, "time": -50, "level": 0, "isTalent": False}]
+
+    with respx.mock(assert_all_called=False) as router:
+        def _od_handler(request: httpx.Request) -> httpx.Response:
+            mid = int(request.url.path.rsplit("/", 1)[-1])
+            od_calls.append(mid)
+            return httpx.Response(200, json={"match_id": mid, "players": []})
+
+        router.get(url__startswith=f"{OPENDOTA_API_URL}/matches/").mock(side_effect=_od_handler)
+        async with httpx.AsyncClient() as client:
+            stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
+            od = OpenDotaClient(build_opendota_rate_limiter(rpm=50, rpd=1500), http_client=client)
+            steam = SteamClient("fake_steam", build_steam_rate_limiter(), http_client=client)
+            pm = PatchManager(
+                target_game_version="auto",
+                db=db,
+                stratz=stratz,
+                hf_storage=hf,  # type: ignore[arg-type]
+                http_client=client,
+                constants_cache_dir=settings.constants_cache_dir,
+                parquet_dir=settings.parquet_dir,
+                use_valve_datafeed=False,
+            )
+            runner = CollectorRunner(
+                settings=settings,
+                db=db,
+                stratz=stratz,
+                opendota=od,
+                hf_storage=hf,  # type: ignore[arg-type]
+                patch_manager=pm,
+                discovery=DiscoveryEngine(db=db, stratz=stratz, opendota=od, steam=steam),
+                steam=steam,
+            )
+
+            # Shard-only missing in pub (Tormentor) -> skipped!
+            steam_shard_only = {"players": [{"player_slot": 0, "item_0": 63, "aghanims_shard": 1}]}
+            assert (
+                await runner._maybe_fetch_opendota_for_missing_items(
+                    98001, raw_pub, steam_shard_only, vocab
+                )
+                is None
+            )
+            assert od_calls == []
+
+            # Non-shard missing item in pub obeys PUB_OPENDOTA_RECOVERY_PER_CYCLE_CAP
+            steam_new_item = {"players": [{"player_slot": 0, "item_0": 63, "item_1": 1953}]}
+            for i in range(PUB_OPENDOTA_RECOVERY_PER_CYCLE_CAP + 2):
+                await runner._maybe_fetch_opendota_for_missing_items(
+                    98100 + i, raw_pub, steam_new_item, vocab
+                )
+            assert len(od_calls) == PUB_OPENDOTA_RECOVERY_PER_CYCLE_CAP
+
+            # 3. Steam QuotaExhaustedError during batch enrichment preserves STRATZ batch rejections/retries
+            m_valid = make_raw_stratz_match(match_id=99001, gv_id=190)
+            m_valid["sequenceNum"] = 777001
+            m_bad = make_raw_stratz_match(match_id=99002, gv_id=190, duration_seconds=600)
+            db.enqueue_matches([(99001, "bfs"), (99002, "bfs")])
+
+            async def _raise_steam_quota(*args, **kwargs):
+                raise QuotaExhaustedError("steam", "day", 3600.0)
+
+            steam.get_matches_for_seq_nums = _raise_steam_quota  # type: ignore[method-assign]
+            ctx = ActivePatchContext(
+                gv_id=190, gv_name="7.41f", as_of_datetime=1789430400, vocab=sample_vocab
+            )
+            c, r, rt, _ = await runner._process_batch_chunk_results(
+                [(99001, "bfs", 0), (99002, "bfs", 0)],
+                {99001: m_valid, 99002: m_bad},
+                set(),
+                ctx=ctx,
+                limit=None,
+                collected=0,
+                rejected=0,
+                retried=0,
+                batch_gql_errors=0,
+            )
+            assert (c, r, rt) == (0, 1, 1)
+            row_99001 = db._conn.execute(
+                "SELECT status, reject_reason FROM match_queue WHERE match_id = 99001"
+            ).fetchone()
+            row_99002 = db._conn.execute(
+                "SELECT status, reject_reason FROM match_queue WHERE match_id = 99002"
+            ).fetchone()
+            assert tuple(row_99001) == ("pending", "missing_steam_match")
+            assert tuple(row_99002) == ("rejected", "short_duration")
+
+    db.close()

@@ -298,3 +298,179 @@ def test_valve_talent_placeholder_formatting_and_valve_first_vocab() -> None:
     assert "106" not in items_by_id
     assert "911" not in items_by_id
     assert items_by_id["1953"]["img"].endswith("/items/berserkers_sabatons.png")
+
+
+async def test_valve_datafeed_partial_hero_and_item_failures_do_not_abort_fetch(
+    tmp_path: Path,
+) -> None:
+    import shared.valve_datafeed as vd_mod
+
+    hero_attempts: dict[int, int] = {}
+
+    def router_side_effect(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.rsplit("/", 1)[-1]
+        if path == "herolist":
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "data": {
+                            "heroes": [
+                                {"id": 1, "name": "npc_dota_hero_antimage"},
+                                {"id": 2, "name": "npc_dota_hero_axe"},
+                                {"id": 3, "name": "npc_dota_hero_bane"},
+                            ]
+                        }
+                    }
+                },
+            )
+        if path == "herodata":
+            hid = int(request.url.params["hero_id"])
+            hero_attempts[hid] = hero_attempts.get(hid, 0) + 1
+            if hid == 2:
+                # Permanently failing single hero -> should be skipped with warning
+                return httpx.Response(404, text="missing hero")
+            if hid == 3 and hero_attempts[hid] == 1:
+                # Fails first attempt (non-retryable 404 inside _get_datafeed_json), succeeds on outer retry
+                return httpx.Response(404, text="transient glitch")
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "data": {
+                            "heroes": [
+                                {"id": hid, "name": f"npc_dota_hero_{hid}", "abilities": [], "talents": []}
+                            ]
+                        }
+                    }
+                },
+            )
+        if path == "itemlist":
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "data": {
+                            "itemabilities": [
+                                {"id": 1, "name": "item_blink", "neutral_item_tier": -1, "recipes": []},
+                                {"id": 999, "name": "item_broken", "neutral_item_tier": -1, "recipes": []},
+                            ]
+                        }
+                    }
+                },
+            )
+        if path == "itemdata":
+            iid = int(request.url.params["item_id"])
+            if iid == 999:
+                return httpx.Response(404, text="missing item")
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "data": {
+                            "items": [
+                                {
+                                    "id": 1,
+                                    "name": "item_blink",
+                                    "name_loc": "Blink Dagger",
+                                    "item_cost": 2250,
+                                    "item_quality": 1,
+                                    "item_neutral_tier": 4294967295,
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        if path == "abilitylist":
+            return httpx.Response(200, json={"result": {"data": {"itemabilities": []}}})
+        raise AssertionError(f"Unexpected path: {path}")
+
+    orig_wait = vd_mod.wait_exponential_jitter
+    vd_mod.wait_exponential_jitter = lambda **kwargs: orig_wait(multiplier=0.001, max=0.001)
+    try:
+        with respx.mock:
+            respx.get(url__startswith=DOTA2_DATAFEED_BASE_URL).mock(side_effect=router_side_effect)
+            async with httpx.AsyncClient() as client:
+                consts = await fetch_valve_constants(client, cache_dir=tmp_path)
+    finally:
+        vd_mod.wait_exponential_jitter = orig_wait
+
+    assert [h["id"] for h in consts["heroes"]] == [1, 3]
+    assert list(consts["itemdata"].keys()) == [1]
+
+
+def test_vocab_preserves_valve_facets_metadata_compatibly() -> None:
+    from shared.constants import VOCAB_SCHEMA_VERSION
+
+    stratz = make_stratz_constants_payload()
+    dota = make_dotaconstants_payload()
+    valve = {
+        "heroes": [
+            {
+                "id": 1,
+                "name": "npc_dota_hero_antimage",
+                "name_loc": "Anti-Mage",
+                "primary_attr": 1,
+                "attack_capability": 1,
+                "abilities": [],
+                "talents": [],
+                "facets": [
+                    {
+                        "index": 0,
+                        "name": "antimage_magebanes_mirror",
+                        "title_loc": "Magebane's Mirror",
+                        "icon": "ricochet",
+                        "color": 1,
+                        "gradient_id": 0,
+                    },
+                    {
+                        "index": 1,
+                        "name": "antimage_mana_thirst",
+                        "title_loc": "Mana Thirst",
+                        "icon": "mana",
+                        "color": 2,
+                    },
+                    {
+                        "index": 2,
+                        "name": "antimage_old_facet",
+                        "title_loc": "Deprecated",
+                        "icon": "old",
+                        "color": 0,
+                        "deprecated": "true",
+                    },
+                ],
+            }
+        ],
+        "itemlist": [],
+        "itemdata": {},
+        "abilitylist": [],
+        "patch_item_ids": [],
+    }
+    vocab = build_vocab(
+        {"id": 191, "name": "7.42", "asOfDateTime": 1794988800},
+        stratz,
+        dota,
+        valve_datafeed=valve,
+    )
+    assert vocab["schema_version"] == VOCAB_SCHEMA_VERSION == 2
+    am = vocab["heroes"]["by_id"]["1"]
+    assert am["facets"] == [
+        {
+            "id": 1,
+            "name": "antimage_magebanes_mirror",
+            "title": "Magebane's Mirror",
+            "icon": "ricochet",
+            "color": 1,
+            "gradient_id": 0,
+        },
+        {
+            "id": 2,
+            "name": "antimage_mana_thirst",
+            "title": "Mana Thirst",
+            "icon": "mana",
+            "color": 2,
+        },
+    ]
+    # Hero without Valve facets keeps clean backward-compatible dict without empty facets noise
+    assert "facets" not in vocab["heroes"]["by_id"]["155"]

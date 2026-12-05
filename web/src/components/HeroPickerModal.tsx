@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Search, X } from "lucide-react";
+import { Loader2, Search, Sparkles, X } from "lucide-react";
 
 import { ROLE_NAMES } from "../data/draftPresets";
-import type { DraftSlot, HeroMeta } from "../types/oracle";
+import { matchesHeroQuery } from "../data/heroSearch";
+import type { DraftSlot, HeroMeta, HeroSuggestion } from "../types/oracle";
 import { AttributeIcon } from "./DotaIcons";
 import { HeroPortraitImg } from "./HeroPortraitImg";
 
@@ -11,6 +12,8 @@ interface HeroPickerModalProps {
   targetSlot: DraftSlot | null;
   heroes: readonly HeroMeta[];
   allSlots: readonly DraftSlot[];
+  suggestions?: readonly HeroSuggestion[];
+  loadingSuggestions?: boolean;
   onSelectHero: (heroId: number) => void;
   onClose: () => void;
 }
@@ -41,11 +44,25 @@ function formatAttrShort(attr: string | null): string {
   return "Hero";
 }
 
+function formatWinPct(prob: number): string {
+  return `${(Math.min(1, Math.max(0, prob)) * 100).toFixed(1)}%`;
+}
+
+function formatDeltaPct(delta: number): string {
+  const pct = delta * 100;
+  if (Math.abs(pct) < 0.05) {
+    return "0.0%";
+  }
+  return `${pct > 0 ? "+" : ""}${pct.toFixed(1)}%`;
+}
+
 export function HeroPickerModal({
   isOpen,
   targetSlot,
   heroes,
   allSlots,
+  suggestions = [],
+  loadingSuggestions = false,
   onSelectHero,
   onClose,
 }: HeroPickerModalProps) {
@@ -81,23 +98,13 @@ export function HeroPickerModal({
   }, [allSlots, targetSlot]);
 
   const filteredHeroes = useMemo(() => {
-    const q = query.trim().toLowerCase();
     return heroes.filter((h) => {
       if (attrFilter !== "all_filter" && h.primary_attr !== attrFilter) {
         return false;
       }
-      if (!q) return true;
-      return (
-        h.display_name.toLowerCase().includes(q) ||
-        h.short_name.toLowerCase().includes(q)
-      );
+      return matchesHeroQuery(h, query);
     });
   }, [heroes, query, attrFilter]);
-
-  const firstPickableHero = useMemo(
-    () => filteredHeroes.find((h) => !takenHeroMap.has(h.id)) ?? null,
-    [filteredHeroes, takenHeroMap],
-  );
 
   const groupedHeroes = useMemo(() => {
     if (attrFilter !== "all_filter") {
@@ -125,11 +132,27 @@ export function HeroPickerModal({
     })).filter((g) => g.heroes.length > 0);
   }, [filteredHeroes, attrFilter]);
 
+  const visualOrderHeroes = useMemo(() => {
+    if (attrFilter === "all_filter") {
+      return groupedHeroes.flatMap((g) => g.heroes);
+    }
+    return filteredHeroes;
+  }, [attrFilter, groupedHeroes, filteredHeroes]);
+
+  const firstPickableHero = useMemo(
+    () => visualOrderHeroes.find((h) => !takenHeroMap.has(h.id)) ?? null,
+    [visualOrderHeroes, takenHeroMap],
+  );
+
   const slotTitle = targetSlot
     ? `Select hero for ${targetSlot.side === "radiant" ? "Radiant" : "Dire"} · ${ROLE_NAMES[targetSlot.position].full}`
     : "Select hero";
 
   const showAttrMetaInCard = query.trim().length > 0;
+  const showSuggestionsStrip =
+    query.trim().length === 0 &&
+    attrFilter === "all_filter" &&
+    (loadingSuggestions || suggestions.length > 0);
 
   const renderHeroOption = (hero: HeroMeta) => {
     const owner = takenHeroMap.get(hero.id);
@@ -205,7 +228,7 @@ export function HeroPickerModal({
           <div>
             <h3 className="picker-dialog__title">{slotTitle}</h3>
             <p className="muted-note">
-              Type to filter, then press Enter to lock the top match.
+              Type a name or shorthand (am, qop, np), then press Enter to pick.
             </p>
           </div>
           <button
@@ -265,6 +288,77 @@ export function HeroPickerModal({
         </div>
 
         <div className="picker-body" role="listbox" aria-label="Available heroes">
+          {showSuggestionsStrip ? (
+            <section className="best-fits-strip" aria-label="Best hero fits for this slot">
+              <header className="best-fits-strip__head">
+                <span className="best-fits-strip__title">
+                  <Sparkles size={13} aria-hidden="true" />
+                  <span>Best fits</span>
+                </span>
+                {loadingSuggestions ? (
+                  <span className="best-fits-strip__status">
+                    <Loader2 size={12} className="spin-icon" aria-hidden="true" />
+                    <span>Checking matchups…</span>
+                  </span>
+                ) : (
+                  <span className="best-fits-strip__sub">
+                    {targetSlot?.heroId !== null
+                      ? "Highest win odds vs current pick"
+                      : "Highest win odds for this slot"}
+                  </span>
+                )}
+              </header>
+
+              {suggestions.length > 0 ? (
+                <div className="best-fits-strip__grid">
+                  {suggestions.map((item) => {
+                    const positiveDelta = item.deltaProb !== null && item.deltaProb > 0.0005;
+                    const negativeDelta = item.deltaProb !== null && item.deltaProb < -0.0005;
+                    return (
+                      <button
+                        key={item.hero.id}
+                        type="button"
+                        className={`best-fit-chip best-fit-chip--${targetSlot?.side ?? "radiant"}`}
+                        onClick={() => onSelectHero(item.hero.id)}
+                        title={`Pick ${item.hero.display_name} (${formatWinPct(item.winProb)} win odds)`}
+                      >
+                        <span className="best-fit-chip__thumb">
+                          <HeroPortraitImg
+                            src={item.hero.img}
+                            alt={item.hero.display_name}
+                            fallbackText={item.hero.display_name.slice(0, 2)}
+                            width={40}
+                            height={23}
+                            decorative
+                          />
+                        </span>
+                        <span className="best-fit-chip__meta">
+                          <span className="best-fit-chip__name">{item.hero.display_name}</span>
+                          <span className="best-fit-chip__odds measured">
+                            <span>{formatWinPct(item.winProb)}</span>
+                            {item.deltaProb !== null ? (
+                              <span
+                                className={`best-fit-chip__delta ${
+                                  positiveDelta
+                                    ? "is-pos"
+                                    : negativeDelta
+                                      ? "is-neg"
+                                      : ""
+                                }`}
+                              >
+                                {formatDeltaPct(item.deltaProb)}
+                              </span>
+                            ) : null}
+                          </span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </section>
+          ) : null}
+
           {filteredHeroes.length === 0 ? (
             <div className="empty-inline">
               <p>No heroes match your current filter.</p>

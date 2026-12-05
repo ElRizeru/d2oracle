@@ -57,6 +57,7 @@ class PatchManager:
         parquet_dir: Path,
         wall_clock: Callable[[], float] = time.time,
         use_valve_datafeed: bool = True,
+        flush_batch_size: int = 5000,
     ) -> None:
         self.target_game_version = target_game_version
         self.db = db
@@ -67,6 +68,7 @@ class PatchManager:
         self.parquet_dir = parquet_dir
         self._wall_clock = wall_clock
         self.use_valve_datafeed = use_valve_datafeed
+        self.flush_batch_size = max(1, int(flush_batch_size))
         self.constants_cache_dir.mkdir(parents=True, exist_ok=True)
         self.parquet_dir.mkdir(parents=True, exist_ok=True)
         self._last_checked_at: float = 0.0
@@ -241,16 +243,27 @@ class PatchManager:
         as_of_datetime: int,
         is_active_patch: bool,
         limit: int | None = None,
+        chunk_size: int = 500,
     ) -> dict[str, Any] | None:
-        """Pack buffered matches for gv_id into a zstd Parquet shard, upload to HF, and clean up."""
-        records = self.db.fetch_buffered_matches(gv_id, limit=limit)
-        if not records:
+        """Stream buffered matches for gv_id into a zstd Parquet shard, upload to HF, and clean up."""
+        if self.db.count_buffered_matches(gv_id) == 0:
             return None
 
-        match_ids = [int(r["match_id"]) for r in records]
-        shard_path, shard_meta = write_parquet_shard(records, self.parquet_dir)
-        records.clear()
-        del records
+        match_ids: list[int] = []
+
+        def _record_stream():
+            for chunk in self.db.iter_buffered_matches_chunks(
+                gv_id, limit=limit, chunk_size=chunk_size
+            ):
+                for mid, rec in chunk:
+                    match_ids.append(mid)
+                    yield rec
+
+        shard_path, shard_meta = write_parquet_shard(
+            _record_stream(),
+            self.parquet_dir,
+            chunk_size=chunk_size,
+        )
         gc.collect()
         try:
             manifest = await self.hf_storage.upload_shard_and_update_manifest(
@@ -266,6 +279,29 @@ class PatchManager:
         finally:
             if shard_path.exists():
                 shard_path.unlink()
+
+    async def _flush_all_buffered_for_patch(
+        self,
+        *,
+        gv_id: int,
+        gv_name: str,
+        as_of_datetime: int,
+        is_active_patch: bool,
+    ) -> None:
+        """Flush all buffered rows for gv_id in bounded batch_size shards to avoid VPS OOM."""
+        while True:
+            before = self.db.count_buffered_matches(gv_id)
+            if before <= 0:
+                break
+            await self.flush_buffer_for_patch(
+                gv_id=gv_id,
+                gv_name=gv_name,
+                as_of_datetime=as_of_datetime,
+                is_active_patch=is_active_patch,
+                limit=self.flush_batch_size,
+            )
+            if self.db.count_buffered_matches(gv_id) >= before:
+                break
 
     async def _build_and_save_vocab(
         self,
@@ -349,10 +385,28 @@ class PatchManager:
         new_name = str(target["name"])
         new_as_of = int(target["asOfDateTime"])
 
-        switched = prev is not None and (
-            int(prev["id"]) != new_id
-            and str(prev.get("name") or "").strip().lower() != new_name.strip().lower()
+        prev_same_name = (
+            prev is not None
+            and str(prev.get("name") or "").strip().lower() == new_name.strip().lower()
         )
+        same_name_id_mismatch = (
+            prev is not None and int(prev["id"]) != new_id and prev_same_name
+        )
+        valve_ahead_resolved = (
+            prev is not None and bool(prev.get("valveAhead")) and not valve_ahead
+        )
+        switched = prev is not None and int(prev["id"]) != new_id and not prev_same_name
+
+        if same_name_id_mismatch and prev is not None:
+            old_id = int(prev["id"])
+            migrated = self.db.migrate_buffered_game_version(old_id, new_id)
+            logger.warning(
+                "Reconciled Valve-ahead gameVersionId for patch %s: %d -> %d (migrated %d buffered matches)",
+                new_name,
+                old_id,
+                new_id,
+                migrated,
+            )
 
         if switched and prev is not None:
             old_id = int(prev["id"])
@@ -365,9 +419,9 @@ class PatchManager:
                 new_name,
                 new_id,
             )
-            # 1. Flush remainder of old patch buffer to HF under data/gv_<old_id>_<old_name>/
+            # 1. Flush remainder of old patch buffer to HF in bounded shards under data/gv_<old_id>_<old_name>/
             if not skip_hf_upload:
-                await self.flush_buffer_for_patch(
+                await self._flush_all_buffered_for_patch(
                     gv_id=old_id,
                     gv_name=old_name,
                     as_of_datetime=old_as_of,
@@ -380,7 +434,7 @@ class PatchManager:
                             (v for v in versions if int(v["id"]) == stray_gv),
                             {"id": stray_gv, "name": f"gv{stray_gv}", "asOfDateTime": 0},
                         )
-                        await self.flush_buffer_for_patch(
+                        await self._flush_all_buffered_for_patch(
                             gv_id=stray_gv,
                             gv_name=str(stray_meta["name"]),
                             as_of_datetime=int(stray_meta.get("asOfDateTime") or 0),
@@ -395,7 +449,13 @@ class PatchManager:
         hf_latest: dict[str, Any] | None = None
         hf_needs_update = False
         if not skip_hf_upload and (
-            force or prev is None or switched or local_vocab is None or self.current is None
+            force
+            or prev is None
+            or switched
+            or same_name_id_mismatch
+            or valve_ahead_resolved
+            or local_vocab is None
+            or self.current is None
         ):
             hf_latest = await self.hf_storage.read_latest_manifest()
             expected_vocab_path = f"{patch_data_prefix(new_id, new_name)}/vocab.json"
@@ -403,12 +463,18 @@ class PatchManager:
                 hf_latest, gv_id=new_id, expected_vocab_path=expected_vocab_path
             )
 
-        needs_vocab_sync = (
-            force or prev is None or switched or local_vocab is None or hf_needs_update
+        must_rebuild_vocab = (
+            force
+            or prev is None
+            or switched
+            or same_name_id_mismatch
+            or valve_ahead_resolved
+            or local_vocab is None
         )
+        needs_vocab_sync = must_rebuild_vocab or hf_needs_update
 
         if needs_vocab_sync:
-            if local_vocab is not None and not (force or prev is None or switched):
+            if local_vocab is not None and not must_rebuild_vocab:
                 vocab = local_vocab
             else:
                 vocab = await self._build_and_save_vocab(
@@ -417,7 +483,7 @@ class PatchManager:
             if not skip_hf_upload:
                 await self.hf_storage.ensure_repo()
                 remote_vocab_path = await self.hf_storage.upload_vocab(new_id, new_name, vocab)
-                if switched or hf_needs_update:
+                if switched or same_name_id_mismatch or hf_needs_update:
                     await self.hf_storage.update_manifest_for_patch(
                         new_id, new_name, new_as_of, remote_vocab_path
                     )

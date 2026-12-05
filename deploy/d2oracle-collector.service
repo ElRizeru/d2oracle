@@ -16,9 +16,12 @@ RestartSec=15
 StandardOutput=journal
 StandardError=journal
 
-# Hardening
+# Hardening & resource bounds
+MemoryHigh=700M
+MemoryMax=850M
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectHome=true
 ProtectSystem=strict
 ReadWritePaths=/opt/d2oracle/data
 

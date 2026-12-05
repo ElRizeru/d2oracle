@@ -282,9 +282,9 @@ def test_validates_abilities_and_item_purchases_without_playback_data(sample_voc
                 {"abilityId": 5003 if i % 2 == 0 else 5004, "time": 120 if i in (1, 2) else i * 100, "level": 1, "isTalent": i in (9, 14, 17, 18)}
                 for i in range(26)
             ]
-            # Swap tie event ids to verify order preservation at equal time=120
-            events[1]["abilityId"] = 5006
-            events[2]["abilityId"] = 7314
+            # Swap tie event ids (distinct non-ultimate skills) to verify order preservation at equal time=120
+            events[1]["abilityId"] = 7314
+            events[2]["abilityId"] = 5004
             p["abilities"] = events
         elif p["position"] == "POSITION_2":
             p["heroId"] = 74
@@ -320,7 +320,7 @@ def test_validates_abilities_and_item_purchases_without_playback_data(sample_voc
         15, 14, 15, 20, 25,
         16, 17, 18, 19, 20, 21, 22,
     ]
-    assert rec["ability_learn_ids"][0][1:3] == [5006, 7314]
+    assert rec["ability_learn_ids"][0][1:3] == [7314, 5004]
 
     # Invoker (74): 21 non-talent orbs across 1..21 + 4 separate talents at 10, 15, 20, 25
     assert rec["ability_learn_levels"][1] == [
@@ -582,3 +582,177 @@ def test_opendota_purchase_log_recovers_missing_new_patch_key_item_and_prevalida
         raw, active_gv_id=190, max_start_datetime=1795035000
     )
     assert not pre_after.valid and pre_after.reason == "after_patch_end"
+
+
+def test_pro_match_allows_missing_zero_or_low_bracket_and_steam_league_enrichment(
+    sample_vocab,
+) -> None:
+    # 1. Pro match with bracket=None, 0, or < 8 is accepted and coerced cleanly to int8
+    for br_val, expected in ((None, 0), (0, 0), (5, 5)):
+        raw = make_raw_stratz_match(
+            game_mode="CAPTAINS_MODE",
+            lobby_type="PRACTICE",
+            league_id=20486,
+        )
+        raw["bracket"] = br_val
+        res = validate_and_transform_match(
+            raw,
+            active_gv_id=190,
+            active_gv_name="7.41f",
+            source="opendota_pro",
+            vocab=sample_vocab,
+        )
+        assert res.valid is True and res.record is not None
+        assert res.record["is_pro"] is True
+        assert res.record["bracket"] == expected
+        assert res.record["league_id"] == 20486
+
+    # 2. league_id == 0 is NOT pro -> rejected
+    raw_zero_league = make_raw_stratz_match(
+        game_mode="CAPTAINS_MODE",
+        lobby_type="PRACTICE",
+        league_id=0,
+    )
+    res_zero = validate_and_transform_match(
+        raw_zero_league,
+        active_gv_id=190,
+        active_gv_name="7.41f",
+        source="opendota_pro",
+        vocab=sample_vocab,
+    )
+    assert res_zero.valid is False
+    assert res_zero.reason == "invalid_mode_or_lobby"
+
+    # 3. STRATZ PRACTICE lobby missing leagueId + bracket=None enriched by Steam leagueid > 0
+    raw_missing_league = make_raw_stratz_match(
+        game_mode="CAPTAINS_MODE",
+        lobby_type="PRACTICE",
+        league_id=None,
+    )
+    raw_missing_league["bracket"] = None
+    steam_players = [
+        {
+            "account_id": 200000 + p["playerSlot"],
+            "player_slot": p["playerSlot"],
+            "hero_id": p["heroId"],
+            "kills": 5,
+            "deaths": 2,
+            "assists": 7,
+            "last_hits": 150,
+            "denies": 8,
+            "gold_per_min": 550,
+            "xp_per_min": 650,
+            "net_worth": 18000,
+            "level": 20,
+            "hero_damage": 20000,
+            "tower_damage": 3000,
+            "hero_healing": 0,
+            "leaver_status": 0,
+            "item_0": 63,
+            "item_1": 0,
+            "item_2": 0,
+            "item_3": 0,
+            "item_4": 0,
+            "item_5": 0,
+            "item_neutral": 0,
+            "ability_upgrades": [{"ability": 5003, "time": 200, "level": 1}],
+        }
+        for p in raw_missing_league["players"]
+    ]
+    steam_pro = {
+        "match_id": raw_missing_league["id"],
+        "start_time": raw_missing_league["startDateTime"],
+        "duration": 2100,
+        "radiant_win": True,
+        "lobby_type": 1,
+        "game_mode": 2,
+        "leagueid": 20555,
+        "players": steam_players,
+    }
+    pre_allow = prevalidate_stratz_match(
+        raw_missing_league, active_gv_id=190, allow_pro_league_from_steam=True
+    )
+    assert pre_allow.valid is True
+    res_steam_pro = validate_and_transform_match(
+        raw_missing_league,
+        active_gv_id=190,
+        active_gv_name="7.41f",
+        source="opendota_pro",
+        vocab=sample_vocab,
+        steam_match=steam_pro,
+    )
+    assert res_steam_pro.valid is True and res_steam_pro.record is not None
+    assert res_steam_pro.record["is_pro"] is True
+    assert res_steam_pro.record["league_id"] == 20555
+    assert res_steam_pro.record["bracket"] == 0
+
+    # If Steam ALSO has leagueid == 0, still rejected post-enrichment!
+    steam_not_pro = {**steam_pro, "leagueid": 0}
+    res_not_pro = validate_and_transform_match(
+        raw_missing_league,
+        active_gv_id=190,
+        active_gv_name="7.41f",
+        source="opendota_pro",
+        vocab=sample_vocab,
+        steam_match=steam_not_pro,
+    )
+    assert res_not_pro.valid is False
+    assert res_not_pro.reason == "invalid_mode_or_lobby"
+
+
+def test_stratz_only_ability_fallback_filters_zero_ability_ids_and_perm_buffs_detected(
+    sample_vocab,
+) -> None:
+    import copy
+
+    # 1. STRATZ-only ability fallback must filter out abilityId == 0
+    raw = make_raw_stratz_match()
+    for p in raw["players"]:
+        p.pop("playbackData")
+        p["stats"]["itemPurchases"] = [{"time": 420, "itemId": 63}]
+        p["abilities"] = [
+            {"abilityId": 5003, "time": -40, "level": 0, "isTalent": False},
+            {"abilityId": 0, "time": 900, "level": 0, "isTalent": True},
+            {"abilityId": 5004, "time": 120, "level": 0, "isTalent": False},
+        ]
+    res = validate_and_transform_match(
+        raw, active_gv_id=190, active_gv_name="7.41f", source="bfs", vocab=sample_vocab
+    )
+    assert res.valid is True and res.record is not None
+    assert all(0 not in slot_aids for slot_aids in res.record["ability_learn_ids"])
+    assert res.record["ability_learn_ids"][0] == [5003, 5004]
+
+    # 2. Steam permanent buff flags (aghanims_shard, aghanims_scepter, moonshard) detected
+    vocab = copy.deepcopy(sample_vocab)
+    vocab["items"]["by_id"]["108"] = {"idx": 90, "id": 108, "short_name": "ultimate_scepter"}
+    vocab["items"]["by_id"]["247"] = {"idx": 91, "id": 247, "short_name": "moon_shard"}
+    steam_with_buffs = {
+        "players": [
+            {
+                "player_slot": raw["players"][0]["playerSlot"],
+                "item_0": 63,
+                "aghanims_shard": 1,
+                "aghanims_scepter": 1,
+                "moonshard": 1,
+            }
+        ]
+    }
+    missing = find_missing_key_items_from_finals(raw, steam_with_buffs, vocab)
+    assert missing == {609, 108, 247}
+
+
+def test_infer_skill_point_level_enforces_ult_min_level_for_all_ranks() -> None:
+    from shared.constants import INVOKER_HERO_ID, MEEPO_HERO_ID, infer_skill_point_level
+
+    # Standard hero: ultimate rank 1 >= 6, rank 2 >= 12, rank 3 >= 18 even if skill points were held
+    assert infer_skill_point_level(1, 2, is_ultimate=True, rank=1) == 6
+    assert infer_skill_point_level(1, 8, is_ultimate=True, rank=2) == 12
+    assert infer_skill_point_level(1, 14, is_ultimate=True, rank=3) == 18
+
+    # Meepo: ultimate rank 1 >= 2, rank 2 >= 10, rank 3 >= 17
+    assert infer_skill_point_level(MEEPO_HERO_ID, 0, is_ultimate=True, rank=1) == 2
+    assert infer_skill_point_level(MEEPO_HERO_ID, 5, is_ultimate=True, rank=2) == 10
+    assert infer_skill_point_level(MEEPO_HERO_ID, 12, is_ultimate=True, rank=3) == 17
+
+    # Invoker: no 6/12/18 gate
+    assert infer_skill_point_level(INVOKER_HERO_ID, 0, is_ultimate=True, rank=1) == 1

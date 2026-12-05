@@ -26,6 +26,22 @@ from shared.vocab import ITEM_ALIAS_TARGETS, extract_key_item_purchases
 
 ALLOWED_LEAVER_STATUSES: frozenset[str] = frozenset({"NONE", "DISCONNECTED"})
 MAX_PLAYBACK_RETRY_AGE_SECONDS: int = 6 * 3600
+_STEAM_PERM_BUFF_SHORT_NAMES: tuple[tuple[str, str], ...] = (
+    ("aghanims_shard", "aghanims_shard"),
+    ("aghanims_scepter", "ultimate_scepter"),
+    ("moonshard", "moon_shard"),
+)
+
+
+def _parse_league_id(val: Any) -> int | None:
+    """Return positive integer league_id or None if absent/zero/invalid."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        lid = int(val)
+    except (TypeError, ValueError):
+        return None
+    return lid if lid > 0 else None
 
 
 def _resolve_upgrade_rank_and_level(
@@ -167,6 +183,7 @@ def prevalidate_stratz_match(
     max_start_datetime: int | None = None,
     now_ts: float | None = None,
     require_stratz_abilities: bool = False,
+    allow_pro_league_from_steam: bool = False,
 ) -> ValidationResult:
     """Validate STRATZ match metadata, roles, teams, and purchase timelines before Steam enrichment."""
     if match is None:
@@ -186,9 +203,21 @@ def prevalidate_stratz_match(
     if max_start_datetime is not None and start_dt >= int(max_start_datetime):
         return ValidationResult(valid=False, retryable=False, reason="after_patch_end")
 
-    bracket = match.get("bracket")
-    if bracket is None or int(bracket) != IMMORTAL_BRACKET:
-        return ValidationResult(valid=False, retryable=False, reason="wrong_bracket")
+    game_mode = str(match.get("gameMode") or "")
+    lobby_type = str(match.get("lobbyType") or "")
+    league_id = _parse_league_id(match.get("leagueId"))
+    is_pro = (league_id is not None) and (game_mode == PRO_GAME_MODE)
+    pending_steam_pro = (
+        allow_pro_league_from_steam
+        and not is_pro
+        and game_mode == PRO_GAME_MODE
+        and lobby_type in ("PRACTICE", "TOURNAMENT", "")
+    )
+
+    if not is_pro and not pending_steam_pro:
+        bracket = match.get("bracket")
+        if bracket is None or int(bracket) != IMMORTAL_BRACKET:
+            return ValidationResult(valid=False, retryable=False, reason="wrong_bracket")
 
     duration = match.get("durationSeconds")
     if duration is None or int(duration) < MIN_DURATION_SECONDS:
@@ -198,12 +227,11 @@ def prevalidate_stratz_match(
     if did_radiant_win is None:
         return ValidationResult(valid=False, retryable=False, reason="missing_outcome")
 
-    game_mode = str(match.get("gameMode") or "")
-    lobby_type = str(match.get("lobbyType") or "")
-    league_id = match.get("leagueId")
-    is_pro = (league_id is not None) and (game_mode == PRO_GAME_MODE)
-
-    if not is_pro and not (lobby_type == "RANKED" and game_mode in VALID_PUB_GAME_MODES):
+    if (
+        not is_pro
+        and not pending_steam_pro
+        and not (lobby_type == "RANKED" and game_mode in VALID_PUB_GAME_MODES)
+    ):
         return ValidationResult(valid=False, retryable=False, reason="invalid_mode_or_lobby")
 
     players = match.get("players")
@@ -258,7 +286,6 @@ def _align_steam_ability_upgrades(
     abilities_sec = vocab.get("abilities") or {}
     ab_by_id = abilities_sec.get("by_id") or {}
     talent_id_set = {int(x) for x in (abilities_sec.get("talent_ids") or [])}
-    ab_by_id = abilities_sec.get("by_id") or {}
     ab_aliases = {int(k): int(v) for k, v in (abilities_sec.get("aliases") or {}).items()}
 
     steam_sorted = sorted(
@@ -370,6 +397,19 @@ def _steam_final_key_item_ids(steam_player: dict[str, Any], vocab: dict[str, Any
         canon = aliases.get(int(raw), int(raw))
         if str(canon) in valid_ids:
             key_ids.add(canon)
+
+    short_to_id: dict[str, int] | None = None
+    for flag_key, short_name in _STEAM_PERM_BUFF_SHORT_NAMES:
+        if int(steam_player.get(flag_key) or 0) > 0:
+            if short_to_id is None:
+                short_to_id = {
+                    str(meta["short_name"]): int(iid_str)
+                    for iid_str, meta in valid_ids.items()
+                    if isinstance(meta, dict) and meta.get("short_name")
+                }
+            canon_buff = short_to_id.get(short_name)
+            if canon_buff is not None:
+                key_ids.add(canon_buff)
     return key_ids
 
 
@@ -473,6 +513,7 @@ def validate_and_transform_match(
         max_start_datetime=max_start_datetime,
         now_ts=now_ts,
         require_stratz_abilities=(steam_match is None),
+        allow_pro_league_from_steam=(steam_match is not None),
     )
     if not pre.valid or match is None:
         return pre
@@ -482,7 +523,7 @@ def validate_and_transform_match(
     did_radiant_win = bool(match["didRadiantWin"])
     game_mode = str(match.get("gameMode") or "")
     lobby_type = str(match.get("lobbyType") or "")
-    league_id = match.get("leagueId")
+    league_id = _parse_league_id(match.get("leagueId"))
 
     steam_by_slot: dict[int, dict[str, Any]] = {}
     if steam_match is not None:
@@ -525,11 +566,17 @@ def validate_and_transform_match(
             lobby_type = STEAM_LOBBY_TYPE_TO_NAME.get(
                 int(steam_match["lobby_type"]), lobby_type
             )
-        steam_league = steam_match.get("leagueid")
-        if steam_league is not None and int(steam_league) > 0:
-            league_id = int(steam_league)
+        steam_league = _parse_league_id(steam_match.get("leagueid"))
+        if steam_league is not None:
+            league_id = steam_league
 
     is_pro = (league_id is not None) and (game_mode == PRO_GAME_MODE)
+    if not is_pro:
+        if not (lobby_type == "RANKED" and game_mode in VALID_PUB_GAME_MODES):
+            return ValidationResult(valid=False, retryable=False, reason="invalid_mode_or_lobby")
+        raw_br = match.get("bracket")
+        if raw_br is None or int(raw_br) != IMMORTAL_BRACKET:
+            return ValidationResult(valid=False, retryable=False, reason="wrong_bracket")
 
     od_by_slot: dict[int, dict[str, Any]] = {}
     if isinstance(opendota_match, dict):
@@ -719,6 +766,8 @@ def validate_and_transform_match(
                 if ev.get("abilityId") is None:
                     continue
                 aid = int(ev["abilityId"])
+                if aid <= 0:
+                    continue
                 canon_aid = ab_aliases.get(aid, aid)
                 is_tal = aid != ATTRIBUTE_BONUS_ABILITY_ID and (
                     bool(ev.get("isTalent")) or aid in talent_id_set
@@ -756,6 +805,9 @@ def validate_and_transform_match(
         else int(match.get("startDateTime") or 0)
     )
 
+    raw_bracket = match.get("bracket")
+    bracket_val = _clamp(int(raw_bracket), 0, 127) if raw_bracket is not None else 0
+
     record: dict[str, Any] = {
         "match_id": int(match["id"]),
         "start_datetime": start_datetime,
@@ -765,7 +817,7 @@ def validate_and_transform_match(
         "game_version_name": str(active_gv_name),
         "game_mode": game_mode,
         "lobby_type": lobby_type,
-        "bracket": int(match["bracket"]),
+        "bracket": bracket_val,
         "rank": int(match["rank"]) if match.get("rank") is not None else None,
         "average_rank": (
             int(match["averageRank"]) if match.get("averageRank") is not None else None

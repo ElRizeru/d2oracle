@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,7 @@ class CollectorDB:
         self._init_schema()
 
     def _init_schema(self) -> None:
+        self._conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._conn.execute("PRAGMA busy_timeout=10000;")
@@ -74,6 +76,9 @@ class CollectorDB:
                     ON players_queue (last_fetched_at ASC, priority DESC, added_at ASC)
                     WHERE last_fetched_at IS NOT NULL;
 
+                CREATE INDEX IF NOT EXISTS idx_players_queue_prio_fetched
+                    ON players_queue (priority DESC, last_fetched_at ASC);
+
                 CREATE TABLE IF NOT EXISTS match_buffer (
                     match_id INTEGER PRIMARY KEY,
                     game_version_id INTEGER NOT NULL,
@@ -83,6 +88,9 @@ class CollectorDB:
 
                 CREATE INDEX IF NOT EXISTS idx_match_buffer_gv
                     ON match_buffer (game_version_id, created_at);
+
+                CREATE INDEX IF NOT EXISTS idx_match_queue_status_updated
+                    ON match_queue (status, updated_at);
                 """
             )
             cols = {
@@ -119,7 +127,8 @@ class CollectorDB:
         with self._conn:
             self._conn.execute(
                 "INSERT INTO meta (key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
+                "WHERE meta.value != excluded.value",
                 (key, value),
             )
 
@@ -316,7 +325,8 @@ class CollectorDB:
                     "last_fetched_at = CASE "
                     "WHEN excluded.priority >= 10 AND players_queue.priority < 10 THEN NULL "
                     "ELSE players_queue.last_fetched_at END, "
-                    "priority = MAX(players_queue.priority, excluded.priority)",
+                    "priority = MAX(players_queue.priority, excluded.priority) "
+                    "WHERE players_queue.priority < excluded.priority",
                     player_rows,
                 )
 
@@ -384,13 +394,18 @@ class CollectorDB:
                 "last_fetched_at = CASE "
                 "WHEN excluded.priority >= 10 AND players_queue.priority < 10 THEN NULL "
                 "ELSE players_queue.last_fetched_at END, "
-                "priority = MAX(players_queue.priority, excluded.priority)",
+                "priority = MAX(players_queue.priority, excluded.priority) "
+                "WHERE players_queue.priority < excluded.priority",
                 rows,
             )
             return self._conn.total_changes - before
 
     def pop_players_for_bfs(
-        self, limit: int = 10, cooldown_seconds: int = 14400
+        self,
+        limit: int = 10,
+        cooldown_seconds: int = 14400,
+        *,
+        min_priority: int | None = None,
     ) -> list[tuple[int, int | None]]:
         """Select players eligible for BFS polling (active-patch priority >= 10 before fallback < 10)."""
         lim = max(0, int(limit))
@@ -398,6 +413,35 @@ class CollectorDB:
             return []
 
         cutoff = int(time.time()) - int(cooldown_seconds)
+        if min_priority is not None:
+            floor = int(min_priority)
+            rows = list(
+                self._conn.execute(
+                    "SELECT steam_account_id, last_match_id FROM players_queue "
+                    "WHERE last_fetched_at IS NULL AND priority >= ? "
+                    "ORDER BY priority DESC, added_at ASC "
+                    "LIMIT ?",
+                    (floor, lim),
+                ).fetchall()
+            )
+            if len(rows) < lim:
+                rows.extend(
+                    self._conn.execute(
+                        "SELECT steam_account_id, last_match_id FROM players_queue "
+                        "WHERE last_fetched_at IS NOT NULL AND last_fetched_at <= ? AND priority >= ? "
+                        "ORDER BY last_fetched_at ASC, priority DESC, added_at ASC "
+                        "LIMIT ?",
+                        (cutoff, floor, lim - len(rows)),
+                    ).fetchall()
+                )
+            return [
+                (
+                    int(r["steam_account_id"]),
+                    int(r["last_match_id"]) if r["last_match_id"] is not None else None,
+                )
+                for r in rows
+            ]
+
         rows = list(
             self._conn.execute(
                 "SELECT steam_account_id, last_match_id FROM players_queue "
@@ -503,21 +547,83 @@ class CollectorDB:
         rows = self._conn.execute(sql, params).fetchall()
         return [json.loads(r["payload_json"]) for r in rows]
 
-    def delete_buffered_matches(self, match_ids: list[int]) -> None:
+    def iter_buffered_matches_chunks(
+        self,
+        game_version_id: int,
+        *,
+        limit: int | None = None,
+        chunk_size: int = 500,
+    ) -> Iterator[list[tuple[int, dict[str, Any]]]]:
+        """Yield buffered (match_id, record) chunks without materializing the full buffer in RAM."""
+        sql = (
+            "SELECT match_id, payload_json FROM match_buffer "
+            "WHERE game_version_id = ? ORDER BY created_at ASC, match_id ASC"
+        )
+        params: tuple[Any, ...]
+        if limit is not None:
+            sql += " LIMIT ?"
+            params = (int(game_version_id), int(limit))
+        else:
+            params = (int(game_version_id),)
+        cursor = self._conn.execute(sql, params)
+        step = max(1, int(chunk_size))
+        try:
+            while True:
+                rows = cursor.fetchmany(step)
+                if not rows:
+                    break
+                yield [(int(r["match_id"]), json.loads(r["payload_json"])) for r in rows]
+        finally:
+            cursor.close()
+
+    def migrate_buffered_game_version(self, old_gv_id: int, new_gv_id: int) -> int:
+        """Re-tag buffered rows from synthetic Valve-ahead gv_id to STRATZ's canonical gv_id."""
+        old_id = int(old_gv_id)
+        new_id = int(new_gv_id)
+        if old_id == new_id:
+            return 0
+        migrated = 0
+        while True:
+            rows = self._conn.execute(
+                "SELECT match_id, payload_json FROM match_buffer WHERE game_version_id = ? LIMIT 500",
+                (old_id,),
+            ).fetchall()
+            if not rows:
+                break
+            updates: list[tuple[int, str, int]] = []
+            for r in rows:
+                rec = json.loads(r["payload_json"])
+                rec["game_version_id"] = new_id
+                updates.append((new_id, json.dumps(rec, separators=(",", ":")), int(r["match_id"])))
+            with self._conn:
+                self._conn.executemany(
+                    "UPDATE match_buffer SET game_version_id = ?, payload_json = ? WHERE match_id = ?",
+                    updates,
+                )
+            migrated += len(updates)
+        return migrated
+
+    def delete_buffered_matches(self, match_ids: list[int], *, chunk_size: int = 500) -> None:
         if not match_ids:
             return
-        placeholders = ",".join("?" for _ in match_ids)
+        step = max(1, min(500, int(chunk_size)))
+        clean_ids = [int(mid) for mid in match_ids]
         with self._conn:
-            self._conn.execute(
-                f"DELETE FROM match_buffer WHERE match_id IN ({placeholders})",
-                [int(mid) for mid in match_ids],
-            )
+            for i in range(0, len(clean_ids), step):
+                batch = clean_ids[i : i + step]
+                placeholders = ",".join("?" for _ in batch)
+                self._conn.execute(
+                    f"DELETE FROM match_buffer WHERE match_id IN ({placeholders})",
+                    batch,
+                )
         self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        self._conn.execute("PRAGMA incremental_vacuum(500);")
 
     def reset_for_new_patch(self) -> None:
-        """Clear match queue and reset player & discovery cursors when switching patches."""
+        """Clear match queue, prune stale low-priority players, and reset cursors on patch switch."""
         with self._conn:
             self._conn.execute("DELETE FROM match_queue")
+            self._conn.execute("DELETE FROM players_queue WHERE priority <= 1")
             self._conn.execute(
                 "UPDATE players_queue SET last_fetched_at = NULL, last_match_id = NULL, "
                 "priority = MIN(priority, 1)"
@@ -527,6 +633,8 @@ class CollectorDB:
                 f"DELETE FROM meta WHERE key IN ({placeholders})",
                 self.DISCOVERY_META_KEYS,
             )
+        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        self._conn.execute("PRAGMA incremental_vacuum(500);")
 
     def stats(self) -> dict[str, int]:
         out: dict[str, int] = {

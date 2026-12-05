@@ -84,22 +84,187 @@ async def test_pro_matches_does_not_skip_too_fresh_match_on_watermark(tmp_path: 
             return_value=httpx.Response(
                 200,
                 json=[
-                    # Too fresh (<1800s): must not advance watermark past it
-                    {"match_id": 900010, "start_time": now_ts - 300, "duration": 2000, "leagueid": 123},
-                    # Ready pro match
-                    {"match_id": 900005, "start_time": now_ts - 3600, "duration": 2400, "leagueid": 123},
+                    # Ended only 1200s ago (< 1800s delay after match END): must NOT enqueue or advance watermark
+                    {"match_id": 900010, "start_time": now_ts - 3600, "duration": 2400, "leagueid": 123},
+                    # Missing duration -> fallback +2400s -> ended 1200s ago (< 1800s): must NOT enqueue
+                    {"match_id": 900008, "start_time": now_ts - 3600, "leagueid": 123},
+                    # Ready pro match: started 5400s ago, duration 2400s -> ended 3000s ago (>= 1800s)
+                    {"match_id": 900005, "start_time": now_ts - 5400, "duration": 2400, "leagueid": 123},
                 ],
             )
         )
         async with httpx.AsyncClient() as client:
             od = OpenDotaClient(build_opendota_rate_limiter(), http_client=client)
             stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
-            eng = DiscoveryEngine(db=db, stratz=stratz, opendota=od, pro_min_delay_seconds=1800)
+            eng = DiscoveryEngine(
+                db=db,
+                stratz=stratz,
+                opendota=od,
+                pro_min_delay_seconds=1800,
+                wall_clock=lambda: float(now_ts),
+            )
             enqueued = await eng.discover_pro_matches(patch_as_of, max_pages=1)
 
     assert enqueued == 1
     assert db.get_meta("opendota_pro_newest_id") == "900005"
     assert db.pop_pending_matches()[0][:2] == (900005, "opendota_pro")
+    db.close()
+
+
+async def test_pro_watermark_overlap_catches_concurrent_long_match_and_guards_max_pages_gap(
+    tmp_path: Path,
+) -> None:
+    db = CollectorDB(tmp_path / "pro_overlap.sqlite3")
+    now_ts = 1796000000
+    patch_as_of = now_ts - 86400
+    # Suppose shorter match 900200 already set known_newest=900200
+    db.set_meta("opendota_pro_newest_id", "900200")
+    db.set_meta("opendota_pro_backfill_done", "1")
+    db.enqueue_matches([(900200, "opendota_pro")])
+
+    # Concurrent 90-minute match 900150 (id < known_newest!) finished later and now appears on overlap page
+    def overlap_handler(request: httpx.Request) -> httpx.Response:
+        lt = request.url.params.get("less_than_match_id")
+        if lt is None:
+            return httpx.Response(
+                200,
+                json=[
+                    {"match_id": 900250, "start_time": now_ts - 6000, "duration": 1800, "leagueid": 55},
+                    {"match_id": 900200, "start_time": now_ts - 6600, "duration": 1500, "leagueid": 55},
+                ],
+            )
+        if lt == "900200":
+            return httpx.Response(
+                200,
+                json=[
+                    {"match_id": 900150, "start_time": now_ts - 8000, "duration": 5400, "leagueid": 55},
+                ],
+            )
+        return httpx.Response(200, json=[])
+
+    with respx.mock:
+        respx.get(f"{OPENDOTA_API_URL}/proMatches").mock(side_effect=overlap_handler)
+        async with httpx.AsyncClient() as client:
+            od = OpenDotaClient(build_opendota_rate_limiter(), http_client=client)
+            stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
+            eng = DiscoveryEngine(
+                db=db,
+                stratz=stratz,
+                opendota=od,
+                pro_min_delay_seconds=1800,
+                wall_clock=lambda: float(now_ts),
+            )
+            enqueued = await eng.discover_pro_matches(patch_as_of, max_pages=3)
+
+    assert enqueued == 2  # 900250 and late-finishing 900150!
+    assert db.get_meta("opendota_pro_newest_id") == "900250"
+    assert sorted(m[0] for m in db.pop_pending_matches()) == [900150, 900200, 900250]
+
+    # Now simulate max_pages hit BEFORE reaching known_newest=900250 -> must NOT advance watermark past gap
+    def gap_handler(request: httpx.Request) -> httpx.Response:
+        lt = request.url.params.get("less_than_match_id")
+        if lt is None:
+            return httpx.Response(
+                200,
+                json=[{"match_id": 900900, "start_time": now_ts - 5000, "duration": 1800, "leagueid": 55}],
+            )
+        return httpx.Response(
+            200,
+            json=[{"match_id": 900800, "start_time": now_ts - 5200, "duration": 1800, "leagueid": 55}],
+        )
+
+    with respx.mock:
+        respx.get(f"{OPENDOTA_API_URL}/proMatches").mock(side_effect=gap_handler)
+        async with httpx.AsyncClient() as client:
+            od = OpenDotaClient(build_opendota_rate_limiter(), http_client=client)
+            stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
+            eng = DiscoveryEngine(
+                db=db,
+                stratz=stratz,
+                opendota=od,
+                pro_min_delay_seconds=1800,
+                wall_clock=lambda: float(now_ts),
+            )
+            enqueued_gap = await eng.discover_pro_matches(patch_as_of, max_pages=2)
+
+    assert enqueued_gap == 2
+    assert db.get_meta("opendota_pro_newest_id") == "900250"  # NOT advanced to 900900 across gap!
+    db.close()
+
+
+async def test_steam_history_restricts_to_high_priority_immortals_and_handles_opendota_transient(
+    tmp_path: Path,
+) -> None:
+    import collector.clients.opendota as od_mod
+
+    db = CollectorDB(tmp_path / "prio_gate.sqlite3")
+    now_ts = 1796000000
+    patch_as_of = now_ts - 86400
+    # Seed low-priority unverified players (priority 0 & 1) and one confirmed Immortal (priority 10)
+    db.enqueue_players([1001], source="leaderboard_tail", priority=0)
+    db.enqueue_players([1002], source="demoted", priority=1)
+    db.enqueue_players([2001], source="match_bfs", priority=10)
+
+    polled_accounts: list[int] = []
+
+    def steam_hist_handler(request: httpx.Request) -> httpx.Response:
+        aid = int(request.url.params["account_id"])
+        polled_accounts.append(aid)
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "status": 1,
+                    "matches": [{"match_id": 9100001, "start_time": now_ts - 5000, "lobby_type": 7}],
+                }
+            },
+        )
+
+    orig_wait = od_mod.wait_exponential_jitter
+    od_mod.wait_exponential_jitter = lambda **kwargs: orig_wait(multiplier=0.001, max=0.001)
+    try:
+        with respx.mock:
+            respx.get(f"{STEAM_API_BASE_URL}/IDOTA2Match_570/GetMatchHistory/v1/").mock(
+                side_effect=steam_hist_handler
+            )
+            respx.get(f"{OPENDOTA_API_URL}/publicMatches").mock(
+                return_value=httpx.Response(503, text="upstream down")
+            )
+            respx.get(f"{OPENDOTA_API_URL}/proMatches").mock(
+                return_value=httpx.Response(200, text="<html>not json</html>")
+            )
+
+            async with httpx.AsyncClient() as client:
+                od = OpenDotaClient(build_opendota_rate_limiter(), http_client=client)
+                stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
+                steam = SteamClient(
+                    "steam_tok",
+                    build_steam_rate_limiter(rps=20, rpm=600, rpd=90000),
+                    http_client=client,
+                )
+                eng = DiscoveryEngine(
+                    db=db,
+                    stratz=stratz,
+                    opendota=od,
+                    steam=steam,
+                    wall_clock=lambda: float(now_ts),
+                )
+
+                # First call polls ONLY priority >= 10 player 2001 (never 1001 or 1002!)
+                added = await eng.discover_steam_player_history(patch_as_of)
+                assert added == 1
+                assert polled_accounts == [2001]
+
+                # Second call finds no eligible priority >= 10 players -> returns 0 without polling 1001/1002
+                added_2 = await eng.discover_steam_player_history(patch_as_of)
+                assert added_2 == 0
+                assert polled_accounts == [2001]
+
+                # OpenDota 503 and malformed JSON (JSONDecodeError -> OpenDotaTransientError) handled cleanly
+                assert await eng.discover_public_seeds(patch_as_of) == 0
+                assert await eng.discover_pro_matches(patch_as_of) == 0
+    finally:
+        od_mod.wait_exponential_jitter = orig_wait
     db.close()
 
 
@@ -431,6 +596,8 @@ async def test_steam_live_seeds_multi_gv_bfs_and_steam_history_fallback(tmp_path
             )
             assert hist_enqueued == 1
 
-    queued_mids = sorted(m[0] for m in db.pop_pending_matches())
-    assert queued_mids == [9096010, 9096011]
+    popped = db.pop_pending_matches()
+    # Live league match 9096052 was enqueued with priority=10 (pops first!) and source="steam_live_league"
+    assert popped[0][:2] == (9096052, "steam_live_league")
+    assert sorted(m[0] for m in popped) == [9096010, 9096011, 9096052]
     db.close()

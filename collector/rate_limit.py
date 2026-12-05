@@ -217,8 +217,8 @@ class MultiWindowRateLimiter:
             logger.debug("[%s] rate limit sleeping %.2fs", self.name, wait_seconds)
             await self._sleeper(wait_seconds)
 
-    def update_from_headers(self, headers: Mapping[str, str]) -> None:
-        """Update remote remaining and reset metadata from HTTP response headers."""
+    def _update_from_headers_locked(self, headers: Mapping[str, str]) -> None:
+        """Update remote remaining and reset metadata from HTTP response headers (caller holds lock)."""
         lowered = {k.lower(): v for k, v in headers.items()}
         now = self._clock()
         u_now = self._utc_clock()
@@ -255,17 +255,27 @@ class MultiWindowRateLimiter:
                 if wname == "second" and reset_sec is not None:
                     bucket.remote_reset_seconds = max(0.1, reset_sec)
 
-    def notify_rate_limited(self, headers: Mapping[str, str] | None = None, default_wait: float = 5.0) -> float:
+    async def update_from_headers(self, headers: Mapping[str, str]) -> None:
+        """Update remote remaining and reset metadata from HTTP response headers."""
+        async with self._lock:
+            self._update_from_headers_locked(headers)
+
+    async def notify_rate_limited(
+        self, headers: Mapping[str, str] | None = None, default_wait: float = 5.0
+    ) -> float:
         """Apply explicit cooldown on HTTP 429 responses."""
         wait = default_wait
-        if headers:
-            self.update_from_headers(headers)
-            lowered = {k.lower(): v for k, v in headers.items()}
-            parsed = _parse_float(lowered.get("retry-after")) or _parse_float(lowered.get("ratelimit-reset"))
-            if parsed is not None and parsed > 0:
-                wait = max(wait, parsed)
-        now = self._clock()
-        self._cooldown_until = max(self._cooldown_until, now + wait)
+        async with self._lock:
+            if headers:
+                self._update_from_headers_locked(headers)
+                lowered = {k.lower(): v for k, v in headers.items()}
+                parsed = _parse_float(lowered.get("retry-after")) or _parse_float(
+                    lowered.get("ratelimit-reset")
+                )
+                if parsed is not None and parsed > 0:
+                    wait = max(wait, parsed)
+            now = self._clock()
+            self._cooldown_until = max(self._cooldown_until, now + wait)
         return wait
 
     def has_spare_capacity(
@@ -344,8 +354,22 @@ def build_opendota_rate_limiter(
     return MultiWindowRateLimiter(
         name="opendota",
         buckets=[
-            WindowBucket("minute", 60.0, rpm, 60, soft_reserve=max(5, 60 - rpm), hard_stop_reserve=2),
-            WindowBucket("day", 86400.0, rpd, 3000, soft_reserve=max(50, 3000 - rpd), hard_stop_reserve=25),
+            WindowBucket(
+                "minute",
+                60.0,
+                rpm,
+                60,
+                soft_reserve=min(10, max(5, 60 - rpm)),
+                hard_stop_reserve=2,
+            ),
+            WindowBucket(
+                "day",
+                86400.0,
+                rpd,
+                3000,
+                soft_reserve=100,
+                hard_stop_reserve=25,
+            ),
         ],
         clock=clock,
         sleeper=sleeper,

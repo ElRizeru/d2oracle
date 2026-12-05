@@ -691,7 +691,38 @@ def _build_heroes_section(
             f"{STEAM_CDN_BASE_URL}/apps/dota2/images/dota_react/heroes/icons/{short_name}.png"
         )
 
-        by_id[str(hid)] = {
+        facets_out: list[dict[str, Any]] = []
+        if vhero is not None:
+            for f_idx, facet in enumerate(vhero.get("facets") or [], start=1):
+                if not isinstance(facet, dict):
+                    continue
+                dep = facet.get("deprecated")
+                if dep is True or str(dep).lower() == "true":
+                    continue
+                raw_index = facet.get("index")
+                try:
+                    facet_id = int(raw_index) + 1 if raw_index is not None else f_idx
+                except (TypeError, ValueError):
+                    facet_id = f_idx
+                f_name = str(facet.get("name") or "")
+                f_title = str(
+                    facet.get("title_loc")
+                    or facet.get("title_english_loc")
+                    or facet.get("title")
+                    or f_name
+                )
+                f_entry: dict[str, Any] = {
+                    "id": facet_id,
+                    "name": f_name,
+                    "title": f_title,
+                    "icon": str(facet.get("icon") or ""),
+                    "color": facet.get("color"),
+                }
+                if facet.get("gradient_id") is not None:
+                    f_entry["gradient_id"] = facet.get("gradient_id")
+                facets_out.append(f_entry)
+
+        hero_entry: dict[str, Any] = {
             "idx": idx,
             "id": hid,
             "short_name": short_name,
@@ -704,6 +735,9 @@ def _build_heroes_section(
             "skill_ability_ids": skill_ids,
             "talent_tiers": talent_tiers,
         }
+        if facets_out:
+            hero_entry["facets"] = facets_out
+        by_id[str(hid)] = hero_entry
         id_to_idx[str(hid)] = idx
         idx_to_id.append(hid)
 

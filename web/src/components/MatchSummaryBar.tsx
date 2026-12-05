@@ -1,7 +1,7 @@
-import { Clock } from "lucide-react";
+import { Clock, RotateCcw } from "lucide-react";
 
 import { ROLE_NAMES } from "../data/draftPresets";
-import { formatLead10m, formatWinOddsPair } from "../ml/decoder";
+import { formatLead10m, formatWinOddsPair, sanitizeFinite } from "../ml/decoder";
 import type {
   DraftPrediction,
   HeroPrediction,
@@ -13,11 +13,14 @@ import { HeroPortraitImg } from "./HeroPortraitImg";
 
 interface MatchSummaryBarProps {
   prediction: DraftPrediction | null;
-  loadingBundle: boolean;
+  loadingEngine: boolean;
   predicting: boolean;
+  filledCount: number;
   error: string | null;
   matchPace: MatchPaceOption;
+  minDurationMin?: number;
   onSelectMatchPace: (pace: MatchPaceOption) => void;
+  onRetry?: () => void;
 }
 
 const SCALE_MIN = 20;
@@ -71,28 +74,41 @@ function getLaneHeroes(
 
 export function MatchSummaryBar({
   prediction,
-  loadingBundle,
+  loadingEngine,
   predicting,
+  filledCount,
   error,
   matchPace,
+  minDurationMin = 15,
   onSelectMatchPace,
+  onRetry,
 }: MatchSummaryBarProps) {
   if (error) {
     return (
       <section className="summary-state summary-state--error" role="alert">
-        <h2>Forecast unavailable</h2>
-        <p>{error}</p>
+        <div className="summary-state__body">
+          <h2>Forecast unavailable</h2>
+          <p>{error}</p>
+        </div>
+        {onRetry ? (
+          <div className="summary-state__actions">
+            <button type="button" className="btn" onClick={onRetry}>
+              <RotateCcw size={14} aria-hidden="true" />
+              <span>Retry</span>
+            </button>
+          </div>
+        ) : null}
       </section>
     );
   }
 
-  if (loadingBundle) {
+  if (!prediction && filledCount === 10 && (loadingEngine || predicting)) {
     return (
       <section
         className="summary-strip summary-strip--skeleton"
         aria-live="polite"
         aria-busy="true"
-        aria-label="Loading active patch data"
+        aria-label="Calculating match forecast"
       >
         <div className="summary-cell">
           <div className="summary-cell__top">
@@ -128,18 +144,21 @@ export function MatchSummaryBar({
   const radLeadDiff = Number(radPctText) - Number(direPctText);
   const radiantLeads = radLeadDiff > 1;
   const direLeads = radLeadDiff < -1;
+  const isEvenMatch = !radiantLeads && !direLeads;
   const bannerTone = radiantLeads ? "radiant" : direLeads ? "dire" : "even";
 
   const edgeText = getWinEdgeLabel(radLeadDiff);
 
-  const midMin = Math.max(10, Math.round(prediction.durationP50));
-  const loMin = Math.max(10, Math.min(midMin, Math.round(prediction.durationP25)));
+  const minFloor = Math.max(5, Math.round(sanitizeFinite(minDurationMin, 15)));
+  const midMin = Math.max(minFloor, Math.round(prediction.durationP50));
+  const loMin = Math.max(minFloor, Math.min(midMin, Math.round(prediction.durationP25)));
   const hiMin = Math.max(midMin, Math.round(prediction.durationP75));
 
   const p25Left = toDurationPct(loMin);
   const p75Left = toDurationPct(hiMin);
   const p50Left = toDurationPct(midMin);
   const windowWidth = Math.max(2, p75Left - p25Left);
+  const clampedWindowLeft = Math.min(100 - windowWidth, p25Left);
 
   const goldLead = formatLead10m(prediction.goldLead10m);
   const xpLead = formatLead10m(prediction.xpLead10m);
@@ -163,8 +182,6 @@ export function MatchSummaryBar({
               <span className="banner-team__name">Radiant</span>
               {radiantLeads ? (
                 <span className="banner-pill banner-pill--radiant nowrap">{edgeText}</span>
-              ) : !direLeads ? (
-                <span className="banner-pill banner-pill--even nowrap">Even</span>
               ) : null}
             </div>
             <div className="banner-team__odds reading num">{radPctText}%</div>
@@ -178,11 +195,16 @@ export function MatchSummaryBar({
                 <Clock size={12} aria-hidden="true" />
                 <span>Expected duration</span>
               </span>
-              {matchPace !== 0 ? (
-                <span className="banner-pill banner-pill--pace measured nowrap">
-                  Builds @ {matchPace}m
-                </span>
-              ) : null}
+              <span className="banner-clock-box__badges">
+                {isEvenMatch ? (
+                  <span className="banner-pill banner-pill--even nowrap">Even odds</span>
+                ) : null}
+                {matchPace !== 0 ? (
+                  <span className="banner-pill banner-pill--pace measured nowrap">
+                    Builds @ {matchPace}m
+                  </span>
+                ) : null}
+              </span>
             </div>
 
             <div className="banner-clock-box__readout">
@@ -208,7 +230,7 @@ export function MatchSummaryBar({
                 ))}
                 <span
                   className="duration-scale__iqr"
-                  style={{ left: `${p25Left}%`, width: `${windowWidth}%` }}
+                  style={{ left: `${clampedWindowLeft}%`, width: `${windowWidth}%` }}
                 />
                 <span
                   className="duration-scale__median"
@@ -252,8 +274,6 @@ export function MatchSummaryBar({
             <div className="banner-team__title-row">
               {direLeads ? (
                 <span className="banner-pill banner-pill--dire nowrap">{edgeText}</span>
-              ) : !radiantLeads ? (
-                <span className="banner-pill banner-pill--even nowrap">Even</span>
               ) : null}
               <span className="banner-team__name">Dire</span>
             </div>

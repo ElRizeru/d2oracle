@@ -102,6 +102,43 @@ def _win_calibration_summary(probs: np.ndarray, targets: np.ndarray) -> dict[str
     }
 
 
+def _win_logit_decomposition_summary(
+    fm_linear: np.ndarray,
+    fm_syn: np.ndarray,
+    fm_cnt: np.ndarray,
+    win_res: np.ndarray,
+    win_logit: np.ndarray,
+) -> dict[str, float | None]:
+    """Report win logit std breakdown across BilinearFM linear/synergy/counter & trunk residual."""
+    if win_logit.size == 0:
+        return {
+            "fm_linear_std": 0.0,
+            "fm_syn_std": 0.0,
+            "fm_cnt_std": 0.0,
+            "win_res_std": 0.0,
+            "total_std": 0.0,
+            "corr_linear": None,
+        }
+    lin_std = float(np.std(fm_linear))
+    syn_std = float(np.std(fm_syn))
+    cnt_std = float(np.std(fm_cnt))
+    res_std = float(np.std(win_res))
+    tot_std = float(np.std(win_logit))
+    corr_linear: float | None = None
+    if lin_std > 1e-12 and tot_std > 1e-12:
+        c = float(np.corrcoef(fm_linear, win_logit)[0, 1])
+        if math.isfinite(c):
+            corr_linear = round(c, 4)
+    return {
+        "fm_linear_std": round(lin_std, 4),
+        "fm_syn_std": round(syn_std, 4),
+        "fm_cnt_std": round(cnt_std, 4),
+        "win_res_std": round(res_std, 4),
+        "total_std": round(tot_std, 4),
+        "corr_linear": corr_linear,
+    }
+
+
 def _skill_legality_stats(
     skill_logits: torch.Tensor,
     skill_targets: torch.Tensor,
@@ -192,12 +229,16 @@ def collect_validation_diagnostics(
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if isinstance(ckpt_or_model, Path):
-        model, _, _ = load_model_from_checkpoint(ckpt_or_model, vocab=vidx.vocab)
+        model, spec, _ = load_model_from_checkpoint(ckpt_or_model, vocab=vidx.vocab)
     else:
         model = ckpt_or_model
+        spec = model.spec
     model = model.to(device)
     model.eval()
     skill_mask = vidx.build_skill_mask()
+    eff_eos_stop = (
+        spec.eos_stop_prob_by_pos if spec.eos_stop_prob_by_pos is not None else cfg.eos_stop_prob
+    )
 
     if n_val > max_eval_matches:
         eval_indices = np.linspace(0, n_val - 1, max_eval_matches, dtype=np.int64)
@@ -205,17 +246,90 @@ def collect_validation_diagnostics(
         eval_indices = np.arange(n_val, dtype=np.int64)
 
     amp_enabled = cfg.use_amp and device.type == "cuda"
-    win_probs_l: list[torch.Tensor] = []
-    win_targets_l: list[torch.Tensor] = []
-    is_pro_l: list[torch.Tensor] = []
-    dur_pred_l: list[torch.Tensor] = []
-    dur_true_l: list[torch.Tensor] = []
-    lane_pred_l: list[torch.Tensor] = []
-    lane_true_l: list[torch.Tensor] = []
-    lead_pred_l: list[torch.Tensor] = []
-    lead_true_l: list[torch.Tensor] = []
-    lead_mask_l: list[torch.Tensor] = []
 
+    # ---- Full-validation Stage-1 pass (consistent win_calibration, logit decomposition, duration/lanes/lead10) ----
+    all_val_indices = np.arange(n_val, dtype=np.int64)
+    full_win_probs_l: list[torch.Tensor] = []
+    full_win_targets_l: list[torch.Tensor] = []
+    full_is_pro_l: list[torch.Tensor] = []
+    full_dur_pred_l: list[torch.Tensor] = []
+    full_dur_true_l: list[torch.Tensor] = []
+    full_lane_pred_l: list[torch.Tensor] = []
+    full_lane_true_l: list[torch.Tensor] = []
+    full_lead_pred_l: list[torch.Tensor] = []
+    full_lead_true_l: list[torch.Tensor] = []
+    full_lead_mask_l: list[torch.Tensor] = []
+    fm_lin_l: list[torch.Tensor] = []
+    fm_syn_l: list[torch.Tensor] = []
+    fm_cnt_l: list[torch.Tensor] = []
+    win_res_l: list[torch.Tensor] = []
+    win_tot_l: list[torch.Tensor] = []
+
+    for start in range(0, n_val, batch_size):
+        idx_t = torch.from_numpy(all_val_indices[start : start + batch_size]).long()
+        raw_b = val_ds.get_batch(
+            idx_t,
+            keys=(
+                "hero_idx",
+                "is_radiant",
+                "pos_idx",
+                "radiant_win",
+                "duration_min",
+                "lane_targets",
+                "lead10_targets",
+                "lead10_mask",
+                "is_pro_meta",
+            ),
+        )
+        b = {k: v.to(device) for k, v in raw_b.items()}
+        with torch.amp.autocast(device_type=device.type, enabled=amp_enabled):
+            s1_out = model.forward_stage1(b["hero_idx"], b["is_radiant"], b["pos_idx"])
+            decomp = model.encoder.decompose_win_logit(b["hero_idx"], b["is_radiant"], b["pos_idx"])
+        full_win_probs_l.append(s1_out["win_prob"].squeeze(-1).float().cpu())
+        full_win_targets_l.append(b["radiant_win"].float().cpu())
+        full_is_pro_l.append(b["is_pro_meta"].bool().cpu())
+        full_dur_pred_l.append(s1_out["duration_quantiles"].float().cpu())
+        full_dur_true_l.append(b["duration_min"].float().cpu())
+        full_lane_pred_l.append(s1_out["lane_probs"].argmax(dim=-1).cpu())
+        full_lane_true_l.append(b["lane_targets"].cpu())
+        full_lead_pred_l.append(s1_out["lead10"].float().cpu())
+        full_lead_true_l.append(b["lead10_targets"].float().cpu())
+        full_lead_mask_l.append((b["lead10_mask"] > 0).cpu())
+        fm_lin_l.append(decomp["fm_linear"].float().cpu())
+        fm_syn_l.append(decomp["fm_syn"].float().cpu())
+        fm_cnt_l.append(decomp["fm_cnt"].float().cpu())
+        win_res_l.append(decomp["win_res"].float().cpu())
+        win_tot_l.append(decomp["win_logit"].float().cpu())
+
+    win_probs = torch.cat(full_win_probs_l).numpy()
+    win_targets = torch.cat(full_win_targets_l).numpy()
+    is_pro_arr = torch.cat(full_is_pro_l).numpy()
+
+    win_cal = _win_calibration_summary(win_probs, win_targets)
+    win_cal["temperature"] = round(float(model.encoder.win_temperature.item()), 4)
+    if is_pro_arr.any():
+        win_cal["pro"] = _win_calibration_summary(win_probs[is_pro_arr], win_targets[is_pro_arr])
+    if (~is_pro_arr).any():
+        win_cal["pub"] = _win_calibration_summary(win_probs[~is_pro_arr], win_targets[~is_pro_arr])
+
+    win_logit_decomposition = _win_logit_decomposition_summary(
+        torch.cat(fm_lin_l).numpy(),
+        torch.cat(fm_syn_l).numpy(),
+        torch.cat(fm_cnt_l).numpy(),
+        torch.cat(win_res_l).numpy(),
+        torch.cat(win_tot_l).numpy(),
+    )
+
+    dur_pred = torch.cat(full_dur_pred_l).numpy()
+    dur_true = torch.cat(full_dur_true_l).numpy()
+    lane_pred = torch.cat(full_lane_pred_l).numpy()
+    lane_true = torch.cat(full_lane_true_l).numpy()
+    lead_pred = torch.cat(full_lead_pred_l).numpy()
+    lead_true = torch.cat(full_lead_true_l).numpy()
+    lead_mask = torch.cat(full_lead_mask_l).numpy()
+
+    # ---- Stage-2 slice pass (per-position metrics, winner/loser builds, skill legality) ----
+    s2_win_targets_l: list[torch.Tensor] = []
     hero_idx_l: list[torch.Tensor] = []
     is_rad_l: list[torch.Tensor] = []
     pos_idx_l: list[torch.Tensor] = []
@@ -252,17 +366,7 @@ def collect_validation_diagnostics(
                 scenario_mix=0.0,
                 duration_mix=0.0,
             )
-        win_probs_l.append(out["win_prob"].squeeze(-1).float().cpu())
-        win_targets_l.append(b["radiant_win"].float().cpu())
-        is_pro_l.append(b["is_pro_meta"].bool().cpu())
-        dur_pred_l.append(out["duration_quantiles"].float().cpu())
-        dur_true_l.append(b["duration_min"].float().cpu())
-        lane_pred_l.append(out["lane_probs"].argmax(dim=-1).cpu())
-        lane_true_l.append(b["lane_targets"].cpu())
-        lead_pred_l.append(out["lead10"].float().cpu())
-        lead_true_l.append(b["lead10_targets"].float().cpu())
-        lead_mask_l.append((b["lead10_mask"] > 0).cpu())
-
+        s2_win_targets_l.append(b["radiant_win"].float().cpu())
         hero_idx_l.append(b["hero_idx"].cpu())
         is_rad_l.append(b["is_radiant"].cpu())
         pos_idx_l.append(b["pos_idx"].cpu())
@@ -293,37 +397,7 @@ def collect_validation_diagnostics(
         talent_pred_l.append(out["talent_logits"].argmax(dim=-1).cpu())
         talent_true_l.append(b["talent_targets"].cpu())
 
-    win_probs = torch.cat(win_probs_l).numpy()
-    win_targets = torch.cat(win_targets_l).numpy()
-    is_pro_arr = torch.cat(is_pro_l).numpy()
-
-    win_cal = _win_calibration_summary(win_probs, win_targets)
-    win_cal["temperature"] = round(float(model.encoder.win_temperature.item()), 4)
-    # Also evaluate all pro matches in val_ds separately when pro sample in slice is small
-    pro_all_mask = val_ds._tensors["is_pro_meta"].bool().numpy()
-    if pro_all_mask.any():
-        pro_indices = np.nonzero(pro_all_mask)[0]
-        p_probs_l: list[torch.Tensor] = []
-        p_targs_l: list[torch.Tensor] = []
-        for raw_b in _collect_dataset_slice(val_ds, pro_indices, batch_size=batch_size):
-            b = {k: v.to(device) for k, v in raw_b.items()}
-            with torch.amp.autocast(device_type=device.type, enabled=amp_enabled):
-                p_out = model.forward_stage1(b["hero_idx"], b["is_radiant"], b["pos_idx"])
-            p_probs_l.append(p_out["win_prob"].squeeze(-1).float().cpu())
-            p_targs_l.append(b["radiant_win"].float().cpu())
-        win_cal["pro"] = _win_calibration_summary(
-            torch.cat(p_probs_l).numpy(), torch.cat(p_targs_l).numpy()
-        )
-    if (~is_pro_arr).any():
-        win_cal["pub"] = _win_calibration_summary(win_probs[~is_pro_arr], win_targets[~is_pro_arr])
-
-    dur_pred = torch.cat(dur_pred_l).numpy()
-    dur_true = torch.cat(dur_true_l).numpy()
-    lane_pred = torch.cat(lane_pred_l).numpy()
-    lane_true = torch.cat(lane_true_l).numpy()
-    lead_pred = torch.cat(lead_pred_l).numpy()
-    lead_true = torch.cat(lead_true_l).numpy()
-    lead_mask = torch.cat(lead_mask_l).numpy()
+    s2_win_targets = torch.cat(s2_win_targets_l).numpy()
 
     lane_valid = lane_true != IGNORE_INDEX
     lane_accs: dict[str, float | None] = {}
@@ -448,7 +522,7 @@ def collect_validation_diagnostics(
         }
 
     # Winner vs loser build accuracy
-    rw_eval = torch.from_numpy(win_targets).view(-1, 1) > 0.5
+    rw_eval = torch.from_numpy(s2_win_targets).view(-1, 1) > 0.5
     is_win_slot = (is_rad_all > 0) == rw_eval
     winner_vs_loser: dict[str, Any] = {}
     for lbl, slot_m in (("winners", is_win_slot), ("losers", ~is_win_slot)):
@@ -524,7 +598,8 @@ def collect_validation_diagnostics(
                 bos_id=BOS_ITEM_ID,
                 eos_id=EOS_ITEM_ID,
                 eos_penalty=cfg.eos_logit_penalty,
-                eos_stop_prob=cfg.eos_stop_prob,
+                eos_stop_prob=eff_eos_stop,
+                pos_idx=b["pos_idx"],
             )
             dec_25, min_25 = model.decode_items_greedy(
                 enc_25["slot_memory"],
@@ -532,7 +607,8 @@ def collect_validation_diagnostics(
                 bos_id=BOS_ITEM_ID,
                 eos_id=EOS_ITEM_ID,
                 eos_penalty=cfg.eos_logit_penalty,
-                eos_stop_prob=cfg.eos_stop_prob,
+                eos_stop_prob=eff_eos_stop,
+                pos_idx=b["pos_idx"],
                 max_minute=None,
             )
             dec_50, _ = model.decode_items_greedy(
@@ -541,7 +617,8 @@ def collect_validation_diagnostics(
                 bos_id=BOS_ITEM_ID,
                 eos_id=EOS_ITEM_ID,
                 eos_penalty=cfg.eos_logit_penalty,
-                eos_stop_prob=cfg.eos_stop_prob,
+                eos_stop_prob=eff_eos_stop,
+                pos_idx=b["pos_idx"],
                 max_minute=50.0,
             )
 
@@ -665,7 +742,9 @@ def collect_validation_diagnostics(
 
     return {
         "num_evaluated": len(eval_indices),
+        "num_stage1_evaluated": int(n_val),
         "win_calibration": win_cal,
+        "win_logit_decomposition": win_logit_decomposition,
         "stage1_breakdown": stage1_breakdown,
         "per_position": per_position,
         "winner_vs_loser_builds": winner_vs_loser,
@@ -703,6 +782,11 @@ def format_sample_comparison(
 
     enc_sess = ort.InferenceSession(str(enc_path), providers=["CPUExecutionProvider"])
     dec_sess = ort.InferenceSession(str(dec_path), providers=["CPUExecutionProvider"])
+    mc_path = export_dir / "model_config.json"
+    export_mc = json.loads(mc_path.read_text(encoding="utf-8")) if mc_path.exists() else {}
+    eff_stop_prob = export_mc.get("eos_stop_prob_by_pos") or export_mc.get(
+        "eos_stop_prob", cfg.eos_stop_prob
+    )
 
     def _run_mode(dur_override: float, max_min: float | None) -> tuple[list[np.ndarray], np.ndarray, np.ndarray]:
         outs = enc_sess.run(
@@ -721,7 +805,8 @@ def format_sample_comparison(
             bos_id=BOS_ITEM_ID,
             eos_id=EOS_ITEM_ID,
             eos_penalty=cfg.eos_logit_penalty,
-            eos_stop_prob=cfg.eos_stop_prob,
+            eos_stop_prob=eff_stop_prob,
+            pos_idx=pos_idx_np,
             max_minute=max_min,
         )
         return outs, p_ids, p_mins
@@ -915,6 +1000,13 @@ def _format_summary_markdown(summary: dict[str, Any]) -> str:
             lines.append(
                 f"- Pro (n={pr.get('count')}): AUC={pr.get('win_auc')}, Acc={pr.get('win_acc')}, Brier={pr.get('win_brier')}, LogLoss={pr.get('win_logloss')}"
             )
+        wld = diag.get("win_logit_decomposition") or {}
+        if wld:
+            lines.append(
+                f"- Win logit decomposition: fm_linear_std={wld.get('fm_linear_std')}, "
+                f"fm_syn_std={wld.get('fm_syn_std')}, fm_cnt_std={wld.get('fm_cnt_std')}, "
+                f"win_res_std={wld.get('win_res_std')}, corr_linear={wld.get('corr_linear')}"
+            )
         lines.extend(["", "| Prob Bin | Count | Avg Pred | Actual Winrate |", "|---|---:|---:|---:|"])
         for b in win_cal.get("bins") or []:
             lines.append(
@@ -1003,18 +1095,21 @@ def _round_or_none(val: Any, ndigits: int) -> float | None:
 def build_model_summary_metadata(
     summary_payload: dict[str, Any],
     vocab: dict[str, Any],
+    *,
+    manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build compact dataset & holdout accuracy metadata for web model_config.json."""
     ds = dict(summary_payload.get("dataset") or {})
     best_overall = (summary_payload.get("best_overall") or {}).get("metrics") or {}
     best_stage1 = (summary_payload.get("best_stage1") or {}).get("metrics") or {}
     diag = summary_payload.get("validation_diagnostics") or {}
+    win_cal = diag.get("win_calibration") or {}
     s1_bd = diag.get("stage1_breakdown") or {}
     dur_bd = s1_bd.get("duration") or {}
 
     return {
         "trained_at_utc": summary_payload.get("generated_at_utc"),
-        "dataset_snapshot_utc": vocab.get("generated_at"),
+        "dataset_snapshot_utc": (manifest or {}).get("updated_at") or vocab.get("generated_at"),
         "total_matches": int(ds.get("num_total") or 0),
         "ranked_matches": int(ds.get("num_ranked") or 0),
         "pro_matches": int(ds.get("num_pro") or 0),
@@ -1025,7 +1120,11 @@ def build_model_summary_metadata(
         "num_key_items": int((vocab.get("items") or {}).get("num_key_items") or 0),
         "bundle_size_mb": _round_or_none(summary_payload.get("total_export_mb"), 2),
         "win_accuracy": _round_or_none(
-            _first_non_none(best_overall.get("win_acc"), best_stage1.get("win_acc")),
+            _first_non_none(
+                win_cal.get("win_acc"),
+                best_overall.get("win_acc"),
+                best_stage1.get("win_acc"),
+            ),
             4,
         ),
         "lane_accuracy": _round_or_none(
@@ -1130,7 +1229,9 @@ def write_training_report(
         if mc_path.exists():
             mc_payload = json.loads(mc_path.read_text(encoding="utf-8"))
             if isinstance(mc_payload, dict):
-                mc_payload["model_summary"] = build_model_summary_metadata(summary_payload, vocab)
+                mc_payload["model_summary"] = build_model_summary_metadata(
+                    summary_payload, vocab, manifest=manifest
+                )
                 mc_path.write_text(json.dumps(mc_payload, indent=2), encoding="utf-8")
 
     summary_md_path = report_dir / "summary.md"

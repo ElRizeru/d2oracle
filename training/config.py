@@ -9,7 +9,7 @@ from typing import Any
 from shared.constants import PARQUET_SCHEMA_VERSION, VOCAB_SCHEMA_VERSION
 
 MODEL_SCHEMA_VERSION = 2
-ENCODER_ARCH_VERSION = 4
+ENCODER_ARCH_VERSION = 5
 
 # Normalization scales used by Stage-1/Stage-2 heads, scenario conditioning, and losses.
 DURATION_CENTER_MIN = 35.0
@@ -81,23 +81,27 @@ class TrainingConfig:
     dropout: float = 0.1
     max_item_len: int = 12  # <BOS> + up to 11 items / <EOS>
     stage1_pair_dim: int = 28
-    stage1_pair_dropout: float = 0.35
-    fm_l2_weight: float = 3e-4
-    stage1_win_trunk_scale: float = 0.25
+    stage1_pair_dropout: float = 0.15
+    fm_l2_weight: float = 3e-3
+    fm_pair_l2_scale: float = 0.25
+    stage1_win_trunk_scale: float = 0.50
     use_stage2_block: bool = True
     eos_logit_penalty: float = 0.0
     eos_stop_prob: float = 0.22
+    tune_eos_by_pos: bool = True
+    quantize_int8: bool = False
 
     # Optimization & two-phase curriculum
     batch_size: int = 64
     epochs: int = 20
     two_phase: bool = True
     stage1_epochs: int | None = None
-    stage1_patience: int = 3
+    stage1_patience: int = 4
     stage2_patience: int = 5
     auto_schedule: bool = False
-    target_stage2_steps: int = 5500
+    target_stage2_steps: int = 14000
     fit_win_temperature: bool = True
+    mirror_augment_stage2: bool = True
     lr: float = 3e-4
     stage1_lr: float | None = None
     fm_lr: float | None = None
@@ -113,12 +117,13 @@ class TrainingConfig:
 
     # Scheduled scenario teacher forcing (Stage 1 -> Stage 2 bridge during training)
     scenario_teacher_forcing_start: float = 0.5
-    scenario_teacher_forcing_end: float = 0.15
-    duration_teacher_forcing_prob: float = 0.40
+    scenario_teacher_forcing_end: float = 0.0
+    duration_teacher_forcing_prob: float = 0.25
     resume: bool = True
 
-    # Optional soft up-weighting for Captains Mode pro matches inside unified training loss
+    # Optional soft up-weighting for Captains Mode pro matches & recency decay in training loss
     pro_sample_weight: float = 1.0
+    recency_min_weight: float = 0.65
     # Per-player weight on losing builds for discrete build heads (item_ce, skill, talent)
     loser_build_weight: float = 0.35
     # Mild label smoothing on discrete classification heads to curb overconfident memorization
@@ -169,11 +174,13 @@ class ModelSpec:
     dropout: float
     stage2_num_layers: int = 2
     stage1_pair_dim: int = 28
-    stage1_pair_dropout: float = 0.25
-    stage1_win_trunk_scale: float = 0.45
+    stage1_pair_dropout: float = 0.15
+    stage1_win_trunk_scale: float = 0.50
     use_stage2_block: bool = True
     eos_logit_penalty: float = 0.0
-    eos_stop_prob: float = 0.25
+    eos_stop_prob: float = 0.22
+    eos_stop_prob_by_pos: list[float] | None = None
+    quantized_int8: bool = False
     model_schema_version: int = MODEL_SCHEMA_VERSION
     encoder_arch_version: int = ENCODER_ARCH_VERSION
     parquet_schema_version: int = PARQUET_SCHEMA_VERSION
@@ -195,8 +202,8 @@ class ModelSpec:
         if arch_ver != ENCODER_ARCH_VERSION:
             raise ValueError(
                 f"Incompatible encoder_arch_version={arch_ver!r}; expected {ENCODER_ARCH_VERSION}. "
-                "Old encoder checkpoints cannot resume against TeamRelative/CausalSkillHead; "
-                "start fresh or set resume=False."
+                "Old encoder checkpoints cannot resume against v5 side-equivariant Stage-2 / "
+                "factorized Stage-1 heads; start fresh or set resume=False."
             )
         parquet_ver = data.get("parquet_schema_version")
         if parquet_ver != PARQUET_SCHEMA_VERSION:

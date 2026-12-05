@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { ChevronDown, Cpu } from "lucide-react";
 
 import { BuildInspector } from "./components/BuildInspector";
@@ -11,35 +11,71 @@ import {
   createEmptyDraft,
   createRandomDraft,
   parseDraftFromSearch,
+  sanitizeModelUrlParam,
   serializeDraftToSearch,
+  swapSides,
   swapSlotHeroes,
 } from "./data/draftPresets";
-import { loadOracleBundle, predictDraft, type LoadedOracleBundle } from "./ml/inference";
-import type { DraftPrediction, DraftSlot, MatchPaceOption } from "./types/oracle";
+import {
+  clearRecentDrafts,
+  loadRecentDrafts,
+  recentEntryToSlots,
+  saveRecentDraft,
+  type RecentDraftEntry,
+} from "./data/recentDrafts";
+import {
+  loadOracleMetadata,
+  loadOracleSessions,
+  predictDraft,
+  suggestHeroesForSlot,
+  type LoadedOracleBundle,
+  type LoadedOracleMetadata,
+} from "./ml/inference";
+import type {
+  DraftPrediction,
+  DraftSlot,
+  HeroSuggestion,
+  MatchPaceOption,
+} from "./types/oracle";
 
-function getInitialModelUrl(): string {
+function getInitialModelParam(): string | null {
   if (typeof window === "undefined") {
-    return "./models";
+    return null;
   }
   const params = new URLSearchParams(window.location.search);
-  return params.get("model") || "./models";
+  return sanitizeModelUrlParam(params.get("model"));
 }
 
 export function App() {
-  const [modelUrl, setModelUrl] = useState<string>(getInitialModelUrl);
+  const [modelParam] = useState<string | null>(getInitialModelParam);
+  const targetModelUrl = modelParam ?? "./models";
+
+  const [metadata, setMetadata] = useState<LoadedOracleMetadata | null>(null);
+  const [loadingVocab, setLoadingVocab] = useState<boolean>(true);
   const [bundle, setBundle] = useState<LoadedOracleBundle | null>(null);
-  const [loadingBundle, setLoadingBundle] = useState<boolean>(true);
+  const [loadingEngine, setLoadingEngine] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [slots, setSlots] = useState<DraftSlot[]>(() => createEmptyDraft());
   const [matchPace, setMatchPace] = useState<MatchPaceOption>(0);
   const [pickerSlotIdx, setPickerSlotIdx] = useState<number | null>(null);
   const [modelInfoOpen, setModelInfoOpen] = useState<boolean>(false);
+  const [recentDrafts, setRecentDrafts] = useState<RecentDraftEntry[]>([]);
+
+  const [suggestions, setSuggestions] = useState<HeroSuggestion[]>([]);
+  const [loadingSuggestions, setLoadingSuggestions] = useState<boolean>(false);
 
   const [prediction, setPrediction] = useState<DraftPrediction | null>(null);
   const [predicting, setPredicting] = useState<boolean>(false);
+
   const predictRunSeq = useRef(0);
   const bundleInitSeq = useRef(0);
+  const suggestSeqRef = useRef(0);
+  const slotsRef = useRef(slots);
+  const matchPaceRef = useRef(matchPace);
+
+  slotsRef.current = slots;
+  matchPaceRef.current = matchPace;
 
   const runForecast = useCallback(
     async (
@@ -60,14 +96,18 @@ export function App() {
         const result = await predictDraft(activeBundle, draftSlots, paceMinutes);
         if (predictRunSeq.current === seq) {
           setPrediction(result);
+          const updatedRecent = saveRecentDraft(
+            draftSlots,
+            paceMinutes,
+            activeBundle.vocab.heroes.by_id,
+            result.radiantWinProb,
+          );
+          setRecentDrafts(updatedRecent);
         }
       } catch (err) {
+        console.error("d2oracle forecast error:", err);
         if (predictRunSeq.current === seq) {
-          setLoadError(
-            err instanceof Error
-              ? err.message
-              : "Unable to compute match forecast in this browser.",
-          );
+          setLoadError("Unable to compute this match forecast right now. Please try again.");
         }
       } finally {
         if (predictRunSeq.current === seq) {
@@ -82,43 +122,63 @@ export function App() {
     async (targetUrl: string, forceReload: boolean = false) => {
       const initSeq = ++bundleInitSeq.current;
       predictRunSeq.current += 1;
-      setLoadingBundle(true);
+      setLoadingVocab(true);
+      setLoadingEngine(true);
       setPredicting(false);
       setLoadError(null);
       setPrediction(null);
+
+      let loadedMeta: LoadedOracleMetadata;
       try {
-        const loaded = await loadOracleBundle(targetUrl, forceReload);
+        loadedMeta = await loadOracleMetadata(targetUrl, forceReload);
         if (bundleInitSeq.current !== initSeq) {
           return;
         }
-        setBundle(loaded);
-        setModelUrl(loaded.baseUrl);
+        setMetadata(loadedMeta);
+        setLoadingVocab(false);
+        setRecentDrafts(loadRecentDrafts(loadedMeta.vocab.heroes.by_id));
 
-        const parsed =
-          typeof window !== "undefined"
-            ? parseDraftFromSearch(window.location.search, loaded.vocab.heroes.by_id)
-            : null;
-
-        const initialSlots = parsed ? parsed.slots : createEmptyDraft();
-        const initialPace: MatchPaceOption = parsed ? parsed.matchPace : 0;
-
-        setSlots(initialSlots);
-        setMatchPace(initialPace);
-
-        if (initialSlots.every((s) => s.heroId !== null)) {
-          await runForecast(loaded, initialSlots, initialPace);
+        // Only hydrate slots from URL on initial empty board (preserve user picks on Retry).
+        if (!forceReload && slotsRef.current.every((s) => s.heroId === null)) {
+          const parsed =
+            typeof window !== "undefined"
+              ? parseDraftFromSearch(window.location.search, loadedMeta.vocab.heroes.by_id)
+              : null;
+          if (parsed) {
+            slotsRef.current = parsed.slots;
+            matchPaceRef.current = parsed.matchPace;
+            setSlots(parsed.slots);
+            setMatchPace(parsed.matchPace);
+          }
         }
       } catch (err) {
+        console.error("d2oracle metadata load error:", err);
         if (bundleInitSeq.current === initSeq) {
-          setLoadError(
-            err instanceof Error
-              ? err.message
-              : "Unable to load active patch bundle.",
-          );
+          setLoadingVocab(false);
+          setLoadingEngine(false);
+          setLoadError("Unable to load active patch data. Check your connection and try again.");
         }
-      } finally {
+        return;
+      }
+
+      try {
+        const loadedBundle = await loadOracleSessions(loadedMeta, forceReload);
+        if (bundleInitSeq.current !== initSeq) {
+          return;
+        }
+        setBundle(loadedBundle);
+        setLoadingEngine(false);
+
+        const currentSlots = slotsRef.current;
+        const currentPace = matchPaceRef.current;
+        if (currentSlots.every((s) => s.heroId !== null)) {
+          await runForecast(loadedBundle, currentSlots, currentPace);
+        }
+      } catch (err) {
+        console.error("d2oracle engine load error:", err);
         if (bundleInitSeq.current === initSeq) {
-          setLoadingBundle(false);
+          setLoadingEngine(false);
+          setLoadError("Unable to initialize the match forecast right now. Please try again.");
         }
       }
     },
@@ -126,37 +186,80 @@ export function App() {
   );
 
   useEffect(() => {
-    void initBundle(modelUrl);
-    // Run initial load once on mount; manual URL changes invoke initBundle directly.
+    void initBundle(targetModelUrl);
+    // Run initial load once on mount; retries call initBundle directly.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const draftSearchQuery = useMemo(
-    () => serializeDraftToSearch(slots, matchPace),
-    [slots, matchPace],
+    () => serializeDraftToSearch(slots, matchPace, modelParam),
+    [slots, matchPace, modelParam],
   );
 
   useEffect(() => {
-    if (typeof window === "undefined" || !bundle) return;
+    if (typeof window === "undefined" || !metadata) return;
     if (slots.every((s) => s.heroId === null)) {
       const params = new URLSearchParams(window.location.search);
       if (params.has("r") || params.has("d") || params.has("pace") || params.has("pro")) {
-        window.history.replaceState(null, "", window.location.pathname);
+        const cleanUrl = modelParam
+          ? `${window.location.pathname}?model=${encodeURIComponent(modelParam)}`
+          : window.location.pathname;
+        window.history.replaceState(null, "", cleanUrl);
       }
       return;
     }
     window.history.replaceState(null, "", draftSearchQuery);
-  }, [slots, bundle, draftSearchQuery]);
+  }, [slots, metadata, draftSearchQuery, modelParam]);
+
+  // Compute batched last-pick / replacement suggestions when the other 9 slots are filled.
+  useEffect(() => {
+    const seq = ++suggestSeqRef.current;
+    if (pickerSlotIdx === null || !bundle) {
+      setSuggestions([]);
+      setLoadingSuggestions(false);
+      return;
+    }
+
+    const otherSlotsFilled = slots.every(
+      (s) => s.slotIdx === pickerSlotIdx || s.heroId !== null,
+    );
+    if (!otherSlotsFilled) {
+      setSuggestions([]);
+      setLoadingSuggestions(false);
+      return;
+    }
+
+    setLoadingSuggestions(true);
+    void suggestHeroesForSlot(bundle, slots, pickerSlotIdx, 6, matchPace)
+      .then((results) => {
+        if (suggestSeqRef.current === seq) {
+          setSuggestions(results);
+        }
+      })
+      .catch((err) => {
+        console.error("d2oracle suggestion error:", err);
+        if (suggestSeqRef.current === seq) {
+          setSuggestions([]);
+        }
+      })
+      .finally(() => {
+        if (suggestSeqRef.current === seq) {
+          setLoadingSuggestions(false);
+        }
+      });
+  }, [pickerSlotIdx, bundle, slots, matchPace]);
 
   const filledCount = useMemo(
     () => slots.filter((s) => s.heroId !== null).length,
     [slots],
   );
 
-  const patchName = bundle?.vocab.game_version_name ?? "loading";
+  const patchName = metadata?.vocab.game_version_name ?? "loading";
 
   const updateDraftAndMaybePredict = useCallback(
     (nextSlots: DraftSlot[], nextPace: MatchPaceOption) => {
+      slotsRef.current = nextSlots;
+      matchPaceRef.current = nextPace;
       setSlots(nextSlots);
       setMatchPace(nextPace);
       if (bundle && nextSlots.every((s) => s.heroId !== null)) {
@@ -172,8 +275,12 @@ export function App() {
 
   const handleSelectHero = (heroId: number) => {
     if (pickerSlotIdx === null) return;
-    const nextSlots = assignHeroToSlot(slots, pickerSlotIdx, heroId);
+    const currentSlot = slots.find((s) => s.slotIdx === pickerSlotIdx);
     setPickerSlotIdx(null);
+    if (currentSlot?.heroId === heroId) {
+      return;
+    }
+    const nextSlots = assignHeroToSlot(slots, pickerSlotIdx, heroId);
     updateDraftAndMaybePredict(nextSlots, matchPace);
   };
 
@@ -185,30 +292,80 @@ export function App() {
     updateDraftAndMaybePredict(swapped, matchPace);
   };
 
+  const handleSwapSides = () => {
+    if (filledCount === 0) return;
+    const mirrored = swapSides(slots);
+    updateDraftAndMaybePredict(mirrored, matchPace);
+  };
+
   const handleClearSlot = (slotIdx: number) => {
     const nextSlots = assignHeroToSlot(slots, slotIdx, null);
     updateDraftAndMaybePredict(nextSlots, matchPace);
   };
 
   const handleRandomDraft = () => {
-    if (!bundle) return;
-    const randomized = createRandomDraft(bundle.heroesList);
+    if (!metadata) return;
+    const randomized = createRandomDraft(metadata.heroesList);
     updateDraftAndMaybePredict(randomized, matchPace);
   };
 
-  const handleClearAll = () => {
+  const handleClearAll = useCallback(() => {
     predictRunSeq.current += 1;
     setPredicting(false);
-    setSlots(createEmptyDraft());
+    const empty = createEmptyDraft();
+    slotsRef.current = empty;
+    matchPaceRef.current = 0;
+    setSlots(empty);
     setMatchPace(0);
     setPrediction(null);
     if (typeof window !== "undefined") {
-      window.history.replaceState(null, "", window.location.pathname);
+      const cleanUrl = modelParam
+        ? `${window.location.pathname}?model=${encodeURIComponent(modelParam)}`
+        : window.location.pathname;
+      window.history.replaceState(null, "", cleanUrl);
+    }
+  }, [modelParam]);
+
+  const handleWordmarkClick = (e: MouseEvent<HTMLAnchorElement>) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+      return;
+    }
+    e.preventDefault();
+    if (filledCount > 0 || matchPace !== 0) {
+      handleClearAll();
+    }
+    if (typeof window !== "undefined") {
+      window.scrollTo({ top: 0, behavior: "smooth" });
     }
   };
 
   const handleChangeMatchPace = (nextPace: MatchPaceOption) => {
+    if (nextPace === matchPace) {
+      return;
+    }
     updateDraftAndMaybePredict(slots, nextPace);
+  };
+
+  const handleLoadRecentDraft = (entry: RecentDraftEntry) => {
+    const restored = recentEntryToSlots(entry);
+    updateDraftAndMaybePredict(restored, entry.matchPace);
+  };
+
+  const handleClearRecentDrafts = () => {
+    clearRecentDrafts();
+    setRecentDrafts([]);
+  };
+
+  const handleRetry = () => {
+    if (!metadata || !bundle) {
+      void initBundle(targetModelUrl, true);
+      return;
+    }
+    if (slots.every((s) => s.heroId !== null)) {
+      void runForecast(bundle, slots, matchPace);
+    } else {
+      setLoadError(null);
+    }
   };
 
   const activePickerSlot =
@@ -216,12 +373,19 @@ export function App() {
       ? (slots.find((s) => s.slotIdx === pickerSlotIdx) ?? null)
       : null;
 
+  const isStatusLoading = loadingVocab || loadingEngine;
+
   return (
     <div className="app-shell">
       <header className="mast">
         <div className="container mast__inner">
           <div className="mast__brand">
-            <a href="./" className="wordmark" aria-label="d2oracle home">
+            <a
+              href="./"
+              className="wordmark"
+              aria-label="d2oracle home"
+              onClick={handleWordmarkClick}
+            >
               <img
                 src="./logo.png"
                 alt=""
@@ -237,18 +401,18 @@ export function App() {
           <div className="mast__meta">
             <button
               type="button"
-              className={`status-chip status-chip--btn ${loadingBundle ? "is-loading" : "is-ready"}${modelInfoOpen ? " is-open" : ""}`}
+              className={`status-chip status-chip--btn ${isStatusLoading ? "is-loading" : "is-ready"}${modelInfoOpen ? " is-open" : ""}`}
               onClick={() => setModelInfoOpen(true)}
-              disabled={bundle === null}
+              disabled={metadata === null}
               aria-haspopup="dialog"
               aria-expanded={modelInfoOpen}
-              title={bundle === null ? "Loading patch bundle" : "View active model details"}
+              title={metadata === null ? "Loading patch data" : "View active patch details"}
             >
               <span className="status-chip__dot" aria-hidden="true" />
               <Cpu size={14} aria-hidden="true" />
               <span>Patch</span>
               <span className="measured">{patchName}</span>
-              {bundle !== null && (
+              {metadata !== null && (
                 <ChevronDown
                   size={13}
                   className="status-chip__caret"
@@ -263,32 +427,38 @@ export function App() {
       <main className="container main-content">
         <DraftWorkspace
           slots={slots}
-          heroesById={bundle?.vocab.heroes.by_id ?? {}}
-          bundleReady={bundle !== null && !loadingBundle}
-          loadingBundle={loadingBundle}
+          heroesById={metadata?.vocab.heroes.by_id ?? {}}
+          vocabReady={metadata !== null && !loadingVocab}
+          loadingVocab={loadingVocab}
           predicting={predicting}
           filledCount={filledCount}
           draftQuery={draftSearchQuery}
+          recentDrafts={recentDrafts}
           onOpenPicker={(slotIdx) => setPickerSlotIdx(slotIdx)}
           onDropSwap={handleDropSwap}
           onClearSlot={handleClearSlot}
+          onSwapSides={handleSwapSides}
           onRandomDraft={handleRandomDraft}
           onClearAll={handleClearAll}
+          onLoadRecentDraft={handleLoadRecentDraft}
+          onClearRecentDrafts={handleClearRecentDrafts}
         />
 
         <MatchSummaryBar
           prediction={prediction}
-          loadingBundle={loadingBundle}
+          loadingEngine={loadingEngine}
           predicting={predicting}
+          filledCount={filledCount}
           error={loadError}
           matchPace={matchPace}
+          minDurationMin={metadata?.modelConfig.target_scales.min_match_duration_min}
           onSelectMatchPace={handleChangeMatchPace}
+          onRetry={handleRetry}
         />
 
         <BuildInspector
           prediction={prediction}
-          vocab={bundle?.vocab ?? null}
-          matchPace={matchPace}
+          vocab={metadata?.vocab ?? null}
         />
       </main>
 
@@ -350,16 +520,18 @@ export function App() {
       <HeroPickerModal
         isOpen={pickerSlotIdx !== null}
         targetSlot={activePickerSlot}
-        heroes={bundle?.heroesList ?? []}
+        heroes={metadata?.heroesList ?? []}
         allSlots={slots}
+        suggestions={suggestions}
+        loadingSuggestions={loadingSuggestions}
         onSelectHero={handleSelectHero}
         onClose={() => setPickerSlotIdx(null)}
       />
 
       <ModelInfoModal
         isOpen={modelInfoOpen}
-        vocab={bundle?.vocab ?? null}
-        modelConfig={bundle?.modelConfig ?? null}
+        vocab={metadata?.vocab ?? null}
+        modelConfig={metadata?.modelConfig ?? null}
         onClose={() => setModelInfoOpen(false)}
       />
     </div>

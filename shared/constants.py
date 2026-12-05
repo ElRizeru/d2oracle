@@ -93,7 +93,7 @@ def infer_skill_point_level(
 ) -> int:
     """Infer hero level for 0-based non-talent skill/attribute upgrade index (1..22+ continuous)."""
     base_lvl = skill_idx + 1
-    min_ult = min_ult_level_for_rank(hero_id, rank) if (is_ultimate and rank >= 3) else 1
+    min_ult = min_ult_level_for_rank(hero_id, rank) if (is_ultimate and rank >= 1) else 1
     return min(30, max(1, base_lvl, min_ult, last_skill_level))
 
 # STRATZ radiantNetworthLeads / radiantExperienceLeads prepend a pre-horn 0 at index 0,
