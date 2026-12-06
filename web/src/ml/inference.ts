@@ -31,7 +31,9 @@ export const SUPPORTED_ENCODER_ARCH_VERSIONS = new Set<number>([3, 4, 5]);
 export const EXPECTED_PARQUET_SCHEMA_VERSION = 2;
 export const EXPECTED_VOCAB_SCHEMA_VERSION = 2;
 
-const MODEL_CACHE_NAME = "d2oracle-models-v1";
+export const MODEL_CACHE_NAME = "d2oracle-models-v2";
+const LEGACY_MODEL_CACHE_NAMES = ["d2oracle-models-v1"] as const;
+let legacyCachesPurged = false;
 
 export interface LoadedOracleMetadata {
   baseUrl: string;
@@ -52,12 +54,13 @@ const inFlightMetadata = new Map<string, Promise<LoadedOracleMetadata>>();
 const bundleCache = new Map<string, LoadedOracleBundle>();
 const inFlightBundles = new Map<string, Promise<LoadedOracleBundle>>();
 
-function makeCacheVersionKey(modelConfig: ModelConfigJson): string {
+export function makeCacheVersionKey(modelConfig: ModelConfigJson): string {
   const trainedAt = modelConfig.model_summary?.trained_at_utc ?? "0";
-  return `${modelConfig.game_version_id}_${trainedAt}`;
+  const arch = modelConfig.encoder_arch_version ?? 0;
+  return `${modelConfig.game_version_id}_a${arch}_${trainedAt}`;
 }
 
-function makeVersionedCacheUrl(assetUrl: string, versionKey: string): string {
+export function makeVersionedCacheUrl(assetUrl: string, versionKey: string): string {
   const sep = assetUrl.includes("?") ? "&" : "?";
   return `${assetUrl}${sep}v=${encodeURIComponent(versionKey)}`;
 }
@@ -66,10 +69,26 @@ async function openModelCache(): Promise<Cache | null> {
   if (typeof caches === "undefined" || !caches?.open) {
     return null;
   }
+  if (!legacyCachesPurged) {
+    legacyCachesPurged = true;
+    void Promise.all(
+      LEGACY_MODEL_CACHE_NAMES.map((name) => caches.delete(name).catch(() => false)),
+    );
+  }
   try {
     return await caches.open(MODEL_CACHE_NAME);
   } catch {
     return null;
+  }
+}
+
+async function deleteCachedAsset(assetUrl: string, versionKey: string): Promise<void> {
+  const cache = await openModelCache();
+  if (!cache) return;
+  try {
+    await cache.delete(makeVersionedCacheUrl(assetUrl, versionKey));
+  } catch {
+    // Non-fatal cache housekeeping failure.
   }
 }
 
@@ -80,7 +99,8 @@ async function evictStaleCacheEntries(
 ): Promise<void> {
   try {
     const keys = await cache.keys();
-    const prefix = `${assetUrl}?v=`;
+    const sep = assetUrl.includes("?") ? "&" : "?";
+    const prefix = `${assetUrl}${sep}v=`;
     await Promise.all(
       keys
         .filter((req) => req.url.startsWith(prefix) && req.url !== activeCacheUrl)
@@ -123,7 +143,9 @@ async function fetchJsonCached<T>(
     }
   }
 
-  const res = await fetch(url, forceReload ? { cache: "no-cache" } : undefined);
+  // Fetch the versioned URL with no-cache so browser HTTP disk cache or CDN
+  // edge cache from an earlier deploy can never poison CacheStorage under a new versionKey.
+  const res = await fetch(cacheUrl, { cache: "no-cache" });
   if (!res.ok) {
     throw new Error(`Failed to fetch ${label} (${res.status} ${res.statusText}) at ${url}`);
   }
@@ -159,7 +181,9 @@ async function fetchBinaryCached(
     }
   }
 
-  const res = await fetch(url, forceReload ? { cache: "no-cache" } : undefined);
+  // Fetch the versioned URL with no-cache so stale HTTP/CDN binaries from an
+  // earlier deploy can never be stored under the new versionKey.
+  const res = await fetch(cacheUrl, { cache: "no-cache" });
   if (!res.ok) {
     throw new Error(`Failed to fetch ${label} (${res.status} ${res.statusText}) at ${url}`);
   }
@@ -264,14 +288,20 @@ export async function loadOracleMetadata(
       { cache: "no-cache" },
     );
     const cacheVersionKey = makeCacheVersionKey(modelConfig);
+    const vocabUrl = `${baseUrl}/vocab.json`;
     const vocab = await fetchJsonCached<VocabJson>(
-      `${baseUrl}/vocab.json`,
+      vocabUrl,
       "vocab.json",
       cacheVersionKey,
       forceReload,
     );
 
-    validateBundleMetadata(vocab, modelConfig);
+    try {
+      validateBundleMetadata(vocab, modelConfig);
+    } catch (err) {
+      await deleteCachedAsset(vocabUrl, cacheVersionKey);
+      throw err;
+    }
 
     const heroesList = Object.values(vocab.heroes.by_id).sort((a, b) =>
       a.display_name.localeCompare(b.display_name),
@@ -317,15 +347,17 @@ export async function loadOracleSessions(
   }
 
   const task = (async (): Promise<LoadedOracleBundle> => {
+    const encoderUrl = `${baseUrl}/d2oracle_encoder.onnx`;
+    const decoderUrl = `${baseUrl}/d2oracle_item_decoder.onnx`;
     const [encoderBytes, decoderBytes] = await Promise.all([
       fetchBinaryCached(
-        `${baseUrl}/d2oracle_encoder.onnx`,
+        encoderUrl,
         "d2oracle_encoder.onnx",
         cacheVersionKey,
         forceReload,
       ),
       fetchBinaryCached(
-        `${baseUrl}/d2oracle_item_decoder.onnx`,
+        decoderUrl,
         "d2oracle_item_decoder.onnx",
         cacheVersionKey,
         forceReload,
@@ -337,10 +369,20 @@ export async function loadOracleSessions(
       graphOptimizationLevel: "all",
     };
 
-    const [encoderSession, decoderSession] = await Promise.all([
-      ort.InferenceSession.create(encoderBytes, sessionOptions),
-      ort.InferenceSession.create(decoderBytes, sessionOptions),
-    ]);
+    let encoderSession: ort.InferenceSession;
+    let decoderSession: ort.InferenceSession;
+    try {
+      [encoderSession, decoderSession] = await Promise.all([
+        ort.InferenceSession.create(encoderBytes, sessionOptions),
+        ort.InferenceSession.create(decoderBytes, sessionOptions),
+      ]);
+    } catch (err) {
+      await Promise.all([
+        deleteCachedAsset(encoderUrl, cacheVersionKey),
+        deleteCachedAsset(decoderUrl, cacheVersionKey),
+      ]);
+      throw err;
+    }
 
     const prevBundle = bundleCache.get(baseUrl);
     const bundle: LoadedOracleBundle = {
