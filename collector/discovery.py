@@ -30,6 +30,10 @@ MIN_PUBLIC_AVG_RANK_TIER: int = 80
 PRO_OVERLAP_LOOKBACK_SECONDS: int = 14400
 PRO_FALLBACK_DURATION_SECONDS: int = 2400
 STEAM_HISTORY_MIN_PLAYER_PRIORITY: int = 10
+STEAM_HISTORY_BATCH_SIZE: int = 5
+STEAM_HISTORY_MIN_DELAY_SECONDS: int = 5400
+LIVE_LEAGUE_DELAY_SECONDS: int = 3300  # ~55m: let live pro match finish & STRATZ parse before 1st fetch
+LIVE_RANKED_DELAY_SECONDS: int = 4500  # ~75m: let top live ranked match finish & STRATZ parse
 
 
 class DiscoveryEngine:
@@ -63,11 +67,13 @@ class DiscoveryEngine:
         self._wall_clock = wall_clock
 
     async def discover_steam_live_seeds(self) -> int:
-        """Seed active high-MMR ranked and pro players from Steam live endpoints."""
+        """Seed active high-MMR ranked and pro players + delayed match IDs from Steam live endpoints."""
         if self.steam is None:
             return 0
 
         player_ids: set[int] = set()
+        ranked_match_ids: set[int] = set()
+        league_match_ids: set[int] = set()
         try:
             top_games = await self.steam.get_top_live_games(partner=0)
             for game in top_games:
@@ -75,6 +81,12 @@ class DiscoveryEngine:
                 league = int(game.get("league_id") or 0)
                 if lobby != RANKED_LOBBY_TYPE_ID and league <= 0:
                     continue
+                mid = int(game.get("match_id") or 0)
+                if mid > 0:
+                    if league > 0:
+                        league_match_ids.add(mid)
+                    elif lobby == RANKED_LOBBY_TYPE_ID:
+                        ranked_match_ids.add(mid)
                 for p in game.get("players") or []:
                     if not isinstance(p, dict):
                         continue
@@ -84,7 +96,6 @@ class DiscoveryEngine:
         except (QuotaExhaustedError, SteamTransientError, SteamAPIError, httpx.HTTPError) as exc:
             logger.warning("Steam GetTopLiveGame failed: %s", exc)
 
-        league_match_ids: set[int] = set()
         try:
             league_games = await self.steam.get_live_league_games()
             for game in league_games:
@@ -106,19 +117,131 @@ class DiscoveryEngine:
         inserted = self.db.enqueue_players(
             sorted(player_ids), source="steam_live", priority=15
         )
-        matches_inserted = 0
+        league_inserted = 0
         if league_match_ids:
-            matches_inserted = self.db.enqueue_matches(
-                [(mid, "steam_live_league") for mid in sorted(league_match_ids)]
+            league_inserted = self.db.enqueue_matches(
+                [(mid, "steam_live_league") for mid in sorted(league_match_ids)],
+                delay_seconds=LIVE_LEAGUE_DELAY_SECONDS,
             )
-        if player_ids or league_match_ids:
+        ranked_inserted = 0
+        if ranked_match_ids:
+            ranked_inserted = self.db.enqueue_matches(
+                [(mid, "steam_live_ranked") for mid in sorted(ranked_match_ids - league_match_ids)],
+                delay_seconds=LIVE_RANKED_DELAY_SECONDS,
+            )
+        if player_ids or league_match_ids or ranked_match_ids:
             logger.info(
-                "Steam live discovery: found=%d unique_players (enqueued=%d), league_matches=%d (enqueued=%d)",
+                "Steam live discovery: found=%d unique_players (enqueued=%d), "
+                "league_matches=%d (enqueued=%d, delayed=%dm), ranked_matches=%d (enqueued=%d)",
                 len(player_ids),
                 inserted,
                 len(league_match_ids),
-                matches_inserted,
+                league_inserted,
+                LIVE_LEAGUE_DELAY_SECONDS // 60,
+                len(ranked_match_ids),
+                ranked_inserted,
             )
+        return inserted
+
+    async def discover_opendota_live_seeds(self) -> int:
+        """Seed top Watch-tab ranked & pro league matches + players from OpenDota /live."""
+        try:
+            live_games = await self.opendota.get_live_games()
+        except (QuotaExhaustedError, OpenDotaTransientError, httpx.HTTPError) as exc:
+            logger.warning("Skipping OpenDota /live: %s", exc)
+            return 0
+
+        if not live_games:
+            return 0
+
+        player_ids: set[int] = set()
+        league_match_ids: set[int] = set()
+        ranked_match_ids: set[int] = set()
+        for game in live_games:
+            if not isinstance(game, dict):
+                continue
+            lobby = game.get("lobby_type")
+            league = int(game.get("league_id") or 0)
+            is_league = league > 0
+            is_top_ranked = lobby == RANKED_LOBBY_TYPE_ID
+            if not is_league and not is_top_ranked:
+                continue
+            mid = int(game.get("match_id") or 0)
+            if mid > 0:
+                if is_league:
+                    league_match_ids.add(mid)
+                else:
+                    ranked_match_ids.add(mid)
+            for p in game.get("players") or []:
+                if not isinstance(p, dict):
+                    continue
+                aid = int(p.get("account_id") or 0)
+                if 0 < aid != STEAM_ANONYMOUS_ACCOUNT_ID:
+                    player_ids.add(aid)
+
+        players_inserted = self.db.enqueue_players(
+            sorted(player_ids), source="opendota_live", priority=15
+        )
+        league_inserted = (
+            self.db.enqueue_matches(
+                [(mid, "opendota_live_league") for mid in sorted(league_match_ids)],
+                delay_seconds=LIVE_LEAGUE_DELAY_SECONDS,
+            )
+            if league_match_ids
+            else 0
+        )
+        ranked_inserted = (
+            self.db.enqueue_matches(
+                [(mid, "opendota_live_ranked") for mid in sorted(ranked_match_ids - league_match_ids)],
+                delay_seconds=LIVE_RANKED_DELAY_SECONDS,
+            )
+            if ranked_match_ids
+            else 0
+        )
+        if players_inserted or league_inserted or ranked_inserted:
+            logger.info(
+                "OpenDota live discovery: players=%d (enqueued=%d), league=%d (enqueued=%d), ranked=%d (enqueued=%d)",
+                len(player_ids),
+                players_inserted,
+                len(league_match_ids),
+                league_inserted,
+                len(ranked_match_ids),
+                ranked_inserted,
+            )
+        return league_inserted + ranked_inserted
+
+    async def discover_opendota_explorer_pro_matches(self, active_gv_as_of: int) -> int:
+        """Backfill recent league Captains Mode matches via OpenDota SQL Explorer (1 request)."""
+        try:
+            rows = await self.opendota.get_explorer_league_matches(
+                since_start_time=active_gv_as_of, limit=200
+            )
+        except (QuotaExhaustedError, OpenDotaTransientError, httpx.HTTPError) as exc:
+            logger.warning("Skipping OpenDota explorer proMatches: %s", exc)
+            return 0
+
+        if not rows:
+            return 0
+
+        now_ts = int(self._wall_clock())
+        candidates: list[tuple[int, str]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            mid = int(row.get("match_id") or 0)
+            st = int(row.get("start_time") or 0)
+            dur = int(row.get("duration") or 0)
+            lid = int(row.get("leagueid") or 0)
+            if mid <= 0 or lid <= 0 or dur < MIN_DURATION_SECONDS or st < active_gv_as_of:
+                continue
+            end_time = st + (dur if dur > 0 else PRO_FALLBACK_DURATION_SECONDS)
+            if self.pro_min_delay_seconds > 0 and (now_ts - end_time) < self.pro_min_delay_seconds:
+                continue
+            candidates.append((mid, "opendota_explorer_pro"))
+
+        inserted = self.db.enqueue_matches(candidates)
+        if inserted:
+            logger.info("OpenDota explorer pro discovery: scanned=%d enqueued=%d", len(rows), inserted)
         return inserted
 
     async def discover_public_seeds(self, active_gv_as_of: int) -> int:
@@ -399,8 +522,11 @@ class DiscoveryEngine:
 
         to_enqueue: list[tuple[int, str]] = []
         fetched_updates: list[tuple[int, int | None]] = []
+        empty_demote_ids: list[int] = []
         for sid in player_ids:
             matches = matches_by_player.get(sid) or []
+            if not matches:
+                empty_demote_ids.append(sid)
             prev_watermark = watermarks.get(sid)
             max_id = prev_watermark
             for m in matches:
@@ -422,7 +548,9 @@ class DiscoveryEngine:
                     to_enqueue.append((mid_int, "bfs"))
             fetched_updates.append((sid, max_id))
 
-        self.db.mark_players_fetched_batch(fetched_updates)
+        self.db.mark_players_fetched_batch(
+            fetched_updates, empty_demote_ids=empty_demote_ids
+        )
 
         inserted = self.db.enqueue_matches(to_enqueue)
         logger.info(
@@ -447,7 +575,7 @@ class DiscoveryEngine:
             # Restrict Steam history fallback strictly to confirmed Immortal players (priority >= 10),
             # because GetMatchHistory has no bracketIds: [8] server-side filter.
             batch = self.db.pop_players_for_bfs(
-                limit=self.bfs_batch_size,
+                limit=min(self.bfs_batch_size, STEAM_HISTORY_BATCH_SIZE),
                 cooldown_seconds=self.bfs_cooldown_seconds,
                 min_priority=STEAM_HISTORY_MIN_PLAYER_PRIORITY,
             )
@@ -465,7 +593,9 @@ class DiscoveryEngine:
             return 0
 
         now_ts = int(self._wall_clock())
-        sem = asyncio.Semaphore(4)
+        min_delay = max(self.public_min_delay_seconds, STEAM_HISTORY_MIN_DELAY_SECONDS)
+        # Steam heavily rate-limits concurrent GetMatchHistory bursts (HTTP 429); serialize gently.
+        sem = asyncio.Semaphore(1)
 
         async def _fetch_one(sid: int) -> tuple[int, list[dict[str, Any]]]:
             async with sem:
@@ -506,7 +636,7 @@ class DiscoveryEngine:
                     continue
                 if active_gv_as_of > 0 and st < active_gv_as_of:
                     continue
-                if (now_ts - st) < self.public_min_delay_seconds:
+                if (now_ts - st) < min_delay:
                     continue
                 to_enqueue.append((mid_int, "steam_history"))
             fetched_updates.append((sid, max_id))

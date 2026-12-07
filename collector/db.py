@@ -101,6 +101,10 @@ class CollectorDB:
                 self._conn.execute(
                     "ALTER TABLE match_queue ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;"
                 )
+            if "available_at" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE match_queue ADD COLUMN available_at INTEGER NOT NULL DEFAULT 0;"
+                )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_match_queue_status "
                 "ON match_queue (status, priority DESC, attempts ASC, match_id DESC);"
@@ -115,6 +119,12 @@ class CollectorDB:
                     "CREATE INDEX idx_match_queue_status "
                     "ON match_queue (status, priority DESC, attempts ASC, match_id DESC);"
                 )
+            # One-time / startup cleanup: demote already-polled players that returned zero
+            # public STRATZ matches (private profiles / inactive) so BFS focuses on active players.
+            self._conn.execute(
+                "UPDATE players_queue SET priority = 0 "
+                "WHERE priority >= 10 AND last_fetched_at IS NOT NULL AND last_match_id IS NULL"
+            )
 
     def close(self) -> None:
         self._conn.close()
@@ -162,27 +172,41 @@ class CollectorDB:
 
     @staticmethod
     def _priority_for_source(source: str) -> int:
-        return 10 if source in ("opendota_pro", "steam_live_league") else 0
+        return (
+            10
+            if source
+            in (
+                "opendota_pro",
+                "steam_live_league",
+                "opendota_live_league",
+                "opendota_explorer_pro",
+            )
+            else 0
+        )
 
-    def enqueue_matches(self, matches: list[tuple[int, str]]) -> int:
+    def enqueue_matches(
+        self, matches: list[tuple[int, str]], *, delay_seconds: int = 0
+    ) -> int:
         """Insert newly discovered match IDs ignoring duplicates. Returns count inserted."""
         if not matches:
             return 0
         now = int(time.time())
+        avail_at = now + max(0, int(delay_seconds)) if delay_seconds > 0 else 0
         rows = [
-            (int(mid), str(src), self._priority_for_source(str(src)), now, now)
+            (int(mid), str(src), self._priority_for_source(str(src)), now, now, avail_at)
             for mid, src in matches
             if mid and int(mid) > 0
         ]
         if not rows:
             return 0
-        high_prio = [(prio, src, mid, prio) for mid, src, prio, _, _ in rows if prio > 0]
+        high_prio = [(prio, src, mid, prio) for mid, src, prio, _, _, _ in rows if prio > 0]
+        immediate_ids = [(mid,) for mid, _, _, _, _, av in rows if av == 0]
         with self._conn:
             before = self._conn.total_changes
             self._conn.executemany(
                 "INSERT OR IGNORE INTO match_queue "
-                "(match_id, source, status, priority, discovered_at, updated_at) "
-                "VALUES (?, ?, 'pending', ?, ?, ?)",
+                "(match_id, source, status, priority, discovered_at, updated_at, available_at) "
+                "VALUES (?, ?, 'pending', ?, ?, ?, ?)",
                 rows,
             )
             inserted = self._conn.total_changes - before
@@ -192,41 +216,53 @@ class CollectorDB:
                     "WHERE match_id = ? AND status = 'pending' AND priority < ?",
                     [(prio, src, now, mid, max_p) for prio, src, mid, max_p in high_prio],
                 )
+            if immediate_ids:
+                # If a previously delayed live match is now discovered by a finished-match source,
+                # make it immediately eligible for fetching.
+                self._conn.executemany(
+                    "UPDATE match_queue SET available_at = 0 "
+                    "WHERE match_id = ? AND status = 'pending' AND available_at > 0",
+                    immediate_ids,
+                )
             return inserted
 
     def pop_pending_matches(
         self, limit: int = 20, retry_cooldown_seconds: int = 0
     ) -> list[tuple[int, str, int]]:
         """Return pending (match_id, source, attempts) prioritized by priority, lowest attempts, newest match_id."""
+        now = int(time.time())
         if retry_cooldown_seconds > 0:
-            cutoff = int(time.time()) - int(retry_cooldown_seconds)
+            cutoff = now - int(retry_cooldown_seconds)
             rows = self._conn.execute(
                 "SELECT match_id, source, attempts FROM match_queue "
-                "WHERE status = 'pending' AND (attempts = 0 OR updated_at <= ?) "
+                "WHERE status = 'pending' AND available_at <= ? AND (attempts = 0 OR updated_at <= ?) "
                 "ORDER BY priority DESC, attempts ASC, match_id DESC LIMIT ?",
-                (cutoff, int(limit)),
+                (now, cutoff, int(limit)),
             ).fetchall()
         else:
             rows = self._conn.execute(
                 "SELECT match_id, source, attempts FROM match_queue "
-                "WHERE status = 'pending' "
+                "WHERE status = 'pending' AND available_at <= ? "
                 "ORDER BY priority DESC, attempts ASC, match_id DESC LIMIT ?",
-                (int(limit),),
+                (now, int(limit)),
             ).fetchall()
         return [(int(r["match_id"]), str(r["source"]), int(r["attempts"])) for r in rows]
 
     def count_pending_matches(self, retry_cooldown_seconds: int = 0) -> int:
         """Count currently eligible pending matches in queue."""
+        now = int(time.time())
         if retry_cooldown_seconds > 0:
-            cutoff = int(time.time()) - int(retry_cooldown_seconds)
+            cutoff = now - int(retry_cooldown_seconds)
             row = self._conn.execute(
                 "SELECT COUNT(*) AS c FROM match_queue "
-                "WHERE status = 'pending' AND (attempts = 0 OR updated_at <= ?)",
-                (cutoff,),
+                "WHERE status = 'pending' AND available_at <= ? AND (attempts = 0 OR updated_at <= ?)",
+                (now, cutoff),
             ).fetchone()
         else:
             row = self._conn.execute(
-                "SELECT COUNT(*) AS c FROM match_queue WHERE status = 'pending'"
+                "SELECT COUNT(*) AS c FROM match_queue "
+                "WHERE status = 'pending' AND available_at <= ?",
+                (now,),
             ).fetchone()
         return int(row["c"]) if row else 0
 
@@ -326,7 +362,8 @@ class CollectorDB:
                     "WHEN excluded.priority >= 10 AND players_queue.priority < 10 THEN NULL "
                     "ELSE players_queue.last_fetched_at END, "
                     "priority = MAX(players_queue.priority, excluded.priority) "
-                    "WHERE players_queue.priority < excluded.priority",
+                    "WHERE players_queue.priority < excluded.priority "
+                    "AND (players_queue.last_fetched_at IS NULL OR players_queue.last_match_id IS NOT NULL)",
                     player_rows,
                 )
 
@@ -395,7 +432,8 @@ class CollectorDB:
                 "WHEN excluded.priority >= 10 AND players_queue.priority < 10 THEN NULL "
                 "ELSE players_queue.last_fetched_at END, "
                 "priority = MAX(players_queue.priority, excluded.priority) "
-                "WHERE players_queue.priority < excluded.priority",
+                "WHERE players_queue.priority < excluded.priority "
+                "AND (players_queue.last_fetched_at IS NULL OR players_queue.last_match_id IS NOT NULL)",
                 rows,
             )
             return self._conn.total_changes - before
@@ -472,13 +510,14 @@ class CollectorDB:
                 ).fetchall()
             )
         if len(rows) < lim:
+            low_prio_cutoff = int(time.time()) - max(int(cooldown_seconds), 7 * 86400)
             rows.extend(
                 self._conn.execute(
                     "SELECT steam_account_id, last_match_id FROM players_queue "
                     "WHERE last_fetched_at IS NOT NULL AND last_fetched_at <= ? AND priority < 10 "
                     "ORDER BY last_fetched_at ASC, priority DESC, added_at ASC "
                     "LIMIT ?",
-                    (cutoff, lim - len(rows)),
+                    (low_prio_cutoff, lim - len(rows)),
                 ).fetchall()
             )
         return [
@@ -497,9 +536,12 @@ class CollectorDB:
             )
 
     def mark_players_fetched_batch(
-        self, updates: list[tuple[int, int | None]]
+        self,
+        updates: list[tuple[int, int | None]],
+        *,
+        empty_demote_ids: list[int] | None = None,
     ) -> None:
-        """Update BFS polling timestamps and watermarks for a batch of players in one transaction."""
+        """Update BFS polling timestamps/watermarks and demote private/empty players."""
         if not updates:
             return
         now = int(time.time())
@@ -507,6 +549,7 @@ class CollectorDB:
             (now, int(last_mid) if last_mid is not None else None, int(sid))
             for sid, last_mid in updates
         ]
+        demote_rows = [(int(sid),) for sid in (empty_demote_ids or []) if sid]
         with self._conn:
             self._conn.executemany(
                 "UPDATE players_queue SET last_fetched_at = ?, "
@@ -514,6 +557,15 @@ class CollectorDB:
                 "WHERE steam_account_id = ?",
                 rows,
             )
+            if demote_rows:
+                # Players returning zero active-patch public matches on STRATZ who have never
+                # yielded a public match (last_match_id IS NULL) are private or non-Immortal:
+                # demote to priority 0 so BFS stops burning daily STRATZ quota on them.
+                self._conn.executemany(
+                    "UPDATE players_queue SET priority = 0 "
+                    "WHERE steam_account_id = ? AND last_match_id IS NULL AND priority > 0",
+                    demote_rows,
+                )
 
     def buffered_game_versions(self) -> list[int]:
         rows = self._conn.execute(

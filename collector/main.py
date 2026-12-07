@@ -48,7 +48,12 @@ STRATZ_FETCH_CAP: int = 40
 PUBLIC_DISCOVERY_PENDING_THRESHOLD: int = 15
 STEAM_HISTORY_PENDING_THRESHOLD: int = 5
 PUB_OPENDOTA_RECOVERY_PER_CYCLE_CAP: int = 3
-PRO_MATCH_SOURCES: frozenset[str] = frozenset({"opendota_pro", "steam_live_league"})
+PRO_MATCH_SOURCES: frozenset[str] = frozenset(
+    {"opendota_pro", "steam_live_league", "opendota_live_league", "opendota_explorer_pro"}
+)
+OPENDOTA_EXPLORER_PRO_INTERVAL_SECONDS: float = 7200.0
+STEAM_HISTORY_MIN_EMPTY_BFS_STREAK: int = 3
+STEAM_HISTORY_INTERVAL_SECONDS: float = 300.0
 
 
 def _retry_max_attempts(source: str, reason: str | None) -> int:
@@ -113,8 +118,12 @@ class CollectorRunner:
         self._stop_requested = False
         self._stop_event = asyncio.Event()
         self._last_pro_discovery_at: float | None = None
+        self._last_explorer_pro_discovery_at: float | None = None
         self._last_public_discovery_at: float | None = None
         self._last_steam_live_discovery_at: float | None = None
+        self._last_opendota_live_discovery_at: float | None = None
+        self._last_steam_history_at: float | None = None
+        self._empty_bfs_streak: int = 0
         self._pub_od_recovery_this_cycle: int = 0
 
     def request_stop(self) -> None:
@@ -148,6 +157,20 @@ class CollectorRunner:
             else:
                 self._last_pro_discovery_at = self._clock()
 
+        if (
+            self._last_explorer_pro_discovery_at is None
+            or (now - self._last_explorer_pro_discovery_at)
+            >= OPENDOTA_EXPLORER_PRO_INTERVAL_SECONDS
+        ):
+            try:
+                await self.discovery.discover_opendota_explorer_pro_matches(effective_start)
+            except QuotaExhaustedError as exc:
+                logger.warning("Explorer pro discovery skipped (OpenDota quota): %s", exc)
+            except (OpenDotaTransientError, httpx.HTTPError) as exc:
+                logger.warning("Explorer pro discovery skipped (transient error): %s", exc)
+            else:
+                self._last_explorer_pro_discovery_at = self._clock()
+
         if self.steam is not None and (
             self._last_steam_live_discovery_at is None
             or (now - self._last_steam_live_discovery_at)
@@ -155,6 +178,20 @@ class CollectorRunner:
         ):
             await self.discovery.discover_steam_live_seeds()
             self._last_steam_live_discovery_at = self._clock()
+
+        if (
+            self._last_opendota_live_discovery_at is None
+            or (now - self._last_opendota_live_discovery_at)
+            >= self.settings.steam_live_discovery_interval_seconds
+        ):
+            try:
+                await self.discovery.discover_opendota_live_seeds()
+            except QuotaExhaustedError as exc:
+                logger.warning("OpenDota /live discovery skipped (quota): %s", exc)
+            except (OpenDotaTransientError, httpx.HTTPError) as exc:
+                logger.warning("OpenDota /live discovery skipped (transient error): %s", exc)
+            else:
+                self._last_opendota_live_discovery_at = self._clock()
 
         if pending_count < PUBLIC_DISCOVERY_PENDING_THRESHOLD and (
             self._last_public_discovery_at is None
@@ -193,13 +230,25 @@ class CollectorRunner:
                 active_gv_as_of=effective_start,
                 stratz_gv_ids=stratz_gv_ids,
             )
+            if bfs_added > 0:
+                self._empty_bfs_streak = 0
+            else:
+                self._empty_bfs_streak += 1
             pending_count = self.db.count_pending_matches(retry_cooldown_seconds=cooldown)
+            now_hist = self._clock()
+            steam_hist_ready = (
+                self._last_steam_history_at is None
+                or (now_hist - self._last_steam_history_at) >= STEAM_HISTORY_INTERVAL_SECONDS
+            )
             if (
                 bfs_added == 0
+                and self._empty_bfs_streak >= STEAM_HISTORY_MIN_EMPTY_BFS_STREAK
+                and steam_hist_ready
                 and pending_count < STEAM_HISTORY_PENDING_THRESHOLD
                 and self.steam is not None
             ):
                 await self.discovery.discover_steam_player_history(effective_start)
+                self._last_steam_history_at = self._clock()
 
         pending_count = self.db.count_pending_matches(retry_cooldown_seconds=cooldown)
         if pending_count == 0:
@@ -713,8 +762,12 @@ class CollectorRunner:
                         )
                     elif ctx.switched:
                         self._last_pro_discovery_at = None
+                        self._last_explorer_pro_discovery_at = None
                         self._last_public_discovery_at = None
                         self._last_steam_live_discovery_at = None
+                        self._last_opendota_live_discovery_at = None
+                        self._last_steam_history_at = None
+                        self._empty_bfs_streak = 0
                         logger.info(
                             "Switched cleanly to new patch %s (gv=%d)",
                             ctx.gv_name,

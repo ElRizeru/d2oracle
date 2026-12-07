@@ -136,6 +136,8 @@ async def test_collector_dry_run_e2e_produces_valid_parquet_and_hf_manifest(
                 json=[{"match_id": 9088004, "start_time": 1790000000, "duration": 2100, "leagueid": 20500}],
             )
         )
+        respx.get(f"{OPENDOTA_API_URL}/live").mock(return_value=httpx.Response(200, json=[]))
+        respx.get(f"{OPENDOTA_API_URL}/explorer").mock(return_value=httpx.Response(200, json={"rows": []}))
 
         async with httpx.AsyncClient() as client:
             stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
@@ -283,6 +285,8 @@ async def test_periodic_pro_discovery_runs_while_public_skips_when_bfs_queue_suf
             )
         respx.get(f"{OPENDOTA_API_URL}/publicMatches").mock(side_effect=public_handler)
         respx.get(f"{OPENDOTA_API_URL}/proMatches").mock(side_effect=pro_handler)
+        respx.get(f"{OPENDOTA_API_URL}/live").mock(return_value=httpx.Response(200, json=[]))
+        respx.get(f"{OPENDOTA_API_URL}/explorer").mock(return_value=httpx.Response(200, json={"rows": []}))
 
         async with httpx.AsyncClient() as client:
             stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
@@ -373,6 +377,8 @@ async def test_collector_recovers_from_transient_httpx_and_stratz_errors(tmp_pat
             )
         router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(return_value=httpx.Response(200, json=[]))
         router.get(f"{OPENDOTA_API_URL}/proMatches").mock(return_value=httpx.Response(200, json=[]))
+        router.get(f"{OPENDOTA_API_URL}/live").mock(return_value=httpx.Response(200, json=[]))
+        router.get(f"{OPENDOTA_API_URL}/explorer").mock(return_value=httpx.Response(200, json={"rows": []}))
 
         async with httpx.AsyncClient() as client:
             stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
@@ -465,6 +471,8 @@ async def test_collector_marks_single_match_graphql_error_for_retry_and_continue
             )
         router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(return_value=httpx.Response(200, json=[]))
         router.get(f"{OPENDOTA_API_URL}/proMatches").mock(return_value=httpx.Response(200, json=[]))
+        router.get(f"{OPENDOTA_API_URL}/live").mock(return_value=httpx.Response(200, json=[]))
+        router.get(f"{OPENDOTA_API_URL}/explorer").mock(return_value=httpx.Response(200, json={"rows": []}))
 
         async with httpx.AsyncClient() as client:
             stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
@@ -566,6 +574,8 @@ async def test_opendota_public_unparsed_rejects_after_one_attempt_while_pro_retr
             )
         router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(return_value=httpx.Response(200, json=[]))
         router.get(f"{OPENDOTA_API_URL}/proMatches").mock(return_value=httpx.Response(200, json=[]))
+        router.get(f"{OPENDOTA_API_URL}/live").mock(return_value=httpx.Response(200, json=[]))
+        router.get(f"{OPENDOTA_API_URL}/explorer").mock(return_value=httpx.Response(200, json={"rows": []}))
 
         async with httpx.AsyncClient() as client:
             stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
@@ -679,6 +689,8 @@ async def test_get_matches_batch_handles_partial_outcomes_and_rebuilt_fallback(
             )
         router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(return_value=httpx.Response(200, json=[]))
         router.get(f"{OPENDOTA_API_URL}/proMatches").mock(return_value=httpx.Response(200, json=[]))
+        router.get(f"{OPENDOTA_API_URL}/live").mock(return_value=httpx.Response(200, json=[]))
+        router.get(f"{OPENDOTA_API_URL}/explorer").mock(return_value=httpx.Response(200, json={"rows": []}))
 
         async with httpx.AsyncClient() as client:
             stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
@@ -812,6 +824,8 @@ async def test_hf_flush_error_isolated_with_backoff_preserves_buffer(tmp_path: P
             )
         router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(return_value=httpx.Response(200, json=[]))
         router.get(f"{OPENDOTA_API_URL}/proMatches").mock(return_value=httpx.Response(200, json=[]))
+        router.get(f"{OPENDOTA_API_URL}/live").mock(return_value=httpx.Response(200, json=[]))
+        router.get(f"{OPENDOTA_API_URL}/explorer").mock(return_value=httpx.Response(200, json={"rows": []}))
 
         async with httpx.AsyncClient() as client:
             stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
@@ -1094,6 +1108,8 @@ async def test_collector_e2e_with_steam_valve_datafeed_and_opendota_new_item_rec
                 json=[{"match_id": pro_mid, "start_time": now_ts - 1200, "duration": 2100, "leagueid": 20511}],
             )
         )
+        router.get(f"{OPENDOTA_API_URL}/live").mock(return_value=httpx.Response(200, json=[]))
+        router.get(f"{OPENDOTA_API_URL}/explorer").mock(return_value=httpx.Response(200, json={"rows": []}))
         router.get(f"{OPENDOTA_API_URL}/matches/{pro_mid}").mock(
             return_value=httpx.Response(
                 200,
@@ -1361,6 +1377,8 @@ async def test_ensure_queue_has_matches_respects_discovery_intervals_when_queue_
 
         router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(side_effect=_count_public)
         router.get(f"{OPENDOTA_API_URL}/proMatches").mock(side_effect=_count_pro)
+        router.get(f"{OPENDOTA_API_URL}/live").mock(return_value=httpx.Response(200, json=[]))
+        router.get(f"{OPENDOTA_API_URL}/explorer").mock(return_value=httpx.Response(200, json={"rows": []}))
         router.get(f"{STEAM_API_BASE_URL}/IDOTA2Match_570/GetTopLiveGame/v1/").mock(
             side_effect=_count_steam_live
         )

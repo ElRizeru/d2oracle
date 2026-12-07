@@ -215,7 +215,11 @@ async def test_steam_history_restricts_to_high_priority_immortals_and_handles_op
             json={
                 "result": {
                     "status": 1,
-                    "matches": [{"match_id": 9100001, "start_time": now_ts - 5000, "lobby_type": 7}],
+                    "matches": [
+                        {"match_id": 9100001, "start_time": now_ts - 6000, "lobby_type": 7},
+                        # Too recent (< 90m) to avoid STRATZ not_found waste
+                        {"match_id": 9100002, "start_time": now_ts - 4000, "lobby_type": 7},
+                    ],
                 }
             },
         )
@@ -404,7 +408,24 @@ async def test_bfs_queries_entire_patch_and_discovers_prior_matches(tmp_path: Pa
     def bfs_handler(request: httpx.Request) -> httpx.Response:
         q = str(json.loads(request.content.decode("utf-8"))["query"])
         queries.append(q)
-        return httpx.Response(200, json={"data": {"p0": {"matches": []}}})
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "p0": {
+                        "matches": [
+                            {
+                                "id": 8800,
+                                "startDateTime": now_ts - 7200,
+                                "parsedDateTime": now_ts - 3600,
+                                "durationSeconds": 2000,
+                                "gameMode": "ALL_PICK_RANKED",
+                            }
+                        ]
+                    }
+                }
+            },
+        )
 
     db.enqueue_players([901], source="match_bfs", priority=10)
     with respx.mock:
@@ -552,9 +573,9 @@ async def test_steam_live_seeds_multi_gv_bfs_and_steam_history_fallback(tmp_path
                     "result": {
                         "status": 1,
                         "matches": [
-                            {"match_id": 9096011, "start_time": now_ts - 4000, "lobby_type": 7},
-                            {"match_id": 9096012, "start_time": now_ts - 600, "lobby_type": 7},  # too fresh (<3600s)
-                            {"match_id": 9096013, "start_time": now_ts - 4000, "lobby_type": 0},  # unranked
+                            {"match_id": 9096011, "start_time": now_ts - 6000, "lobby_type": 7},
+                            {"match_id": 9096012, "start_time": now_ts - 600, "lobby_type": 7},  # too fresh (<5400s)
+                            {"match_id": 9096013, "start_time": now_ts - 6000, "lobby_type": 0},  # unranked
                         ],
                     }
                 },
@@ -596,8 +617,151 @@ async def test_steam_live_seeds_multi_gv_bfs_and_steam_history_fallback(tmp_path
             )
             assert hist_enqueued == 1
 
+    # Live league match 9096052 was enqueued with priority=10 and a 55m delay so it isn't
+    # fetched while still in progress; immediately eligible matches pop first.
+    popped_now = db.pop_pending_matches()
+    assert sorted(m[0] for m in popped_now) == [9096010, 9096011]
+
+    # Once its delay expires, live league match 9096052 pops first (priority=10)
+    db._conn.execute("UPDATE match_queue SET available_at = 0 WHERE match_id = 9096052")
+    db._conn.commit()
     popped = db.pop_pending_matches()
-    # Live league match 9096052 was enqueued with priority=10 (pops first!) and source="steam_live_league"
     assert popped[0][:2] == (9096052, "steam_live_league")
     assert sorted(m[0] for m in popped) == [9096010, 9096011, 9096052]
+    db.close()
+
+
+async def test_bfs_demotes_private_empty_players_and_opendota_live_explorer_work(
+    tmp_path: Path,
+) -> None:
+    db = CollectorDB(tmp_path / "opt_sources.sqlite3")
+    now_ts = 1796500000
+    patch_as_of = now_ts - 86400
+
+    # Player 7001 has private profile (returns 0 STRATZ matches); 7002 is public active
+    db.enqueue_players([7001, 7002], source="match_bfs", priority=10)
+
+    with respx.mock:
+        respx.post(STRATZ_GRAPHQL_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "p0": {"matches": []},
+                        "p1": {
+                            "matches": [
+                                {
+                                    "id": 9120001,
+                                    "startDateTime": now_ts - 7200,
+                                    "parsedDateTime": now_ts - 3600,
+                                    "durationSeconds": 2100,
+                                    "gameMode": "ALL_PICK_RANKED",
+                                }
+                            ]
+                        },
+                    }
+                },
+            )
+        )
+        respx.get(f"{OPENDOTA_API_URL}/live").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    # Pro league live game -> delayed opendota_live_league (priority=10)
+                    {
+                        "match_id": "9125001",
+                        "lobby_type": 1,
+                        "league_id": 20635,
+                        "players": [{"account_id": 8001}],
+                    },
+                    # Top Watch-tab ranked live game -> delayed opendota_live_ranked
+                    {
+                        "match_id": "9125002",
+                        "lobby_type": 7,
+                        "league_id": 0,
+                        "players": [{"account_id": 8002}],
+                    },
+                    # Event/custom lobby_type=12 -> MUST be ignored!
+                    {
+                        "match_id": "9125003",
+                        "lobby_type": 12,
+                        "league_id": 0,
+                        "players": [{"account_id": 8003}],
+                    },
+                ],
+            )
+        )
+        respx.get(f"{OPENDOTA_API_URL}/explorer").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "rows": [
+                        # Finished > 30m ago -> enqueued immediately
+                        {
+                            "match_id": 9124001,
+                            "start_time": now_ts - 6000,
+                            "duration": 2200,
+                            "leagueid": 20635,
+                        },
+                        # Just finished (< 30m ago) -> skipped for now
+                        {
+                            "match_id": 9124002,
+                            "start_time": now_ts - 2600,
+                            "duration": 2200,
+                            "leagueid": 20635,
+                        },
+                    ]
+                },
+            )
+        )
+
+        async with httpx.AsyncClient() as client:
+            od = OpenDotaClient(build_opendota_rate_limiter(), http_client=client)
+            stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
+            eng = DiscoveryEngine(
+                db=db, stratz=stratz, opendota=od, wall_clock=lambda: float(now_ts)
+            )
+            assert await eng.discover_bfs_from_players(192, active_gv_as_of=patch_as_of) == 1
+            assert await eng.discover_opendota_live_seeds() == 2
+            assert await eng.discover_opendota_explorer_pro_matches(patch_as_of) == 1
+
+    # Private player 7001 was demoted to priority=0 and cannot be re-promoted by enqueue_players
+    row_7001 = db._conn.execute(
+        "SELECT priority, last_match_id FROM players_queue WHERE steam_account_id = 7001"
+    ).fetchone()
+    assert row_7001["priority"] == 0
+    assert row_7001["last_match_id"] is None
+    db.enqueue_players([7001], source="steam_live", priority=15)
+    assert (
+        db._conn.execute(
+            "SELECT priority FROM players_queue WHERE steam_account_id = 7001"
+        ).fetchone()["priority"]
+        == 0
+    )
+
+    # Active player 7002 kept priority=10 and watermark
+    row_7002 = db._conn.execute(
+        "SELECT priority, last_match_id FROM players_queue WHERE steam_account_id = 7002"
+    ).fetchone()
+    assert row_7002["priority"] == 10
+    assert row_7002["last_match_id"] == 9120001
+
+    # OpenDota /live ignored lobby_type=12 (match 9125003 & player 8003) and delayed 9125001/9125002
+    all_mids = {
+        r["match_id"]: (r["source"], r["priority"], r["available_at"])
+        for r in db._conn.execute(
+            "SELECT match_id, source, priority, available_at FROM match_queue"
+        ).fetchall()
+    }
+    assert 9125003 not in all_mids
+    assert all_mids[9125001][0] == "opendota_live_league"
+    assert all_mids[9125001][1] == 10
+    assert all_mids[9125001][2] > 0
+    assert all_mids[9125002][0] == "opendota_live_ranked"
+    assert all_mids[9125002][2] > 0
+    assert all_mids[9124001] == ("opendota_explorer_pro", 10, 0)
+    assert 9124002 not in all_mids
+    # Explorer pro match pops first immediately, delayed live games stay held back
+    popped = db.pop_pending_matches()
+    assert [m[0] for m in popped] == [9124001, 9120001]
     db.close()

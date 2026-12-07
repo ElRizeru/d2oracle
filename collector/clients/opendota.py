@@ -95,6 +95,28 @@ class OpenDotaClient:
         data = await self._get_json("proMatches", params=params or None)
         return list(data) if isinstance(data, list) else []
 
+    async def get_live_games(self) -> list[dict[str, Any]]:
+        """Fetch top live watch-tab and pro league games from OpenDota /live."""
+        data = await self._get_json("live")
+        return list(data) if isinstance(data, list) else []
+
+    async def get_explorer_league_matches(
+        self, since_start_time: int, *, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        """Query OpenDota SQL Explorer for recent league Captains Mode matches."""
+        since_int = max(0, int(since_start_time))
+        lim = max(1, min(500, int(limit)))
+        sql = (
+            "SELECT match_id, start_time, duration, leagueid "
+            "FROM matches "
+            f"WHERE leagueid > 0 AND game_mode = 2 AND duration >= 900 AND start_time >= {since_int} "
+            f"ORDER BY match_id DESC LIMIT {lim}"
+        )
+        data = await self._get_json("explorer", params={"sql": sql})
+        if isinstance(data, dict) and isinstance(data.get("rows"), list):
+            return list(data["rows"])
+        return []
+
     async def get_match(self, match_id: int) -> dict[str, Any] | None:
         """Fetch parsed match details from OpenDota (used on demand for new-patch item purchases)."""
         data = await self._get_json(f"matches/{int(match_id)}")

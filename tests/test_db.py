@@ -247,3 +247,38 @@ def test_db_incremental_vacuum_noop_upsert_guards_and_chunked_deletes(tmp_path: 
         assert db.count_buffered_matches(192) == 0
     finally:
         db.close()
+
+
+def test_delayed_match_availability_and_private_player_demotion_migration(tmp_path: Path) -> None:
+    db_path = tmp_path / "delay_and_demote.sqlite3"
+    db = CollectorDB(db_path)
+    try:
+        # Enqueue a live match with 3600s delay -> hidden from count/pop until eligible
+        assert db.enqueue_matches([(90001, "steam_live_league")], delay_seconds=3600) == 1
+        assert db.count_pending_matches() == 0
+        assert db.pop_pending_matches() == []
+
+        # When a finished-match source discovers the same match_id, available_at unlocks immediately
+        assert db.enqueue_matches([(90001, "opendota_pro")], delay_seconds=0) == 0
+        assert db.count_pending_matches() == 1
+        assert db.pop_pending_matches()[0][0] == 90001
+
+        # Simulate pre-upgrade DB rows with priority >= 10, fetched, but last_match_id IS NULL
+        db.enqueue_players([3001, 3002], source="match_bfs", priority=10)
+        db.mark_players_fetched_batch([(3001, None), (3002, 90001)])
+    finally:
+        db.close()
+
+    # Re-opening DB triggers idempotent startup cleanup demoting 3001 -> 0 while keeping 3002 -> 10
+    db2 = CollectorDB(db_path)
+    try:
+        p3001 = db2._conn.execute(
+            "SELECT priority FROM players_queue WHERE steam_account_id = 3001"
+        ).fetchone()["priority"]
+        p3002 = db2._conn.execute(
+            "SELECT priority FROM players_queue WHERE steam_account_id = 3002"
+        ).fetchone()["priority"]
+        assert p3001 == 0
+        assert p3002 == 10
+    finally:
+        db2.close()
