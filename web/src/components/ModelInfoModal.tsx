@@ -79,7 +79,8 @@ export function buildModelInfoViewData(
   const updatedVal =
     formatUtcDate(summary?.trained_at_utc) ?? formatUtcDate(vocab?.generated_at) ?? "Active cycle";
   const snapshotDate = formatUtcDate(summary?.dataset_snapshot_utc ?? vocab?.generated_at);
-  const updatedSub = snapshotDate ? `Data through ${snapshotDate}` : "Active patch snapshot";
+  const updatedSub =
+    snapshotDate && snapshotDate !== updatedVal ? `Data through ${snapshotDate}` : undefined;
 
   const overviewTiles: ModelInfoTile[] = [
     {
@@ -103,7 +104,7 @@ export function buildModelInfoViewData(
   const winPct = formatPct(summary?.win_accuracy);
   if (winPct) {
     accuracyTiles.push({
-      label: "Match Winner Pick",
+      label: "Win Prediction",
       value: winPct,
     });
   }
@@ -141,7 +142,7 @@ export function buildModelInfoViewData(
   if (durCov) {
     const durMargin =
       typeof summary?.duration_mae_min === "number" && Number.isFinite(summary.duration_mae_min)
-        ? `Inside range · ±${summary.duration_mae_min.toFixed(1)} min mid`
+        ? `±${summary.duration_mae_min.toFixed(1)} min avg`
         : "Inside expected match window";
     accuracyTiles.push({
       label: "Duration Window",
@@ -262,10 +263,6 @@ export function ModelInfoModal({
           )}
 
           <div className="model-info-notes">
-            <p className="model-info-note">
-              Forecasts update automatically as you draft heroes, swap slots, or change{" "}
-              <strong>Match pace</strong>.
-            </p>
             <p className="model-info-note">
               Built from Ranked &amp; League Captains Mode matches on the active patch.
             </p>

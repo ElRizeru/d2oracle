@@ -16,10 +16,15 @@ import {
 } from "lucide-react";
 
 import { ROLE_NAMES } from "../data/draftPresets";
+import {
+  getLivePlayerNameForSlot,
+  type LiveTournamentMatch,
+} from "../data/liveMatches";
 import type { RecentDraftEntry } from "../data/recentDrafts";
 import type { DraftSlot, HeroMeta } from "../types/oracle";
 import { AttributeIcon, FactionEmblem, RoleIcon } from "./DotaIcons";
 import { HeroPortraitImg } from "./HeroPortraitImg";
+import { TeamLogoImg } from "./TeamLogoImg";
 
 export { ROLE_NAMES };
 
@@ -34,6 +39,7 @@ interface DraftWorkspaceProps {
   filledCount: number;
   draftQuery: string;
   recentDrafts: readonly RecentDraftEntry[];
+  activeLiveMatch: LiveTournamentMatch | null;
   onOpenPicker: (slotIdx: number) => void;
   onDropSwap: (fromSlotIdx: number, toSlotIdx: number) => void;
   onClearSlot: (slotIdx: number) => void;
@@ -53,6 +59,7 @@ export function DraftWorkspace({
   filledCount,
   draftQuery,
   recentDrafts,
+  activeLiveMatch,
   onOpenPicker,
   onDropSwap,
   onClearSlot,
@@ -153,6 +160,7 @@ export function DraftWorkspace({
 
   const renderSlotRow = (slot: DraftSlot) => {
     const hero = slot.heroId !== null ? heroesById[String(slot.heroId)] : undefined;
+    const proPlayerName = getLivePlayerNameForSlot(activeLiveMatch, slot);
     const isDragging = dragSourceSlotIdx === slot.slotIdx;
     const isDropTarget =
       dragOverSlotIdx === slot.slotIdx && dragSourceSlotIdx !== slot.slotIdx;
@@ -267,6 +275,9 @@ export function DraftWorkspace({
               </span>
               <span className="draft-slot__hero-info">
                 <span className="draft-slot__hero-name">{hero.display_name}</span>
+                {proPlayerName ? (
+                  <span className="draft-slot__pro-player">{proPlayerName}</span>
+                ) : null}
               </span>
               <span className="draft-slot__attr">
                 <AttributeIcon attr={hero.primary_attr} size={15} />
@@ -402,7 +413,7 @@ export function DraftWorkspace({
           </div>
           {!collapsed ? (
             <p className="draft-toolbar__sub">
-              Pick or drag 10 unique heroes across roles.
+              Pick 10 heroes across roles.
             </p>
           ) : null}
         </div>
@@ -576,8 +587,15 @@ export function DraftWorkspace({
           <div className="team-column" aria-label="Radiant roster">
             <div className="team-column__head team-column__head--radiant">
               <div className="team-column__brand">
-                <FactionEmblem side="radiant" size={18} />
+                <TeamLogoImg
+                  src={activeLiveMatch?.radiantLogoUrl}
+                  side="radiant"
+                  size={18}
+                />
                 <h2 className="team-column__title">Radiant</h2>
+                {activeLiveMatch && activeLiveMatch.radiantName !== "Radiant" ? (
+                  <span className="team-column__pro-name">{activeLiveMatch.radiantName}</span>
+                ) : null}
               </div>
               <span className="measured team-column__tag">
                 {radiantSlots.filter((s) => s.heroId !== null).length}/5
@@ -589,8 +607,15 @@ export function DraftWorkspace({
           <div className="team-column" aria-label="Dire roster">
             <div className="team-column__head team-column__head--dire">
               <div className="team-column__brand">
-                <FactionEmblem side="dire" size={18} />
+                <TeamLogoImg
+                  src={activeLiveMatch?.direLogoUrl}
+                  side="dire"
+                  size={18}
+                />
                 <h2 className="team-column__title">Dire</h2>
+                {activeLiveMatch && activeLiveMatch.direName !== "Dire" ? (
+                  <span className="team-column__pro-name">{activeLiveMatch.direName}</span>
+                ) : null}
               </div>
               <span className="measured team-column__tag">
                 {direSlots.filter((s) => s.heroId !== null).length}/5

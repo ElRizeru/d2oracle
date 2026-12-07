@@ -213,8 +213,6 @@ export async function decodeItemsGreedy(
       if (nextTok === eosId) {
         finished[s] = true;
       } else {
-        // minute_head outputs [N, T, V]: index per-token minute for chosen nextTok
-        // (with fallback if a flat [N, T] minute buffer is supplied by a test stub).
         const perTokIdx = logitOffset + nextTok;
         const flatIdx = b * seqLen + (seqLen - 1);
         const rawMin = hasPerTokenMinutes
@@ -286,18 +284,15 @@ export function resolvePredictedItems(
 
 export function getMaxUltRankForLevel(heroId: number, level: number): number {
   if (heroId === 74) {
-    // Invoker has no leveled ultimate ability (Invoke scales independently of skill points).
     return 0;
   }
   if (heroId === 82) {
-    // In 7.41f, Meepo's Divided We Stand can unlock at level 2 and upgrades at 10 and 17 (4th rank is >18).
     return level >= 17 ? 3 : level >= 10 ? 2 : level >= 2 ? 1 : 0;
   }
   return level >= 18 ? 3 : level >= 12 ? 2 : level >= 6 ? 1 : 0;
 }
 
 export function getSkippedSkillLevel(_heroId: number): number | null {
-  // Under Dota 2 7.40+ (including 7.41f), talents use separate Talent Points and every hero level 1..18 earns a skill point.
   return null;
 }
 
@@ -324,7 +319,6 @@ function isLegacyShiftedSkillStream(
   levelableSlots: readonly number[],
 ): boolean {
   if (heroId === 74) {
-    // Invoker has no level-17 mask, so check for pre-7.40 masked T1..9 with a dominant talent spike >= Lv 10.
     for (let li = 0; li < 9; li++) {
       if ((skillLogits[slotOffset + li * numSkillClasses + slotTalent] ?? -Infinity) > MASKED_LOGIT_THRESHOLD) {
         return false;
@@ -384,9 +378,6 @@ export function decodeSkillBuild1To18(
     levelableSlotNums,
   );
 
-  // Build compacted non-talent logit step offsets: on pre-7.40-trained bundles, remove up to one
-  // shifted Tier 10 talent slot (idx 9..11) and one shifted Tier 15 talent slot (idx 14..17) so
-  // skills align cleanly back onto true Dota 2 hero levels 1..18 (e.g., Ult 2 at Lv 12).
   const stepBaseOffsets: number[] = [];
   if (legacyShifted) {
     let skippedTier10 = false;
@@ -465,7 +456,6 @@ export function decodeSkillBuild1To18(
           legalCandidates.push(s);
         }
       } else {
-        // In 7.41f, Invoker orbs scale to rank 8; standard basic abilities cap at rank 4 and ceil(level / 2).
         const maxBasicCap = hero.id === 74 && entry.origSlotIdx < 3 ? 8 : 4;
         const maxBasic = Math.min(maxBasicCap, Math.ceil(level / 2));
         if (effectiveRank < maxBasic) {
@@ -482,7 +472,6 @@ export function decodeSkillBuild1To18(
       legalCandidates.push(slotAttr);
     }
 
-    // Fallback: relax rank caps only across encoder-unmasked non-talent skills so every level stays valid.
     let pool = legalCandidates;
     if (pool.length === 0) {
       pool = [];
@@ -599,7 +588,6 @@ export function decodeTalentChoices(
     const right = talentLogits[slotOffset + tierIdx * 2 + 1] ?? 0;
     const chosenSide: 0 | 1 = right > left ? 1 : 0;
 
-    // Deduplicate reworked talent IDs sharing the exact internal ability name (matches Python VocabIndex).
     const rawIds = hero.talent_tiers[String(tier) as "10" | "15" | "20" | "25"] ?? [];
     const deduped: Array<{ id: number; name: string; displayName: string }> = [];
     for (const rawId of rawIds) {
@@ -810,10 +798,6 @@ export interface RoundedCombatShares {
   healing: number;
 }
 
-/**
- * Compute per-slot integer team share percentages using largest-remainder rounding
- * so each 5-hero team column sums to exact 100% for every combat metric.
- */
 export function computeCombatSharePercentages(
   heroes: readonly HeroPrediction[],
 ): Map<number, RoundedCombatShares> {

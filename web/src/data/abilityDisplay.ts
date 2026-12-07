@@ -4,10 +4,6 @@ const BASIC_SKILL_LABELS = ["Q", "W", "E", "D", "F", "G"] as const;
 
 const INVOKER_HERO_ID = 74;
 
-/**
- * Explicit ultimate ability names for multi-form or non-standard-slot heroes
- * where more than one ultimate entry appears or the ultimate is not uniquely last.
- */
 export const EXPLICIT_ULTIMATE_ABILITY_NAMES: ReadonlySet<string> = new Set([
   "dark_willow_bedlam",
   "dark_willow_terrorize",
@@ -17,11 +13,6 @@ export const EXPLICIT_ULTIMATE_ABILITY_NAMES: ReadonlySet<string> = new Set([
   "morphling_replicate",
 ]);
 
-/**
- * Explicit Dota hotkey slot labels for abilities whose positional filtered index
- * does not match their in-game hotkey (e.g., Dark Willow D/R paired ultimates,
- * Kez Katana/Sai stance mirror Q/W/E/R).
- */
 const EXPLICIT_SLOT_LABEL_BY_NAME: Readonly<Record<string, string>> = {
   dark_willow_bedlam: "D",
   dark_willow_terrorize: "R",
@@ -35,12 +26,6 @@ const EXPLICIT_SLOT_LABEL_BY_NAME: Readonly<Record<string, string>> = {
   kez_ravens_veil: "R",
 };
 
-/**
- * Innate, passive auto-granted, toggle, cancel, and parent-scaled sub-abilities
- * present in hero skill_ability_ids inside vocab.json (sourced from Dota 2 constants)
- * that players never allocate skill points into on levels 1 to 18 and whose icons
- * are frequently absent on Steam's dota_react CDN.
- */
 export const NON_LEVELABLE_ABILITY_NAMES: ReadonlySet<string> = new Set([
   "abaddon_withering_mist",
   "abyssal_underlord_raid_boss",
@@ -327,10 +312,6 @@ const SUB_ABILITY_NAME_PATTERN = /(_stop|_cancel|_release|_hidden\d*)$/;
 
 export type AbilitySlotColorKey = "q" | "w" | "e" | "r" | "extra";
 
-/**
- * Return false for innate / non-levelable abilities known from vocab metadata.
- * Unknown abilities (undefined metadata in sparse unit-test fixtures) stay visible.
- */
 export function isLevelableAbility(ability: AbilityMeta | undefined): boolean {
   if (!ability) {
     return true;
@@ -347,10 +328,6 @@ export function isLevelableAbility(ability: AbilityMeta | undefined): boolean {
   return !NON_LEVELABLE_ABILITY_NAMES.has(ability.name);
 }
 
-/**
- * Map a Dota ability slot tag (Q/W/E/D/F/R) and optional ultimate flag
- * into a visual slot color class key.
- */
 export function getAbilityColorKey(
   shortTag: string,
   isUltimate: boolean = false,
@@ -362,10 +339,6 @@ export function getAbilityColorKey(
   return "extra";
 }
 
-/**
- * Filter a hero's skill_ability_ids down to levelable active/passive abilities while
- * retaining origSlotIdx so model skill_logits indexing stays invariant.
- */
 export function getLevelableSkillEntries(
   hero: HeroMeta,
   abilitiesById: Record<string, AbilityMeta>,
@@ -437,10 +410,6 @@ export function getMaxAbilityRanks(
   return Math.max(baseCap, pickedCount);
 }
 
-/**
- * Collect the hero levels (1..18) where a given levelable skill entry was upgraded,
- * matching by original slot index or canonical hotkey tag for paired abilities.
- */
 export function getAbilityPickedLevels(
   entry: LevelableSkillEntry,
   entries: readonly LevelableSkillEntry[],

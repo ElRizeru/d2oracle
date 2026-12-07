@@ -224,22 +224,17 @@ export function HeroPickerModal({
       }}
     >
       <div className="picker-dialog__shell">
-        <div className="picker-dialog__header">
-          <div>
+          <div className="picker-dialog__header">
             <h3 className="picker-dialog__title">{slotTitle}</h3>
-            <p className="muted-note">
-              Type a name or shorthand (am, qop, np), then press Enter to pick.
-            </p>
+            <button
+              type="button"
+              className="btn btn--icon"
+              onClick={onClose}
+              aria-label="Close hero picker"
+            >
+              <X size={16} aria-hidden="true" />
+            </button>
           </div>
-          <button
-            type="button"
-            className="btn btn--icon"
-            onClick={onClose}
-            aria-label="Close hero picker"
-          >
-            <X size={16} aria-hidden="true" />
-          </button>
-        </div>
 
         <div className="picker-dialog__filters">
           <label htmlFor="hero-search-input" className="visually-hidden">
@@ -252,7 +247,7 @@ export function HeroPickerModal({
               id="hero-search-input"
               type="search"
               className="input search-wrap__input"
-              placeholder="Search hero name…"
+              placeholder="Search hero (am, qop, np)…"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
@@ -298,15 +293,8 @@ export function HeroPickerModal({
                 {loadingSuggestions ? (
                   <span className="best-fits-strip__status">
                     <Loader2 size={12} className="spin-icon" aria-hidden="true" />
-                    <span>Checking matchups…</span>
                   </span>
-                ) : (
-                  <span className="best-fits-strip__sub">
-                    {targetSlot?.heroId !== null
-                      ? "Highest win odds vs current pick"
-                      : "Highest win odds for this slot"}
-                  </span>
-                )}
+                ) : null}
               </header>
 
               {suggestions.length > 0 ? (

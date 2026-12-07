@@ -1,5 +1,6 @@
 import * as ort from "onnxruntime-web/wasm";
 
+import { HERO_ROLE_PRIORS } from "../data/heroRolePriors";
 import type {
   DraftPrediction,
   DraftSlot,
@@ -88,7 +89,7 @@ async function deleteCachedAsset(assetUrl: string, versionKey: string): Promise<
   try {
     await cache.delete(makeVersionedCacheUrl(assetUrl, versionKey));
   } catch {
-    // Non-fatal cache housekeeping failure.
+    return;
   }
 }
 
@@ -107,7 +108,7 @@ async function evictStaleCacheEntries(
         .map((req) => cache.delete(req)),
     );
   } catch {
-    // Non-fatal cache housekeeping failure.
+    return;
   }
 }
 
@@ -139,12 +140,10 @@ async function fetchJsonCached<T>(
         return (await hit.json()) as T;
       }
     } catch {
-      // Fall through to network fetch.
+      /* cache miss */
     }
   }
 
-  // Fetch the versioned URL with no-cache so browser HTTP disk cache or CDN
-  // edge cache from an earlier deploy can never poison CacheStorage under a new versionKey.
   const res = await fetch(cacheUrl, { cache: "no-cache" });
   if (!res.ok) {
     throw new Error(`Failed to fetch ${label} (${res.status} ${res.statusText}) at ${url}`);
@@ -154,7 +153,7 @@ async function fetchJsonCached<T>(
       await cache.put(cacheUrl, res.clone());
       void evictStaleCacheEntries(cache, url, cacheUrl);
     } catch {
-      // Quota or opaque response errors are non-fatal.
+      /* ignore cache write failure */
     }
   }
   return (await res.json()) as T;
@@ -177,12 +176,10 @@ async function fetchBinaryCached(
         return new Uint8Array(buf);
       }
     } catch {
-      // Fall through to network fetch.
+      /* cache miss */
     }
   }
 
-  // Fetch the versioned URL with no-cache so stale HTTP/CDN binaries from an
-  // earlier deploy can never be stored under the new versionKey.
   const res = await fetch(cacheUrl, { cache: "no-cache" });
   if (!res.ok) {
     throw new Error(`Failed to fetch ${label} (${res.status} ${res.statusText}) at ${url}`);
@@ -192,7 +189,7 @@ async function fetchBinaryCached(
       await cache.put(cacheUrl, res.clone());
       void evictStaleCacheEntries(cache, url, cacheUrl);
     } catch {
-      // Quota or opaque response errors are non-fatal.
+      /* ignore cache write failure */
     }
   }
   const buf = await res.arrayBuffer();
@@ -204,12 +201,12 @@ function releaseSessionsSafely(bundle: LoadedOracleBundle | undefined): void {
   try {
     void bundle.encoderSession.release?.().catch(() => {});
   } catch {
-    // Ignore session release errors.
+    /* ignore */
   }
   try {
     void bundle.decoderSession.release?.().catch(() => {});
   } catch {
-    // Ignore session release errors.
+    /* ignore */
   }
 }
 
@@ -560,7 +557,6 @@ export async function predictDraft(
   const durP75 = Math.max(durP50, sanitizeFinite(durArr[2], 42));
   const effectiveDurationMinutes = matchPace > 0 ? matchPace : durP50;
 
-  // Hide healing team share % when predicted team total healing is below threshold (avoids junk 100%).
   const minTeamHeal = bundle.modelConfig.target_scales.heal_share_min_team_sum;
   const teamHealTotal = [0, 0];
   for (let s = 0; s < 10; s++) {
@@ -641,10 +637,6 @@ export async function predictDraft(
   };
 }
 
-/**
- * Batch-score all remaining candidate heroes for `targetSlotIdx` in a single encoder pass
- * when the other 9 draft slots are already filled (last-pick or 10/10 replacement).
- */
 export async function suggestHeroesForSlot(
   bundle: LoadedOracleBundle,
   slots: readonly DraftSlot[],
@@ -686,7 +678,9 @@ export async function suggestHeroesForSlot(
   }
 
   const currentHeroId = targetSlot.heroId;
-  const candidates: Array<{ hero: HeroMeta; mappedIdx: number }> = [];
+  const targetPosIdx = targetSlot.position - 1;
+  const allCandidates: Array<{ hero: HeroMeta; mappedIdx: number }> = [];
+  const roleCandidates: Array<{ hero: HeroMeta; mappedIdx: number }> = [];
   for (const hero of bundle.heroesList) {
     if (takenHeroIds.has(hero.id)) {
       continue;
@@ -695,8 +689,16 @@ export async function suggestHeroesForSlot(
     if (mappedIdx === undefined) {
       continue;
     }
-    candidates.push({ hero, mappedIdx });
+    const entry = { hero, mappedIdx };
+    allCandidates.push(entry);
+    const roleShare = HERO_ROLE_PRIORS[hero.id]?.[targetPosIdx] ?? 50;
+    if (hero.id === currentHeroId || roleShare >= 35) {
+      roleCandidates.push(entry);
+    }
   }
+
+  const minNeeded = Math.max(1, topK) + (currentHeroId !== null ? 1 : 0);
+  const candidates = roleCandidates.length >= minNeeded ? roleCandidates : allCandidates;
 
   if (candidates.length === 0) {
     return [];

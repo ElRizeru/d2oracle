@@ -114,10 +114,6 @@ const TRUNK_MIN_Y_BY_TIER: Record<10 | 15 | 20 | 25, number> = {
   10: 60.5,
 };
 
-/**
- * Official Valve Dota 2 talent tree icon (`./assets/talents.svg`) rendered as a mask
- * with warm gold leaf-blade fill along the chosen left/right branches (`25 -> 10`).
- */
 export function TalentTreeGlyph({
   talents,
   size = 36,
@@ -177,9 +173,7 @@ export function TalentTreeGlyph({
               <stop offset="100%" stopColor="#c75f18" />
             </linearGradient>
           </defs>
-          {/* Base unchosen leaves */}
           <rect width="73" height="77" fill="#4f5561" />
-          {/* Slightly softer outer circular frame inside Valve's SVG mask */}
           <circle
             cx="36.5"
             cy="38.5"

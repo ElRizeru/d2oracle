@@ -223,9 +223,6 @@ function layoutTimelineItems(
   });
 }
 
-/**
- * Isolated tooltip overlay owning its own state so pointer hovers never re-render BuildInspector.
- */
 const FloatingTooltipOverlay = forwardRef<FloatingTooltipHandle>(
   function FloatingTooltipOverlay(_props, ref) {
     const [tooltip, setTooltip] = useState<TooltipData | null>(null);
@@ -682,7 +679,6 @@ function HeroDetailContent({
       </div>
 
       <div className="focus-bento">
-        {/* Focus Card 1: Ability & Skill Build (staircase + pip/talent summary) */}
         <div className="detail-block detail-block--staircase">
           <div className="detail-block__head">
             <h4>Ability &amp; Skill Build</h4>
@@ -935,7 +931,6 @@ function HeroDetailContent({
           </div>
         </div>
 
-        {/* Focus Card 2: Item Progression (chevron sequence + dotted-leader purchase list) */}
         <div className="detail-block detail-block--items">
           <div className="detail-block__head">
             <h4>Item progression</h4>
@@ -948,77 +943,34 @@ function HeroDetailContent({
           {hp.items.length === 0 ? (
             <p className="muted-note">No key items predicted for this slot.</p>
           ) : (
-            <>
-              <ol
-                className="item-chevron-strip"
-                aria-label={`Predicted item sequence for ${hp.hero.display_name}`}
-              >
-                {hp.items.map((item, idx) => (
-                  <li key={`${item.itemToken}-strip-${idx}`} className="item-chevron-strip__node">
-                    {idx > 0 ? (
-                      <ChevronRight
-                        size={12}
-                        className="item-chevron-strip__arrow"
-                        aria-hidden="true"
-                      />
-                    ) : null}
-                    <span
-                      className="item-chevron-card"
-                      tabIndex={0}
-                      {...bindTip({
-                        kicker: `#${idx + 1} Key item`,
-                        title: item.displayName,
-                        detail: `${item.cost.toLocaleString()} g · ${item.expectedMinute.toFixed(1)} min`,
-                      })}
-                    >
-                      <span className="item-chevron-card__img">
-                        <HeroPortraitImg
-                          src={item.img}
-                          alt={item.displayName}
-                          fallbackText={item.displayName.slice(0, 2)}
-                          width={34}
-                          height={24}
-                          decorative
-                        />
-                      </span>
-                      <span className="item-chevron-card__min measured">
-                        {formatTimingShort(item.expectedMinute)}
-                      </span>
+            <ol className="detail-items-list detail-items-list--dotted">
+              {hp.items.map((item, idx) => (
+                <li key={`${item.itemToken}-${idx}`} className="detail-item-row">
+                  <span className="detail-item-row__step measured">{idx + 1}</span>
+                  <span className="detail-item-row__img">
+                    <HeroPortraitImg
+                      src={item.img}
+                      alt={item.displayName}
+                      fallbackText={item.displayName.slice(0, 2)}
+                      width={36}
+                      height={26}
+                      decorative
+                    />
+                  </span>
+                  <span className="detail-item-row__name">{item.displayName}</span>
+                  <span className="detail-item-row__leader" aria-hidden="true" />
+                  <span className="detail-item-row__meta measured">
+                    <span className="detail-item-row__cost">{item.cost.toLocaleString()} g</span>
+                    <span className="detail-item-row__time">
+                      {item.expectedMinute.toFixed(1)} min
                     </span>
-                  </li>
-                ))}
-              </ol>
-
-              <ol className="detail-items-list detail-items-list--dotted">
-                {hp.items.map((item, idx) => (
-                  <li key={`${item.itemToken}-${idx}`} className="detail-item-row">
-                    <span className="detail-item-row__step measured">{idx + 1}</span>
-                    <span className="detail-item-row__img">
-                      <HeroPortraitImg
-                        src={item.img}
-                        alt={item.displayName}
-                        fallbackText={item.displayName.slice(0, 2)}
-                        width={36}
-                        height={26}
-                        decorative
-                      />
-                    </span>
-                    <span className="detail-item-row__name">{item.displayName}</span>
-                    <span className="detail-item-row__leader" aria-hidden="true" />
-                    <span className="detail-item-row__meta measured">
-                      <span className="detail-item-row__cost">{item.cost.toLocaleString()} g</span>
-                      <span className="detail-item-row__time">
-                        {item.expectedMinute.toFixed(1)} min
-                      </span>
-                    </span>
-                  </li>
-                ))}
-              </ol>
-            </>
+                  </span>
+                </li>
+              ))}
+            </ol>
           )}
         </div>
 
-        {/* Focus Card 3: Economy & Combat Impact */}
         <div className="detail-block detail-block--stats">
           <div className="detail-block__head">
             <h4>Economy &amp; combat impact</h4>
@@ -1462,7 +1414,6 @@ export function BuildInspector({
 
   return (
     <section className="builds-section" aria-labelledby="builds-heading">
-      {/* Navigation Header with inline expanded sub-tabs */}
       <div className="forecast-nav-bar">
         <div className="forecast-nav-bar__left">
           <h2 id="builds-heading" className="visually-hidden">
@@ -1581,7 +1532,6 @@ export function BuildInspector({
         </div>
       </div>
 
-      {/* VIEW 1: FOCUS (10-hero circular selector + deep-dive bento) */}
       {primaryTab === "focus" ? (
         <div className="hero-details-view">
           <div className="focus-hero-bar" role="tablist" aria-label="Select hero focus">
@@ -1666,7 +1616,6 @@ export function BuildInspector({
         </div>
       ) : null}
 
-      {/* VIEW 2: BUILDS > SUMMARY */}
       {primaryTab === "builds" && buildsSubTab === "summary" ? (
         !isMobile ? (
           <div className="builds-table-wrap">
@@ -1960,7 +1909,6 @@ export function BuildInspector({
         )
       ) : null}
 
-      {/* VIEW 3: BUILDS > TIMELINE (horizontal time-axis item spikes) */}
       {primaryTab === "builds" && buildsSubTab === "timeline" ? (
         !isMobile ? (
           <div className="timeline-panel builds-table-wrap">
@@ -2159,7 +2107,6 @@ export function BuildInspector({
         )
       ) : null}
 
-      {/* VIEW 4: BUILDS > ABILITIES (1..18 unified icon matrix) */}
       {primaryTab === "builds" && buildsSubTab === "abilities" ? (
         !isMobile ? (
           <div className="builds-table-wrap">
@@ -2340,7 +2287,6 @@ export function BuildInspector({
         )
       ) : null}
 
-      {/* VIEW 5: SCOREBOARD (team comparison + proportional GPM/XPM bars) */}
       {primaryTab === "scoreboard" ? (
         <>
           {teamFilter === "all" ? renderTeamCompareCards() : null}

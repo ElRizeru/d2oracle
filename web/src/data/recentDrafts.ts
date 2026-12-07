@@ -95,7 +95,7 @@ export function saveRecentDraft(
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
     } catch {
-      // Ignore quota / privacy mode storage errors.
+      return updated;
     }
   }
   return updated;
@@ -106,7 +106,7 @@ export function clearRecentDrafts(): void {
   try {
     window.localStorage.removeItem(STORAGE_KEY);
   } catch {
-    // Ignore storage errors.
+    return;
   }
 }
 

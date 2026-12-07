@@ -1,9 +1,5 @@
 import type { PredictedItem } from "../types/oracle";
 
-/**
- * Dota 2 item `short_name` keys representing boot-slot progression items,
- * separated into the dedicated Boots column in Builds > Summary.
- */
 export const BOOT_ITEM_SHORT_NAMES: ReadonlySet<string> = new Set([
   "boots",
   "phase_boots",
@@ -21,11 +17,6 @@ export function isBootItemShortName(shortName: string): boolean {
   return BOOT_ITEM_SHORT_NAMES.has(shortName);
 }
 
-/**
- * Partition predicted items into the primary Boots slot (earliest boot item)
- * and remaining chronological core items. Any secondary late boot upgrade
- * (e.g., Guardian Greaves after Arcane Boots) stays in `coreItems`.
- */
 export function splitBootsAndCoreItems(items: readonly PredictedItem[]): {
   bootItem: PredictedItem | null;
   coreItems: PredictedItem[];

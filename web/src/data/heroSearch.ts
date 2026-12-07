@@ -1,8 +1,5 @@
 import type { HeroMeta } from "../types/oracle";
 
-/**
- * Common Dota 2 community abbreviations and legacy names keyed by hero `short_name`.
- */
 export const HERO_SEARCH_ALIASES: Readonly<Record<string, readonly string[]>> = {
   ancient_apparition: ["aa"],
   antimage: ["am", "magina"],
@@ -59,10 +56,6 @@ export const HERO_SEARCH_ALIASES: Readonly<Record<string, readonly string[]>> = 
   zuus: ["zeus"],
 };
 
-/**
- * Normalize user search input or hero names by lowercasing, stripping apostrophes/periods,
- * folding hyphens/underscores into spaces, and collapsing whitespace.
- */
 export function normalizeHeroSearchText(input: string): string {
   return input
     .toLowerCase()

@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { ChevronDown, Cpu } from "lucide-react";
+import { Info } from "lucide-react";
 
 import { BuildInspector } from "./components/BuildInspector";
 import { DraftWorkspace } from "./components/DraftWorkspace";
 import { HeroPickerModal } from "./components/HeroPickerModal";
+import { LiveMatchesModal } from "./components/LiveMatchesModal";
+import { LiveTickerBar } from "./components/LiveTickerBar";
 import { MatchSummaryBar } from "./components/MatchSummaryBar";
 import { ModelInfoModal } from "./components/ModelInfoModal";
 import {
@@ -16,6 +18,11 @@ import {
   swapSides,
   swapSlotHeroes,
 } from "./data/draftPresets";
+import {
+  fetchLiveTournamentMatches,
+  liveMatchToDraftSlots,
+  type LiveTournamentMatch,
+} from "./data/liveMatches";
 import {
   clearRecentDrafts,
   loadRecentDrafts,
@@ -60,6 +67,11 @@ export function App() {
   const [matchPace, setMatchPace] = useState<MatchPaceOption>(0);
   const [pickerSlotIdx, setPickerSlotIdx] = useState<number | null>(null);
   const [modelInfoOpen, setModelInfoOpen] = useState<boolean>(false);
+  const [liveModalOpen, setLiveModalOpen] = useState<boolean>(false);
+  const [liveMatches, setLiveMatches] = useState<LiveTournamentMatch[]>([]);
+  const [loadingLive, setLoadingLive] = useState<boolean>(false);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const [activeLiveMatch, setActiveLiveMatch] = useState<LiveTournamentMatch | null>(null);
   const [recentDrafts, setRecentDrafts] = useState<RecentDraftEntry[]>([]);
 
   const [suggestions, setSuggestions] = useState<HeroSuggestion[]>([]);
@@ -71,6 +83,7 @@ export function App() {
   const predictRunSeq = useRef(0);
   const bundleInitSeq = useRef(0);
   const suggestSeqRef = useRef(0);
+  const liveFetchSeq = useRef(0);
   const slotsRef = useRef(slots);
   const matchPaceRef = useRef(matchPace);
 
@@ -138,7 +151,6 @@ export function App() {
         setLoadingVocab(false);
         setRecentDrafts(loadRecentDrafts(loadedMeta.vocab.heroes.by_id));
 
-        // Only hydrate slots from URL on initial empty board (preserve user picks on Retry).
         if (!forceReload && slotsRef.current.every((s) => s.heroId === null)) {
           const parsed =
             typeof window !== "undefined"
@@ -187,7 +199,6 @@ export function App() {
 
   useEffect(() => {
     void initBundle(targetModelUrl);
-    // Run initial load once on mount; retries call initBundle directly.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -211,7 +222,6 @@ export function App() {
     window.history.replaceState(null, "", draftSearchQuery);
   }, [slots, metadata, draftSearchQuery, modelParam]);
 
-  // Compute batched last-pick / replacement suggestions when the other 9 slots are filled.
   useEffect(() => {
     const seq = ++suggestSeqRef.current;
     if (pickerSlotIdx === null || !bundle) {
@@ -249,12 +259,47 @@ export function App() {
       });
   }, [pickerSlotIdx, bundle, slots, matchPace]);
 
+  const loadLiveFeed = useCallback(
+    async (silent = false) => {
+      if (!metadata) return;
+      const seq = ++liveFetchSeq.current;
+      setLoadingLive(true);
+      if (!silent) {
+        setLiveError(null);
+      }
+      try {
+        const list = await fetchLiveTournamentMatches(metadata.vocab.heroes.by_id);
+        if (liveFetchSeq.current !== seq) return;
+        setLiveMatches(list);
+        setLiveError(null);
+        setActiveLiveMatch((prev) =>
+          prev ? (list.find((m) => m.matchId === prev.matchId) ?? prev) : null,
+        );
+      } catch {
+        if (liveFetchSeq.current !== seq) return;
+        if (!silent) {
+          setLiveError("Live feed unavailable");
+        }
+      } finally {
+        if (liveFetchSeq.current === seq) {
+          setLoadingLive(false);
+        }
+      }
+    },
+    [metadata],
+  );
+
+  useEffect(() => {
+    if (!metadata) return;
+    void loadLiveFeed(true);
+  }, [metadata, loadLiveFeed]);
+
   const filledCount = useMemo(
     () => slots.filter((s) => s.heroId !== null).length,
     [slots],
   );
 
-  const patchName = metadata?.vocab.game_version_name ?? "loading";
+  const patchName = metadata?.vocab.game_version_name ?? null;
 
   const updateDraftAndMaybePredict = useCallback(
     (nextSlots: DraftSlot[], nextPace: MatchPaceOption) => {
@@ -280,6 +325,7 @@ export function App() {
     if (currentSlot?.heroId === heroId) {
       return;
     }
+    setActiveLiveMatch(null);
     const nextSlots = assignHeroToSlot(slots, pickerSlotIdx, heroId);
     updateDraftAndMaybePredict(nextSlots, matchPace);
   };
@@ -288,30 +334,45 @@ export function App() {
     if (fromSlotIdx === toSlotIdx) {
       return;
     }
+    const sameSide = (fromSlotIdx < 5 && toSlotIdx < 5) || (fromSlotIdx >= 5 && toSlotIdx >= 5);
+    if (!sameSide) {
+      setActiveLiveMatch(null);
+    }
     const swapped = swapSlotHeroes(slots, fromSlotIdx, toSlotIdx);
     updateDraftAndMaybePredict(swapped, matchPace);
   };
 
   const handleSwapSides = () => {
     if (filledCount === 0) return;
+    setActiveLiveMatch(null);
     const mirrored = swapSides(slots);
     updateDraftAndMaybePredict(mirrored, matchPace);
   };
 
   const handleClearSlot = (slotIdx: number) => {
+    setActiveLiveMatch(null);
     const nextSlots = assignHeroToSlot(slots, slotIdx, null);
     updateDraftAndMaybePredict(nextSlots, matchPace);
   };
 
   const handleRandomDraft = () => {
     if (!metadata) return;
+    setActiveLiveMatch(null);
     const randomized = createRandomDraft(metadata.heroesList);
     updateDraftAndMaybePredict(randomized, matchPace);
+  };
+
+  const handleSelectLiveMatch = (match: LiveTournamentMatch) => {
+    setLiveModalOpen(false);
+    setActiveLiveMatch(match);
+    const nextSlots = liveMatchToDraftSlots(match);
+    updateDraftAndMaybePredict(nextSlots, 0);
   };
 
   const handleClearAll = useCallback(() => {
     predictRunSeq.current += 1;
     setPredicting(false);
+    setActiveLiveMatch(null);
     const empty = createEmptyDraft();
     slotsRef.current = empty;
     matchPaceRef.current = 0;
@@ -347,6 +408,7 @@ export function App() {
   };
 
   const handleLoadRecentDraft = (entry: RecentDraftEntry) => {
+    setActiveLiveMatch(null);
     const restored = recentEntryToSlots(entry);
     updateDraftAndMaybePredict(restored, entry.matchPace);
   };
@@ -373,10 +435,21 @@ export function App() {
       ? (slots.find((s) => s.slotIdx === pickerSlotIdx) ?? null)
       : null;
 
-  const isStatusLoading = loadingVocab || loadingEngine;
-
   return (
     <div className="app-shell">
+      {metadata !== null ? (
+        <LiveTickerBar
+          matches={liveMatches}
+          loading={loadingLive}
+          error={liveError}
+          activeMatchId={activeLiveMatch?.matchId ?? null}
+          heroesById={metadata.vocab.heroes.by_id}
+          onSelectMatch={handleSelectLiveMatch}
+          onOpenModal={() => setLiveModalOpen(true)}
+          onRefresh={() => void loadLiveFeed(false)}
+        />
+      ) : null}
+
       <header className="mast">
         <div className="container mast__inner">
           <div className="mast__brand">
@@ -396,30 +469,11 @@ export function App() {
               />
               <span>d2oracle</span>
             </a>
-          </div>
-
-          <div className="mast__meta">
-            <button
-              type="button"
-              className={`status-chip status-chip--btn ${isStatusLoading ? "is-loading" : "is-ready"}${modelInfoOpen ? " is-open" : ""}`}
-              onClick={() => setModelInfoOpen(true)}
-              disabled={metadata === null}
-              aria-haspopup="dialog"
-              aria-expanded={modelInfoOpen}
-              title={metadata === null ? "Loading patch data" : "View active patch details"}
-            >
-              <span className="status-chip__dot" aria-hidden="true" />
-              <Cpu size={14} aria-hidden="true" />
-              <span>Patch</span>
-              <span className="measured">{patchName}</span>
-              {metadata !== null && (
-                <ChevronDown
-                  size={13}
-                  className="status-chip__caret"
-                  aria-hidden="true"
-                />
-              )}
-            </button>
+            {patchName ? (
+              <span className="mast__patch measured" aria-label={`Patch ${patchName}`}>
+                {patchName}
+              </span>
+            ) : null}
           </div>
         </div>
       </header>
@@ -434,6 +488,7 @@ export function App() {
           filledCount={filledCount}
           draftQuery={draftSearchQuery}
           recentDrafts={recentDrafts}
+          activeLiveMatch={activeLiveMatch}
           onOpenPicker={(slotIdx) => setPickerSlotIdx(slotIdx)}
           onDropSwap={handleDropSwap}
           onClearSlot={handleClearSlot}
@@ -468,6 +523,18 @@ export function App() {
             Hero, ability, and item metadata from Valve Datafeed and dotaconstants.
           </p>
           <div className="site-footer__links">
+            <button
+              type="button"
+              className={`site-footer__icon-link site-footer__icon-btn${modelInfoOpen ? " is-active" : ""}`}
+              onClick={() => setModelInfoOpen(true)}
+              disabled={metadata === null}
+              aria-haspopup="dialog"
+              aria-expanded={modelInfoOpen}
+              aria-label="Model & patch details"
+              title="Model & patch details"
+            >
+              <Info size={18} aria-hidden="true" />
+            </button>
             <a
               href="https://huggingface.co/datasets/rizeru/d2oracle-data"
               target="_blank"
@@ -533,6 +600,18 @@ export function App() {
         vocab={metadata?.vocab ?? null}
         modelConfig={metadata?.modelConfig ?? null}
         onClose={() => setModelInfoOpen(false)}
+      />
+
+      <LiveMatchesModal
+        isOpen={liveModalOpen}
+        matches={liveMatches}
+        loading={loadingLive}
+        error={liveError}
+        activeMatchId={activeLiveMatch?.matchId ?? null}
+        heroesById={metadata?.vocab.heroes.by_id ?? {}}
+        onSelectMatch={handleSelectLiveMatch}
+        onRefresh={() => void loadLiveFeed(false)}
+        onClose={() => setLiveModalOpen(false)}
       />
     </div>
   );

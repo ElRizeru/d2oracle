@@ -12,10 +12,6 @@ export const ROLE_NAMES: Record<RolePosition, { full: string; short: string }> =
 
 export const VALID_MATCH_PACES: readonly MatchPaceOption[] = [0, 25, 35, 50];
 
-/**
- * Typical Immortal-meta role pools used by `createRandomDraft` so generated
- * drafts look like realistic Dota 2 lineups rather than 5 hard supports vs 5 carries.
- */
 const ROLE_HERO_POOLS: Readonly<Record<RolePosition, ReadonlySet<string>>> = {
   1: new Set([
     "alchemist",
@@ -220,7 +216,6 @@ export function assignHeroToSlot(
     if (slot.slotIdx === targetSlotIdx) {
       return { ...slot, heroId };
     }
-    // Enforce uniqueness: move hero cleanly if selected in another slot.
     if (heroId !== null && slot.heroId === heroId) {
       return { ...slot, heroId: null };
     }
@@ -252,9 +247,6 @@ export function swapSlotHeroes(
   });
 }
 
-/**
- * Mirror Radiant (slots 0..4) and Dire (slots 5..9) while keeping each role position intact.
- */
 export function swapSides(slots: readonly DraftSlot[]): DraftSlot[] {
   if (slots.length !== 10) {
     return [...slots];
@@ -283,7 +275,6 @@ export function createRandomDraft(heroes: readonly HeroMeta[]): DraftSlot[] {
 
   const usedIds = new Set<number>();
 
-  // Sample role-plausible heroes per position across both sides, falling back to any unused hero.
   return base.map((slot) => {
     const roleSet = ROLE_HERO_POOLS[slot.position];
     const roleCandidates = heroes.filter(
@@ -305,10 +296,6 @@ export function createRandomDraft(heroes: readonly HeroMeta[]): DraftSlot[] {
   });
 }
 
-/**
- * Restrict optional `?model=` query param to relative paths or same-origin URLs
- * so untrusted links cannot redirect model fetches to arbitrary external hosts.
- */
 export function sanitizeModelUrlParam(
   raw: string | null,
   currentOrigin?: string,
@@ -316,7 +303,6 @@ export function sanitizeModelUrlParam(
   if (!raw) return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.startsWith("//") || /^[a-z]+:/i.test(trimmed)) {
-    // Allow explicit http(s) ONLY if same-origin
     if (/^https?:\/\//i.test(trimmed)) {
       const origin =
         currentOrigin ??
@@ -333,7 +319,6 @@ export function sanitizeModelUrlParam(
     }
     return null;
   }
-  // Safe relative path (e.g., "./models", "models/v5", "/models")
   if (trimmed.includes("\\") || trimmed.includes("\0")) {
     return null;
   }
