@@ -346,11 +346,14 @@ def build_stratz_rate_limiter(
 def build_opendota_rate_limiter(
     *,
     rpm: int = 50,
-    rpd: int = 2800,
+    rpd: int = 2850,
+    has_api_key: bool = False,
     clock: Callable[[], float] = time.monotonic,
     sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> MultiWindowRateLimiter:
-    """Create an OpenDota REST limiter with safe ceilings below 60/m and 3000/d."""
+    """Create an OpenDota REST limiter with safe ceilings below API tier limits."""
+    hard_rpm = max(1200, rpm) if has_api_key else 60
+    hard_rpd = max(50_000, rpd) if has_api_key else 3000
     return MultiWindowRateLimiter(
         name="opendota",
         buckets=[
@@ -358,15 +361,15 @@ def build_opendota_rate_limiter(
                 "minute",
                 60.0,
                 rpm,
-                60,
-                soft_reserve=min(10, max(5, 60 - rpm)),
+                hard_rpm,
+                soft_reserve=min(10, max(5, hard_rpm - rpm)),
                 hard_stop_reserve=2,
             ),
             WindowBucket(
                 "day",
                 86400.0,
                 rpd,
-                3000,
+                hard_rpd,
                 soft_reserve=100,
                 hard_stop_reserve=25,
             ),

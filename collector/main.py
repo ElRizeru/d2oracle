@@ -37,14 +37,17 @@ from collector.rate_limit import (
 from collector.validator import (
     _parse_league_id,
     find_missing_key_items_from_finals,
+    prevalidate_opendota_match,
     prevalidate_stratz_match,
     validate_and_transform_match,
+    validate_and_transform_opendota_match,
 )
 from shared.constants import PRO_GAME_MODE, STEAM_GAME_MODE_TO_NAME
 
 logger = logging.getLogger("d2oracle.collector")
 STRATZ_MATCH_BATCH_SIZE: int = 20
 STRATZ_FETCH_CAP: int = 40
+OPENDOTA_FETCH_CAP: int = 20
 PUBLIC_DISCOVERY_PENDING_THRESHOLD: int = 15
 STEAM_HISTORY_PENDING_THRESHOLD: int = 5
 PUB_OPENDOTA_RECOVERY_PER_CYCLE_CAP: int = 3
@@ -98,7 +101,7 @@ class CollectorRunner:
         *,
         settings: CollectorSettings,
         db: CollectorDB,
-        stratz: StratzClient,
+        stratz: StratzClient | None = None,
         opendota: OpenDotaClient,
         hf_storage: HFDatasetStorage,
         patch_manager: PatchManager,
@@ -193,7 +196,12 @@ class CollectorRunner:
             else:
                 self._last_opendota_live_discovery_at = self._clock()
 
-        if pending_count < PUBLIC_DISCOVERY_PENDING_THRESHOLD and (
+        should_run_public = (
+            pending_count == 0 and not self.db.has_players()
+            if (self.stratz is None and self.steam is not None)
+            else pending_count < PUBLIC_DISCOVERY_PENDING_THRESHOLD
+        )
+        if should_run_public and (
             self._last_public_discovery_at is None
             or (now - self._last_public_discovery_at)
             >= self.settings.public_discovery_interval_seconds
@@ -223,7 +231,19 @@ class CollectorRunner:
             await self.discovery.discover_steam_live_seeds()
             self._last_steam_live_discovery_at = self._clock()
 
-        # 1. Snowball BFS from already known Immortal players
+        if self.stratz is None:
+            if self.db.has_players() and self.steam is not None:
+                now_hist = self._clock()
+                steam_hist_ready = (
+                    self._last_steam_history_at is None
+                    or (now_hist - self._last_steam_history_at) >= 60.0
+                )
+                if steam_hist_ready:
+                    await self.discovery.discover_steam_player_history(effective_start)
+                    self._last_steam_history_at = self._clock()
+            return self.db.count_pending_matches(retry_cooldown_seconds=cooldown)
+
+        # 1. Snowball BFS from already known Immortal players (hybrid STRATZ mode)
         if self.db.has_players():
             bfs_added = await self.discovery.discover_bfs_from_players(
                 ctx.gv_id,
@@ -450,6 +470,7 @@ class CollectorRunner:
         batch_gql_errors: int,
     ) -> tuple[int, int, int, int]:
         """Fetch one match via single GetMatch and return metric deltas + updated gql error streak."""
+        assert self.stratz is not None
         try:
             raw_match = await self.stratz.get_match(match_id)
             next_gql_errors = 0
@@ -681,6 +702,122 @@ class CollectorRunner:
             )
         return collected, rejected, retried, batch_gql_errors
 
+    async def _process_opendota_chunk(
+        self,
+        chunk: list[tuple[int, str, int]],
+        *,
+        ctx: ActivePatchContext,
+        limit: int | None,
+        collected: int,
+        rejected: int,
+        retried: int,
+    ) -> tuple[int, int, int]:
+        """Fetch parsed matches from OpenDota, batch-enrich with Steam, and persist atomically."""
+        to_collect: list[tuple[int, dict[str, Any]]] = []
+        collect_logs: list[tuple[int, str, bool]] = []
+        to_reject: list[tuple[int, str]] = []
+        to_retry: list[tuple[int, str, int]] = []
+        bfs_players: list[int] = []
+        prevalid_items: list[tuple[int, str, dict[str, Any]]] = []
+
+        effective_min_start = max(ctx.as_of_datetime, ctx.min_start_datetime)
+
+        for match_id, source, _attempts in chunk:
+            if self._stop_requested:
+                break
+            if limit is not None and (collected + len(prevalid_items)) >= limit:
+                break
+
+            od_match = await self.opendota.get_match(match_id)
+            pre = prevalidate_opendota_match(
+                od_match,
+                source=source,
+                min_start_datetime=effective_min_start,
+                max_start_datetime=ctx.max_start_datetime,
+            )
+            if not pre.valid or od_match is None:
+                if pre.retryable:
+                    max_att = _retry_max_attempts(source, pre.reason)
+                    to_retry.append((match_id, pre.reason or "retry", max_att))
+                else:
+                    to_reject.append((match_id, pre.reason or "invalid"))
+                continue
+            prevalid_items.append((match_id, source, od_match))
+
+        steam_by_mid: dict[int, dict[str, Any]] = {}
+        if self.steam is not None and prevalid_items:
+            seq_to_mid: dict[int, int] = {}
+            for match_id, _source, od_match in prevalid_items:
+                seq_num = od_match.get("match_seq_num")
+                if seq_num and int(seq_num) > 0:
+                    seq_to_mid[int(seq_num)] = match_id
+            if seq_to_mid:
+                try:
+                    steam_by_mid = await self.steam.get_matches_for_seq_nums(
+                        seq_to_mid,
+                        max_concurrency=self.settings.steam_match_concurrency,
+                    )
+                except (
+                    QuotaExhaustedError,
+                    SteamTransientError,
+                    SteamAPIError,
+                    httpx.HTTPError,
+                ) as exc:
+                    if _is_auth_error(exc):
+                        raise
+                    logger.warning(
+                        "Steam batch enrichment failed for %d OpenDota matches (%s); falling back to OpenDota stats",
+                        len(seq_to_mid),
+                        exc,
+                    )
+                    steam_by_mid = {}
+
+        for match_id, source, od_match in prevalid_items:
+            steam_match = steam_by_mid.get(match_id)
+            result = validate_and_transform_opendota_match(
+                od_match,
+                active_gv_id=ctx.gv_id,
+                active_gv_name=ctx.gv_name,
+                source=source,
+                vocab=ctx.vocab,
+                steam_match=steam_match,
+                min_start_datetime=effective_min_start,
+                max_start_datetime=ctx.max_start_datetime,
+            )
+            if result.valid and result.record is not None:
+                to_collect.append((match_id, result.record))
+                collect_logs.append((match_id, source, bool(result.record["is_pro"])))
+                bfs_players.extend(result.player_steam_ids)
+            elif result.retryable:
+                max_att = _retry_max_attempts(source, result.reason)
+                to_retry.append((match_id, result.reason or "retry", max_att))
+            else:
+                to_reject.append((match_id, result.reason or "invalid"))
+
+        retry_statuses = self.db.record_batch_results(
+            game_version_id=ctx.gv_id,
+            collected=to_collect,
+            rejected=to_reject,
+            retries=to_retry,
+            bfs_player_ids=bfs_players,
+        )
+
+        for match_id, source, is_pro in collect_logs:
+            collected += 1
+            logger.info(
+                "Collected match %d via OpenDota (%s, is_pro=%s) [%d%s]",
+                match_id,
+                source,
+                is_pro,
+                collected,
+                f"/{limit}" if limit else "",
+            )
+        rejected += len(to_reject) + sum(
+            1 for st in retry_statuses.values() if st == "rejected"
+        )
+        retried += sum(1 for st in retry_statuses.values() if st == "pending")
+        return collected, rejected, retried
+
     async def _flush_buffer_if_ready(
         self,
         ctx: ActivePatchContext,
@@ -751,10 +888,11 @@ class CollectorRunner:
                     ctx = await self.patch_manager.sync_patch(skip_hf_upload=no_upload)
                     if initial_sync:
                         logger.info(
-                            "Collector active on patch %s (gv=%d, asOf=%d, valve_ahead=%s, steam=%s), dry_run=%s, limit=%s",
+                            "Collector active on patch %s (gv=%d, asOf=%d, backend=%s, valve_ahead=%s, steam=%s), dry_run=%s, limit=%s",
                             ctx.gv_name,
                             ctx.gv_id,
                             ctx.as_of_datetime,
+                            "opendota" if self.stratz is None else "hybrid",
                             ctx.valve_ahead,
                             self.steam is not None,
                             dry_run,
@@ -775,10 +913,11 @@ class CollectorRunner:
                         )
 
                 await self._ensure_queue_has_matches(ctx)
+                default_cap = OPENDOTA_FETCH_CAP if self.stratz is None else STRATZ_FETCH_CAP
                 fetch_cap = (
-                    STRATZ_FETCH_CAP
+                    default_cap
                     if limit is None
-                    else min(STRATZ_FETCH_CAP, max(1, limit - collected))
+                    else min(default_cap, max(1, limit - collected))
                 )
                 batch = self.db.pop_pending_matches(
                     limit=fetch_cap,
@@ -795,72 +934,82 @@ class CollectorRunner:
                     continue
 
                 empty_cycles = 0
-                batch_gql_errors = 0
-                for start_i in range(0, len(batch), STRATZ_MATCH_BATCH_SIZE):
-                    if self._stop_requested or (limit is not None and collected >= limit):
-                        break
-                    chunk = batch[start_i : start_i + STRATZ_MATCH_BATCH_SIZE]
-                    if len(chunk) == 1:
-                        collected, rejected, retried, batch_gql_errors = (
-                            await self._process_chunk_sequential(
-                                chunk,
-                                ctx=ctx,
-                                limit=limit,
-                                collected=collected,
-                                rejected=rejected,
-                                retried=retried,
-                                batch_gql_errors=batch_gql_errors,
-                            )
-                        )
-                        continue
-
-                    try:
-                        batch_res = await self.stratz.get_matches_batch(
-                            [mid for mid, _src, _att in chunk]
-                        )
-                    except QuotaExhaustedError:
-                        raise
-                    except (
-                        StratzBatchFallbackError,
-                        StratzGraphQLError,
-                        StratzTransientError,
-                        httpx.HTTPError,
-                    ) as exc:
-                        err_text = str(exc)
-                        if "HTTP 401" in err_text or "HTTP 403" in err_text:
-                            raise
-                        logger.info(
-                            "Batch GetMatches fallback to single GetMatch (%d matches): %s",
-                            len(chunk),
-                            exc,
-                        )
-                        collected, rejected, retried, batch_gql_errors = (
-                            await self._process_chunk_sequential(
-                                chunk,
-                                ctx=ctx,
-                                limit=limit,
-                                collected=collected,
-                                rejected=rejected,
-                                retried=retried,
-                                batch_gql_errors=batch_gql_errors,
-                            )
-                        )
-                        continue
-
-                    batch_gql_errors = 0
-                    collected, rejected, retried, batch_gql_errors = (
-                        await self._process_batch_chunk_results(
-                            chunk,
-                            batch_res.matches,
-                            batch_res.failed_ids,
-                            ctx=ctx,
-                            limit=limit,
-                            collected=collected,
-                            rejected=rejected,
-                            retried=retried,
-                            batch_gql_errors=batch_gql_errors,
-                        )
+                if self.stratz is None:
+                    collected, rejected, retried = await self._process_opendota_chunk(
+                        batch,
+                        ctx=ctx,
+                        limit=limit,
+                        collected=collected,
+                        rejected=rejected,
+                        retried=retried,
                     )
+                else:
+                    batch_gql_errors = 0
+                    for start_i in range(0, len(batch), STRATZ_MATCH_BATCH_SIZE):
+                        if self._stop_requested or (limit is not None and collected >= limit):
+                            break
+                        chunk = batch[start_i : start_i + STRATZ_MATCH_BATCH_SIZE]
+                        if len(chunk) == 1:
+                            collected, rejected, retried, batch_gql_errors = (
+                                await self._process_chunk_sequential(
+                                    chunk,
+                                    ctx=ctx,
+                                    limit=limit,
+                                    collected=collected,
+                                    rejected=rejected,
+                                    retried=retried,
+                                    batch_gql_errors=batch_gql_errors,
+                                )
+                            )
+                            continue
+
+                        try:
+                            batch_res = await self.stratz.get_matches_batch(
+                                [mid for mid, _src, _att in chunk]
+                            )
+                        except QuotaExhaustedError:
+                            raise
+                        except (
+                            StratzBatchFallbackError,
+                            StratzGraphQLError,
+                            StratzTransientError,
+                            httpx.HTTPError,
+                        ) as exc:
+                            err_text = str(exc)
+                            if "HTTP 401" in err_text or "HTTP 403" in err_text:
+                                raise
+                            logger.info(
+                                "Batch GetMatches fallback to single GetMatch (%d matches): %s",
+                                len(chunk),
+                                exc,
+                            )
+                            collected, rejected, retried, batch_gql_errors = (
+                                await self._process_chunk_sequential(
+                                    chunk,
+                                    ctx=ctx,
+                                    limit=limit,
+                                    collected=collected,
+                                    rejected=rejected,
+                                    retried=retried,
+                                    batch_gql_errors=batch_gql_errors,
+                                )
+                            )
+                            continue
+
+                        batch_gql_errors = 0
+                        collected, rejected, retried, batch_gql_errors = (
+                            await self._process_batch_chunk_results(
+                                chunk,
+                                batch_res.matches,
+                                batch_res.failed_ids,
+                                ctx=ctx,
+                                limit=limit,
+                                collected=collected,
+                                rejected=rejected,
+                                retried=retried,
+                                batch_gql_errors=batch_gql_errors,
+                            )
+                        )
 
                 fl_delta, hf_error_streak = await self._flush_buffer_if_ready(
                     ctx,
@@ -976,24 +1125,33 @@ async def _run_from_args(args: argparse.Namespace) -> int:
         limit = 20
 
     db = CollectorDB(settings.sqlite_path)
-    stratz_rl = build_stratz_rate_limiter(
-        rps=settings.stratz_rps_limit,
-        rpm=settings.stratz_rpm_limit,
-        rph=settings.stratz_rph_limit,
-        rpd=settings.stratz_rpd_limit,
-    )
+    has_od_key = settings.opendota_api_key is not None
     od_rl = build_opendota_rate_limiter(
         rpm=settings.opendota_rpm_limit,
         rpd=settings.opendota_rpd_limit,
+        has_api_key=has_od_key,
     )
 
     async with httpx.AsyncClient(timeout=30.0) as http_client:
-        stratz = StratzClient(
-            token=settings.stratz_token.get_secret_value(),
-            rate_limiter=stratz_rl,
+        stratz: StratzClient | None = None
+        if settings.collector_backend == "hybrid":
+            assert settings.stratz_token is not None
+            stratz_rl = build_stratz_rate_limiter(
+                rps=settings.stratz_rps_limit,
+                rpm=settings.stratz_rpm_limit,
+                rph=settings.stratz_rph_limit,
+                rpd=settings.stratz_rpd_limit,
+            )
+            stratz = StratzClient(
+                token=settings.stratz_token.get_secret_value(),
+                rate_limiter=stratz_rl,
+                http_client=http_client,
+            )
+        opendota = OpenDotaClient(
+            rate_limiter=od_rl,
             http_client=http_client,
+            api_key=settings.opendota_api_key.get_secret_value() if has_od_key else None,
         )
-        opendota = OpenDotaClient(rate_limiter=od_rl, http_client=http_client)
         steam: SteamClient | None = None
         if settings.steam_api_key is not None:
             steam_rl = build_steam_rate_limiter(
@@ -1008,7 +1166,7 @@ async def _run_from_args(args: argparse.Namespace) -> int:
             )
         else:
             logger.warning(
-                "STEAM_API_KEY is not set; running in STRATZ-only fallback mode (new-hero talents may be incomplete)"
+                "STEAM_API_KEY is not set; running without Steam enrichment/BFS"
             )
 
         hf_storage = HFDatasetStorage(

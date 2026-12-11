@@ -63,6 +63,7 @@ const ROLE_HERO_POOLS: Readonly<Record<RolePosition, ReadonlySet<string>>> = {
     "invoker",
     "kez",
     "kunkka",
+    "bex",
     "leshrac",
     "lina",
     "lone_druid",
@@ -124,6 +125,7 @@ const ROLE_HERO_POOLS: Readonly<Record<RolePosition, ReadonlySet<string>>> = {
   ]),
   4: new Set([
     "batrider",
+    "bex",
     "bounty_hunter",
     "dark_willow",
     "earth_spirit",
@@ -162,6 +164,7 @@ const ROLE_HERO_POOLS: Readonly<Record<RolePosition, ReadonlySet<string>>> = {
     "abaddon",
     "ancient_apparition",
     "bane",
+    "bex",
     "chen",
     "crystal_maiden",
     "dazzle",

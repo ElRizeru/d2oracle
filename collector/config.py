@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,7 +18,9 @@ class CollectorSettings(BaseSettings):
         extra="ignore",
     )
 
-    stratz_token: SecretStr
+    collector_backend: Literal["opendota", "hybrid"] = "opendota"
+    stratz_token: SecretStr | None = None
+    opendota_api_key: SecretStr | None = None
     hf_token: SecretStr
     steam_api_key: SecretStr | None = None
     hf_repo_id: str = "rizeru/d2oracle-data"
@@ -34,15 +37,15 @@ class CollectorSettings(BaseSettings):
     public_discovery_interval_seconds: int = Field(default=1800, ge=60)
     steam_live_discovery_interval_seconds: int = Field(default=600, ge=60)
 
-    # Safe STRATZ rate ceilings (hard API limits: 8/s, 150/m, 1500/h, 15000/d)
+    # Safe STRATZ rate ceilings (used only when collector_backend="hybrid")
     stratz_rps_limit: int = Field(default=6, ge=1, le=8)
     stratz_rpm_limit: int = Field(default=130, ge=1, le=150)
     stratz_rph_limit: int = Field(default=1350, ge=1, le=1500)
     stratz_rpd_limit: int = Field(default=14000, ge=1, le=15000)
 
-    # Safe OpenDota rate ceilings (unauthenticated limits: 60/m, 3000/d)
-    opendota_rpm_limit: int = Field(default=50, ge=1, le=60)
-    opendota_rpd_limit: int = Field(default=2800, ge=1, le=3000)
+    # Safe OpenDota rate ceilings (free tier: 60/m, 3000/d; higher with OPENDOTA_API_KEY)
+    opendota_rpm_limit: int = Field(default=50, ge=1, le=1200)
+    opendota_rpd_limit: int = Field(default=2850, ge=1, le=1_000_000)
 
     # Safe Steam Web API rate ceilings (100,000/day hard limit)
     steam_rps_limit: int = Field(default=5, ge=1, le=20)
@@ -50,7 +53,7 @@ class CollectorSettings(BaseSettings):
     steam_rpd_limit: int = Field(default=90000, ge=1, le=100000)
     steam_match_concurrency: int = Field(default=4, ge=1, le=10)
 
-    # Discovery lag windows so STRATZ has time to parse matches
+    # Discovery lag windows so OpenDota has time to parse matches
     public_match_min_delay_seconds: int = Field(default=3600, ge=0)
     public_match_max_delay_seconds: int = Field(default=10800, ge=60)
     pro_match_min_delay_seconds: int = Field(default=1800, ge=0)
@@ -66,12 +69,27 @@ class CollectorSettings(BaseSettings):
 
     log_level: str = "INFO"
 
-    @field_validator("steam_api_key", mode="before")
+    @field_validator("steam_api_key", "stratz_token", "opendota_api_key", mode="before")
     @classmethod
-    def normalize_blank_steam_key(cls, v: object) -> object:
+    def normalize_blank_secret(cls, v: object) -> object:
         if isinstance(v, str) and not v.strip():
             return None
         return v
+
+    @model_validator(mode="after")
+    def validate_backend_and_limits(self) -> CollectorSettings:
+        if self.collector_backend == "hybrid" and self.stratz_token is None:
+            raise ValueError("STRATZ_TOKEN is required when COLLECTOR_BACKEND=hybrid")
+        if self.opendota_api_key is None:
+            if self.opendota_rpm_limit > 60:
+                raise ValueError(
+                    "OPENDOTA_RPM_LIMIT cannot exceed 60 without an official OPENDOTA_API_KEY"
+                )
+            if self.opendota_rpd_limit > 3000:
+                raise ValueError(
+                    "OPENDOTA_RPD_LIMIT cannot exceed 3000 without an official OPENDOTA_API_KEY"
+                )
+        return self
 
     @field_validator("target_game_version")
     @classmethod

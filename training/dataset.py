@@ -79,6 +79,7 @@ TRAINING_PARQUET_COLUMNS: tuple[str, ...] = (
     "tower_damage",
     "hero_healing",
     "hero_damage_received",
+    "final_items",
     "key_item_ids",
     "key_item_times",
     "ability_learn_ids",
@@ -172,6 +173,14 @@ class VocabIndex:
         }
         self.item_aliases: dict[int, int] = {
             int(k): int(v) for k, v in (items_sec.get("aliases") or {}).items()
+        }
+        items_by_id = items_sec.get("by_id") or {}
+        self.non_purchasable_final_item_ids: set[int] = {
+            int(iid_str)
+            for iid_str, meta in items_by_id.items()
+            if isinstance(meta, dict)
+            and str(meta.get("short_name") or "")
+            in {"aghanims_shard", "rapier", "gem", "moon_shard"}
         }
 
         abilities_by_id = vocab["abilities"]["by_id"]
@@ -617,11 +626,13 @@ def _encode_match_row_into_arrays(
     hero_ids_row = row["hero_ids"]
     is_rad_row = row["is_radiant"]
     pos_row = row["positions"]
+    final_items_row = row.get("final_items")
     key_item_ids_row = row["key_item_ids"]
     key_item_times_row = row["key_item_times"]
     ab_ids_row = row["ability_learn_ids"]
     ab_lvls_row = row["ability_learn_levels"]
     ab_istal_row = row["ability_learn_is_talent"]
+    non_purch_finals = v.non_purchasable_final_item_ids
 
     for p_i in range(10):
         hid = int(hero_ids_row[p_i])
@@ -632,31 +643,57 @@ def _encode_match_row_into_arrays(
         pos_idx[idx, p_i] = 0 if pos_val < 0 else (4 if pos_val > 4 else pos_val)
 
         # Item build sequence (<BOS>, i_1, ..., i_k) -> (i_1, ..., i_k, <EOS>)
+        # Mask item loss for this slot if Steam final_items holds a purchasable key item missing
+        # from key_item_ids (historical STRATZ parser omissions on 7.42+ items and Bex).
         item_input_ids[idx, p_i, 0] = BOS_ITEM_ID
-        step = 0
-        for raw_iid, t_sec in zip(
-            key_item_ids_row[p_i], key_item_times_row[p_i], strict=True
-        ):
-            raw_i = int(raw_iid)
-            canon_i = item_aliases_get(raw_i, raw_i)
-            item_tok = item_id_to_idx_get(canon_i)
-            if item_tok is None:
-                continue
-            minute = float(t_sec) / 60.0
-            if minute < 0.0:
-                minute = 0.0
-            elif minute > 180.0:
-                minute = 180.0
-            item_target_ids[idx, p_i, step] = item_tok
-            item_target_minutes[idx, p_i, step] = minute
-            item_time_mask[idx, p_i, step] = 1.0
-            step += 1
+        slot_key_ids = key_item_ids_row[p_i]
+        slot_key_times = key_item_times_row[p_i]
+        item_timeline_incomplete = False
+        if final_items_row is not None:
+            slot_finals = final_items_row[p_i]
+            if slot_finals:
+                bought_canon: set[int] = set()
+                for raw_iid in slot_key_ids:
+                    ri = int(raw_iid)
+                    ci = item_aliases_get(ri, ri)
+                    if item_id_to_idx_get(ci) is not None:
+                        bought_canon.add(ci)
+                for raw_fid in slot_finals[:6]:
+                    rf = int(raw_fid)
+                    if rf <= 0:
+                        continue
+                    cf = item_aliases_get(rf, rf)
+                    if (
+                        item_id_to_idx_get(cf) is not None
+                        and cf not in non_purch_finals
+                        and cf not in bought_canon
+                    ):
+                        item_timeline_incomplete = True
+                        break
+
+        if not item_timeline_incomplete:
+            step = 0
+            for raw_iid, t_sec in zip(slot_key_ids, slot_key_times, strict=True):
+                raw_i = int(raw_iid)
+                canon_i = item_aliases_get(raw_i, raw_i)
+                item_tok = item_id_to_idx_get(canon_i)
+                if item_tok is None:
+                    continue
+                minute = float(t_sec) / 60.0
+                if minute < 0.0:
+                    minute = 0.0
+                elif minute > 180.0:
+                    minute = 180.0
+                item_target_ids[idx, p_i, step] = item_tok
+                item_target_minutes[idx, p_i, step] = minute
+                item_time_mask[idx, p_i, step] = 1.0
+                step += 1
+                if step < T:
+                    item_input_ids[idx, p_i, step] = item_tok
+                if step >= t_limit:
+                    break
             if step < T:
-                item_input_ids[idx, p_i, step] = item_tok
-            if step >= t_limit:
-                break
-        if step < T:
-            item_target_ids[idx, p_i, step] = EOS_ITEM_ID
+                item_target_ids[idx, p_i, step] = EOS_ITEM_ID
 
         # Skill order (levels 1-18) and talent choices (10/15/20/25 across all levels)
         skill_map = skill_map_lookup.get(hid)
@@ -761,9 +798,23 @@ def _encode_match_row_into_arrays(
             if mapped5 is not None:
                 lane5_targets[idx, lane_idx] = mapped5
 
+    deaths_row = row["deaths"]
+    raw_dmg_rec_row = row["hero_damage_received"]
+    stratz_untracked_hero_slots = [
+        (
+            raw_dmg_rec_row[p_i] is not None
+            and float(raw_dmg_rec_row[p_i]) == 0.0
+            and (int(deaths_row[p_i] or 0) > 0 or int(hero_ids_row[p_i]) == 150)
+        )
+        for p_i in range(10)
+    ]
+    has_stratz_untracked_hero = any(stratz_untracked_hero_slots)
+
     lead10_targets = arrays["lead10_targets"]
     lead10_mask = arrays["lead10_mask"]
     for lead_idx, col in enumerate(_LEAD_COLS):
+        if lead_idx == 1 and has_stratz_untracked_hero:
+            continue
         raw_lead = row.get(col)
         if raw_lead is not None:
             lead10_targets[idx, lead_idx] = float(raw_lead)
@@ -779,7 +830,7 @@ def _encode_match_row_into_arrays(
     raw_combat_cols = (
         row["hero_damage"],
         row["tower_damage"],
-        row["hero_damage_received"],
+        raw_dmg_rec_row,
         row["hero_healing"],
     )
     for stat_idx, col_vals in enumerate(raw_combat_cols):
@@ -789,7 +840,7 @@ def _encode_match_row_into_arrays(
         dire_ok = True
         for p_i in range(10):
             raw_v = col_vals[p_i]
-            if raw_v is None:
+            if raw_v is None or (stat_idx == 2 and stratz_untracked_hero_slots[p_i]):
                 if p_i < 5:
                     rad_ok = False
                 else:

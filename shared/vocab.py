@@ -178,6 +178,9 @@ NON_LEVELABLE_ABILITY_NAMES: frozenset[str] = frozenset(
         "hoodwink_hunters_boomerang",
         "hoodwink_sharpshooter_release",
         "ringmaster_tame_the_beasts_crack",
+        "bex_engorge",
+        "bex_tendril",
+        "bex_madness",
         "dawnbreaker_converge",
         "dawnbreaker_land",
         "primal_beast_rock_throw",
@@ -990,26 +993,27 @@ def _build_items_section(
 
 def build_vocab(
     game_version: dict[str, Any],
-    stratz_constants: dict[str, Any],
+    stratz_constants: dict[str, Any] | None,
     dotaconstants: dict[str, dict[str, Any]],
     *,
     valve_datafeed: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build patch-specific vocab.json combining Valve datafeed, STRATZ, and dotaconstants."""
+    """Build patch-specific vocab.json combining Valve datafeed, optional STRATZ, and dotaconstants."""
+    stratz_c = stratz_constants or {}
     ability_meta, ability_name_to_id = _build_ability_lookup(
-        stratz_constants.get("abilities") or [],
+        stratz_c.get("abilities") or [],
         dotaconstants,
         valve_datafeed=valve_datafeed,
     )
     heroes_section, referenced_ability_ids = _build_heroes_section(
-        stratz_constants.get("heroes") or [],
+        stratz_c.get("heroes") or [],
         dotaconstants,
         ability_meta,
         ability_name_to_id,
         valve_datafeed=valve_datafeed,
     )
     items_section = _build_items_section(
-        stratz_constants.get("items") or [],
+        stratz_c.get("items") or [],
         dotaconstants,
         valve_datafeed=valve_datafeed,
     )

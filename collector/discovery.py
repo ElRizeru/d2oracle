@@ -43,7 +43,7 @@ class DiscoveryEngine:
         self,
         *,
         db: CollectorDB,
-        stratz: StratzClient,
+        stratz: StratzClient | None = None,
         opendota: OpenDotaClient,
         steam: SteamClient | None = None,
         public_min_delay_seconds: int = 3600,
@@ -490,6 +490,8 @@ class DiscoveryEngine:
         stratz_gv_ids: Sequence[int] | None = None,
     ) -> int:
         """Run one 10-player aliased STRATZ BFS batch for the full patch duration."""
+        if self.stratz is None:
+            return 0
         batch = self.db.pop_players_for_bfs(
             limit=self.bfs_batch_size,
             cooldown_seconds=self.bfs_cooldown_seconds,
@@ -593,7 +595,11 @@ class DiscoveryEngine:
             return 0
 
         now_ts = int(self._wall_clock())
-        min_delay = max(self.public_min_delay_seconds, STEAM_HISTORY_MIN_DELAY_SECONDS)
+        min_delay = (
+            min(self.public_min_delay_seconds, 2400)
+            if self.stratz is None
+            else max(self.public_min_delay_seconds, STEAM_HISTORY_MIN_DELAY_SECONDS)
+        )
         # Steam heavily rate-limits concurrent GetMatchHistory bursts (HTTP 429); serialize gently.
         sem = asyncio.Semaphore(1)
 
@@ -606,6 +612,7 @@ class DiscoveryEngine:
 
         to_enqueue: list[tuple[int, str]] = []
         fetched_updates: list[tuple[int, int | None]] = []
+        empty_demote_ids: list[int] = []
 
         raw_results = await asyncio.gather(
             *(_fetch_one(sid) for sid in target_players),
@@ -622,6 +629,8 @@ class DiscoveryEngine:
                 logger.warning("Steam GetMatchHistory fallback failed for player: %s", res)
                 continue
             sid, matches = res
+            if not matches:
+                empty_demote_ids.append(sid)
             max_id = watermarks.get(sid)
             for m in matches:
                 raw_mid = m.get("match_id")
@@ -642,7 +651,9 @@ class DiscoveryEngine:
             fetched_updates.append((sid, max_id))
 
         if mark_fetched and fetched_updates:
-            self.db.mark_players_fetched_batch(fetched_updates)
+            self.db.mark_players_fetched_batch(
+                fetched_updates, empty_demote_ids=empty_demote_ids
+            )
 
         inserted = self.db.enqueue_matches(to_enqueue)
         if to_enqueue:
@@ -656,6 +667,8 @@ class DiscoveryEngine:
 
     async def discover_leaderboard_tail(self) -> int:
         """Seed fallback Immortal players from the lower tail of regional leaderboards."""
+        if self.stratz is None:
+            return 0
         raw = self.db.get_meta("leaderboard_cursors")
         state: dict[str, Any] = json.loads(raw) if raw else {
             "div_idx": 0,

@@ -19,7 +19,11 @@ from collector.db import CollectorDB
 from collector.parquet_writer import write_parquet_shard
 from shared.constants import PARQUET_SCHEMA_VERSION, VOCAB_SCHEMA_VERSION
 from shared.dotaconstants import fetch_dotaconstants
-from shared.valve_datafeed import fetch_valve_constants, fetch_valve_patchnotes_list
+from shared.valve_datafeed import (
+    fetch_valve_constants,
+    fetch_valve_hero_list,
+    fetch_valve_patchnotes_list,
+)
 from shared.vocab import build_vocab
 
 logger = logging.getLogger(__name__)
@@ -50,7 +54,7 @@ class PatchManager:
         *,
         target_game_version: str,
         db: CollectorDB,
-        stratz: StratzClient,
+        stratz: StratzClient | None = None,
         hf_storage: HFDatasetStorage,
         http_client: httpx.AsyncClient,
         constants_cache_dir: Path,
@@ -193,6 +197,73 @@ class PatchManager:
 
         return stratz_target, stratz_id, (stratz_id,), 0, None, False
 
+    def _resolve_valve_only_patch(
+        self,
+        valve_patches: list[dict[str, Any]],
+        prev_active: dict[str, Any] | None,
+        hf_latest: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any], int, tuple[int, ...], int, int | None, bool]:
+        """Resolve active patch strictly from Valve patchnoteslist without STRATZ."""
+        clean_valve = sorted(
+            (
+                p
+                for p in valve_patches
+                if isinstance(p, dict)
+                and p.get("patch_number")
+                and p.get("patch_timestamp") is not None
+            ),
+            key=lambda p: int(p["patch_timestamp"]),
+        )
+        if not clean_valve:
+            raise RuntimeError("Valve datafeed returned no valid patches")
+
+        latest = clean_valve[-1]
+        latest_name = str(latest["patch_number"]).strip()
+        latest_ts = int(latest["patch_timestamp"])
+
+        anchor_id: int | None = None
+        anchor_name: str | None = None
+        if prev_active is not None and prev_active.get("id") is not None:
+            anchor_id = int(prev_active["id"])
+            anchor_name = str(prev_active.get("name") or "").strip()
+        elif isinstance(hf_latest, dict) and hf_latest.get("game_version_id") is not None:
+            anchor_id = int(hf_latest["game_version_id"])
+            anchor_name = str(hf_latest.get("game_version_name") or "").strip()
+
+        if self.target_game_version != "auto":
+            target_id = int(self.target_game_version)
+            target_name = (
+                anchor_name
+                if anchor_id is not None and anchor_id == target_id and anchor_name
+                else latest_name
+            )
+            target = {"id": target_id, "name": target_name, "asOfDateTime": latest_ts}
+            return target, target_id, (target_id,), 0, None, False
+
+        if anchor_id is not None and anchor_name:
+            if anchor_name.lower() == latest_name.lower():
+                gv_id = anchor_id
+            else:
+                matched_idx = next(
+                    (
+                        i
+                        for i, p in enumerate(clean_valve)
+                        if str(p["patch_number"]).strip().lower() == anchor_name.lower()
+                    ),
+                    None,
+                )
+                offset = max(1, len(clean_valve) - 1 - matched_idx) if matched_idx is not None else 1
+                gv_id = anchor_id + offset
+        else:
+            gv_id = len(clean_valve)
+
+        target = {
+            "id": gv_id,
+            "name": latest_name,
+            "asOfDateTime": latest_ts,
+        }
+        return target, gv_id, (gv_id,), 0, None, False
+
     def _vocab_cache_path(self, gv_id: int) -> Path:
         return self.constants_cache_dir / f"vocab_{int(gv_id)}.json"
 
@@ -313,7 +384,9 @@ class PatchManager:
         gv_name = str(target["name"])
         query_gv_id = int(stratz_constants_gv_id if stratz_constants_gv_id is not None else gv_id)
 
-        stratz_consts = await self.stratz.get_constants(query_gv_id)
+        stratz_consts: dict[str, Any] = {}
+        if self.stratz is not None:
+            stratz_consts = await self.stratz.get_constants(query_gv_id)
 
         valve_consts: dict[str, Any] | None = None
         if self.use_valve_datafeed:
@@ -324,6 +397,8 @@ class PatchManager:
                     cache_dir=self.constants_cache_dir,
                 )
             except Exception as exc:
+                if self.stratz is None:
+                    raise
                 logger.warning(
                     "Failed to fetch Valve datafeed constants (%s); continuing with STRATZ + dotaconstants",
                     exc,
@@ -337,7 +412,7 @@ class PatchManager:
             if valve_consts is None:
                 raise
             logger.warning(
-                "Failed to fetch odota/dotaconstants (%s); continuing with Valve datafeed + STRATZ",
+                "Failed to fetch odota/dotaconstants (%s); continuing with Valve datafeed",
                 exc,
             )
             odota_consts = {}
@@ -356,30 +431,48 @@ class PatchManager:
     async def sync_patch(
         self, *, force: bool = False, skip_hf_upload: bool = False
     ) -> ActivePatchContext:
-        """Check STRATZ gameVersions + Valve patchnoteslist and handle setup or live switch."""
+        """Check Valve patchnoteslist (+ optional STRATZ gameVersions) and handle setup or live switch."""
         self._last_checked_at = time.monotonic()
-        versions = await self.stratz.get_game_versions()
+        versions: list[dict[str, Any]] = []
+        if self.stratz is not None:
+            versions = await self.stratz.get_game_versions()
+
         valve_patches: list[dict[str, Any]] = []
-        if self.use_valve_datafeed:
+        if self.use_valve_datafeed or self.stratz is None:
             try:
                 valve_patches = await fetch_valve_patchnotes_list(
                     self.http_client, cache_dir=self.constants_cache_dir
                 )
             except Exception as exc:
+                if self.stratz is None:
+                    raise
                 logger.warning(
                     "Failed to fetch Valve patchnoteslist (%s); using STRATZ gameVersions",
                     exc,
                 )
 
         prev = self.db.get_active_patch()
-        (
-            target,
-            stratz_consts_gv_id,
-            stratz_gv_ids,
-            min_start_datetime,
-            max_start_datetime,
-            valve_ahead,
-        ) = self._resolve_target_patch(versions, valve_patches, prev)
+        hf_latest: dict[str, Any] | None = None
+        if self.stratz is None:
+            if not skip_hf_upload and prev is None:
+                hf_latest = await self.hf_storage.read_latest_manifest()
+            (
+                target,
+                stratz_consts_gv_id,
+                stratz_gv_ids,
+                min_start_datetime,
+                max_start_datetime,
+                valve_ahead,
+            ) = self._resolve_valve_only_patch(valve_patches, prev, hf_latest)
+        else:
+            (
+                target,
+                stratz_consts_gv_id,
+                stratz_gv_ids,
+                min_start_datetime,
+                max_start_datetime,
+                valve_ahead,
+            ) = self._resolve_target_patch(versions, valve_patches, prev)
 
         new_id = int(target["id"])
         new_name = str(target["name"])
@@ -419,7 +512,6 @@ class PatchManager:
                 new_name,
                 new_id,
             )
-            # 1. Flush remainder of old patch buffer to HF in bounded shards under data/gv_<old_id>_<old_name>/
             if not skip_hf_upload:
                 await self._flush_all_buffered_for_patch(
                     gv_id=old_id,
@@ -427,7 +519,6 @@ class PatchManager:
                     as_of_datetime=old_as_of,
                     is_active_patch=False,
                 )
-                # Also flush any unexpected older patch IDs lingering in buffer
                 for stray_gv in self.db.buffered_game_versions():
                     if stray_gv != new_id:
                         stray_meta = next(
@@ -440,13 +531,32 @@ class PatchManager:
                             as_of_datetime=int(stray_meta.get("asOfDateTime") or 0),
                             is_active_patch=False,
                         )
-            # 3. Reset match_queue and players_queue cursors for the new patch
             self.db.reset_for_new_patch()
 
         vocab_path = self._vocab_cache_path(new_id)
         local_vocab = self._load_valid_local_vocab(vocab_path, new_id, expected_name=new_name)
 
-        hf_latest: dict[str, Any] | None = None
+        # Detect mid-patch hero releases (e.g., new hero released without bumping patch name)
+        catalog_drift = False
+        if local_vocab is not None and self.use_valve_datafeed:
+            try:
+                valve_heroes = await fetch_valve_hero_list(
+                    self.http_client, cache_dir=self.constants_cache_dir
+                )
+                valve_hero_ids = {int(h["id"]) for h in valve_heroes if h.get("id") is not None}
+                local_hero_ids = {
+                    int(k) for k in ((local_vocab.get("heroes") or {}).get("by_id") or {})
+                }
+                missing_heroes = sorted(valve_hero_ids - local_hero_ids)
+                if missing_heroes:
+                    logger.warning(
+                        "Detected mid-patch hero release in Valve datafeed (new hero IDs=%s); rebuilding vocab.json",
+                        missing_heroes,
+                    )
+                    catalog_drift = True
+            except Exception as exc:
+                logger.warning("Valve herolist drift check failed (%s); keeping cached vocab", exc)
+
         hf_needs_update = False
         if not skip_hf_upload and (
             force
@@ -454,10 +564,12 @@ class PatchManager:
             or switched
             or same_name_id_mismatch
             or valve_ahead_resolved
+            or catalog_drift
             or local_vocab is None
             or self.current is None
         ):
-            hf_latest = await self.hf_storage.read_latest_manifest()
+            if hf_latest is None:
+                hf_latest = await self.hf_storage.read_latest_manifest()
             expected_vocab_path = f"{patch_data_prefix(new_id, new_name)}/vocab.json"
             hf_needs_update = self._hf_manifest_needs_update(
                 hf_latest, gv_id=new_id, expected_vocab_path=expected_vocab_path
@@ -469,6 +581,7 @@ class PatchManager:
             or switched
             or same_name_id_mismatch
             or valve_ahead_resolved
+            or catalog_drift
             or local_vocab is None
         )
         needs_vocab_sync = must_rebuild_vocab or hf_needs_update

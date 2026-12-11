@@ -164,6 +164,17 @@ async def _fetch_hero_list(
         raise
 
 
+async def fetch_valve_hero_list(
+    client: httpx.AsyncClient,
+    *,
+    cache_dir: Path | None = None,
+    base_url: str = DOTA2_DATAFEED_BASE_URL,
+) -> list[dict[str, Any]]:
+    """Fetch official Dota 2 hero list (lightweight single-request catalog check)."""
+    cache_subdir = cache_dir / "valve_datafeed" if cache_dir is not None else None
+    return await _fetch_hero_list(client, cache_subdir, base_url)
+
+
 async def _fetch_all_herodata(
     client: httpx.AsyncClient,
     hero_list: list[dict[str, Any]],

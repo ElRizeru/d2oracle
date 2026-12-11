@@ -125,5 +125,6 @@ export const HERO_ROLE_PRIORS: Readonly<Record<number, readonly [number, number,
   137: [5, 431, 554, 8, 3],
   138: [699, 91, 17, 153, 39],
   145: [778, 191, 26, 4, 1],
+  150: [0, 218, 3, 483, 296],
   155: [3, 69, 654, 129, 146],
 };

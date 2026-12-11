@@ -24,18 +24,25 @@ class OpenDotaTransientError(RuntimeError):
 
 
 class OpenDotaClient:
-    """Async client for OpenDota REST API endpoints used in match discovery."""
+    """Async client for OpenDota REST API endpoints used in match discovery and ingestion."""
 
     def __init__(
         self,
         rate_limiter: MultiWindowRateLimiter,
         http_client: httpx.AsyncClient | None = None,
         base_url: str = OPENDOTA_API_URL,
+        api_key: str | None = None,
     ) -> None:
         self.rate_limiter = rate_limiter
         self.base_url = base_url.rstrip("/")
+        self._api_key = api_key.strip() if api_key and api_key.strip() else None
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=25.0)
+
+    def _redact(self, text: str) -> str:
+        if self._api_key and self._api_key in text:
+            return text.replace(self._api_key, "[REDACTED]")
+        return text
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -43,6 +50,9 @@ class OpenDotaClient:
 
     async def _get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
         url = f"{self.base_url}/{path.lstrip('/')}"
+        req_params: dict[str, Any] = dict(params or {})
+        if self._api_key is not None:
+            req_params["api_key"] = self._api_key
         async for attempt in AsyncRetrying(
             retry=retry_if_exception_type(
                 (OpenDotaTransientError, httpx.TransportError, httpx.TimeoutException)
@@ -53,7 +63,14 @@ class OpenDotaClient:
         ):
             with attempt:
                 await self.rate_limiter.acquire()
-                resp = await self._client.get(url, params=params, timeout=25.0)
+                try:
+                    resp = await self._client.get(
+                        url, params=req_params or None, timeout=25.0
+                    )
+                except httpx.HTTPError as exc:
+                    raise OpenDotaTransientError(
+                        self._redact(f"OpenDota request error on {path}: {exc}")
+                    ) from None
                 await self.rate_limiter.update_from_headers(resp.headers)
 
                 if resp.status_code == 429:
@@ -64,7 +81,14 @@ class OpenDotaClient:
                     raise OpenDotaTransientError(f"OpenDota HTTP {resp.status_code}")
                 if resp.status_code == 404:
                     return None
-                resp.raise_for_status()
+                if resp.status_code in (401, 403):
+                    raise httpx.HTTPStatusError(
+                        f"OpenDota HTTP {resp.status_code} on {path}",
+                        request=resp.request,
+                        response=resp,
+                    )
+                if resp.status_code >= 400:
+                    raise OpenDotaTransientError(f"OpenDota HTTP {resp.status_code} on {path}")
                 try:
                     return resp.json()
                 except ValueError as exc:
