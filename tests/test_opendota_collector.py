@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
@@ -24,11 +23,6 @@ from collector.validator import (
 )
 from shared.constants import PARQUET_SCHEMA_VERSION, VOCAB_SCHEMA_VERSION
 from shared.vocab import build_vocab
-from training.dataset import (
-    PAD_ITEM_ID,
-    DotaDraftDataset,
-    VocabIndex,
-)
 
 
 def _sample_vocab_with_bex_and_742_items() -> dict[str, Any]:
@@ -461,44 +455,3 @@ async def test_collector_runner_pure_opendota_mode(tmp_path: Path) -> None:
     assert summary.rejected == 0
     assert db.count_buffered_matches(192) == 1
     db.close()
-
-
-def test_training_dataset_masks_incomplete_stratz_items_and_broken_bex() -> None:
-    vocab = _sample_vocab_with_bex_and_742_items()
-    v_idx = VocabIndex(vocab)
-    res = validate_and_transform_opendota_match(
-        _make_opendota_match(),
-        active_gv_id=192,
-        active_gv_name="7.42a",
-        source="bfs",
-        vocab=vocab,
-    )
-    assert res.valid and res.record is not None
-    row = json.loads(json.dumps(res.record))
-
-    # Simulate historical STRATZ dropping Sabatons (1953) on slot 0 while keeping Shard (609) on slot 4
-    row["key_item_ids"][0] = [50]
-    row["key_item_times"][0] = [420]
-    row["final_items"][4] = [102, 609, 0, 0, 0, 0, 0]  # 609 Aghanim's Shard (non-purchasable Tormentor)
-    # Simulate historical STRATZ Bex (slot 3) with hero_damage_received == 0
-    row["hero_damage_received"][3] = 0
-
-    ds = DotaDraftDataset([row], v_idx, max_item_len=8)
-    sample = ds[0]
-
-    # Slot 0: missing 1953 -> entire item target masked to PAD and item_time_mask == 0
-    assert (sample["item_target_ids"][0] == PAD_ITEM_ID).all()
-    assert float(sample["item_time_mask"][0].sum()) == 0.0
-
-    # Slot 1: Bloodslinger (1942) present in both final_items & key_item_ids -> unmasked!
-    assert int(sample["item_target_ids"][1, 0]) != PAD_ITEM_ID
-    assert float(sample["item_time_mask"][1].sum()) == 2.0
-
-    # Slot 4: Tormentor Shard (609) missing from key_item_ids does NOT mask slot 4!
-    assert int(sample["item_target_ids"][4, 0]) != PAD_ITEM_ID
-
-    # Slot 3 (broken STRATZ Bex dmg_rec==0): dmg_taken rate masked, Radiant dmg_taken share masked, xp_lead_10m masked
-    assert float(sample["combat_rate_mask"][3, 2]) == 0.0
-    assert float(sample["combat_share_mask"][0, 2]) == 0.0
-    assert float(sample["lead10_mask"][0]) == 1.0  # gold_lead_10m still intact
-    assert float(sample["lead10_mask"][1]) == 0.0  # xp_lead_10m masked due to broken STRATZ Bex

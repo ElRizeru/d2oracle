@@ -2781,3 +2781,41 @@ def test_recency_weights_eos_by_pos_int8_quantization_and_snapshot_utc(
         manifest={"game_version_id": 190},
     )
     assert fallback_meta["dataset_snapshot_utc"] == "2026-11-15T00:00:00+00:00"
+
+
+def test_training_dataset_masks_incomplete_stratz_items_and_broken_bex() -> None:
+    from collector.validator import validate_and_transform_opendota_match
+    from tests.test_opendota_collector import (
+        _make_opendota_match,
+        _sample_vocab_with_bex_and_742_items,
+    )
+
+    vocab = _sample_vocab_with_bex_and_742_items()
+    v_idx = VocabIndex(vocab)
+    res = validate_and_transform_opendota_match(
+        _make_opendota_match(),
+        active_gv_id=192,
+        active_gv_name="7.42a",
+        source="bfs",
+        vocab=vocab,
+    )
+    assert res.valid and res.record is not None
+    row = json.loads(json.dumps(res.record))
+
+    row["key_item_ids"][0] = [50]
+    row["key_item_times"][0] = [420]
+    row["final_items"][4] = [102, 609, 0, 0, 0, 0, 0]
+    row["hero_damage_received"][3] = 0
+
+    ds = DotaDraftDataset([row], v_idx, max_item_len=8)
+    sample = ds[0]
+
+    assert (sample["item_target_ids"][0] == PAD_ITEM_ID).all()
+    assert float(sample["item_time_mask"][0].sum()) == 0.0
+    assert int(sample["item_target_ids"][1, 0]) != PAD_ITEM_ID
+    assert float(sample["item_time_mask"][1].sum()) == 2.0
+    assert int(sample["item_target_ids"][4, 0]) != PAD_ITEM_ID
+    assert float(sample["combat_rate_mask"][3, 2]) == 0.0
+    assert float(sample["combat_share_mask"][0, 2]) == 0.0
+    assert float(sample["lead10_mask"][0]) == 1.0
+    assert float(sample["lead10_mask"][1]) == 0.0
