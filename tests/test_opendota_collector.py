@@ -728,8 +728,55 @@ async def test_shard_repairer_partial_stratz_and_zero_od_budget(tmp_path: Path) 
     assert res2.repaired_via_stratz == 1
     assert res2.shards_uploaded == 1
     assert shard_repo_path not in db2.get_repaired_shards()
+
+    # Stopped-on-quota or max_shards=1 must not keep downloading older shards.
+    shard_file_older, shard_meta_older = write_parquet_shard([r1], tmp_path / "remote_hf_2")
+    older_repo_path = f"data/gv_192_7.42a/older_{shard_file_older.name}"
+
+    class _NoFixStratz:
+        def __init__(self) -> None:
+            self.rate_limiter = build_stratz_rate_limiter()
+
+        async def get_matches_batch(self, match_ids: list[int]) -> Any:
+            return SimpleNamespace(matches={mid: None for mid in match_ids}, failed_ids=set())
+
+    class _TwoShardHF(_RepairHF):
+        def __init__(self) -> None:
+            super().__init__()
+            self.downloaded: list[str] = []
+            self.manifest = {
+                **self.manifest,
+                "shards": [
+                    {**shard_meta_older, "path": older_repo_path},
+                    {**shard_meta, "path": shard_repo_path},
+                ],
+            }
+
+        async def download_file(self, path_in_repo: str, local_dir: Path) -> Path:
+            self.downloaded.append(path_in_repo)
+            return shard_file if path_in_repo == shard_repo_path else shard_file_older
+
+    db3 = CollectorDB(tmp_path / "quota_stop.sqlite3")
+    hf3 = _TwoShardHF()
+    od_rl_low = build_opendota_rate_limiter(rpm=50, rpd=10)
+    od_rl_low.buckets["day"].utc_day_count = 10
+    async with httpx.AsyncClient() as http_client:
+        od_low = OpenDotaClient(rate_limiter=od_rl_low, http_client=http_client)
+        repairer3 = ShardRepairer(
+            db=db3,
+            hf_storage=hf3,  # type: ignore[arg-type]
+            opendota=od_low,
+            stratz=_NoFixStratz(),  # type: ignore[arg-type]
+        )
+        res3 = await repairer3.repair_step(
+            ctx, max_opendota_calls=10, max_shards=2, min_opendota_day_reserve=500
+        )
+    assert res3.shards_scanned == 1
+    assert res3.matches_checked == 1
+    assert hf3.downloaded == [shard_repo_path]
     db.close()
     db2.close()
+    db3.close()
 
 
 @pytest.mark.asyncio

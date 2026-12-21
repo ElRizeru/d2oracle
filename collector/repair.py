@@ -319,10 +319,16 @@ class ShardRepairer:
         repaired_shards = self.db.get_repaired_shards()
         valid_ids, aliases, non_purch, short_to_canon = _build_vocab_repair_tables(ctx.vocab)
         od_budget = max(0, int(max_opendota_calls))
+        shards_attempted = 0
+        stopped_early_on_quota = False
 
         # Process newest shards first so recent meta & Bex shards are fixed first.
         for shard_entry in reversed(shards):
-            if res.shards_uploaded >= max_shards:
+            if (
+                res.shards_uploaded >= max_shards
+                or shards_attempted >= max_shards
+                or stopped_early_on_quota
+            ):
                 break
             path_in_repo = str(shard_entry.get("path") or "")
             if not path_in_repo or path_in_repo in repaired_shards:
@@ -371,6 +377,7 @@ class ShardRepairer:
                     logger.info("Shard %s has no remaining unattempted defects; marked clean", path_in_repo)
                     continue
 
+                shards_attempted += 1
                 slice_cap = od_budget if has_od else STRATZ_REPAIR_BATCH_SIZE * 3
                 target_indices = pending_indices[:slice_cap]
                 remaining_after_slice = len(pending_indices) - len(target_indices)
@@ -511,13 +518,15 @@ class ShardRepairer:
                     self.db.mark_shard_repaired(path_in_repo)
 
                 logger.info(
-                    "Repair slice on %s: checked=%d stratz_fixed=%d od_fixed=%d unrecoverable=%d uploaded=%s",
+                    "Repair slice on %s: checked=%d processed=%d stratz_fixed=%d od_fixed=%d unrecoverable=%d uploaded=%s stopped_on_quota=%s",
                     path_in_repo,
+                    len(checked_row_indices),
                     len(processed_records),
                     shard_stratz_fixed,
                     shard_od_fixed,
                     shard_unrecoverable,
                     bool(repaired_row_indices),
+                    stopped_early_on_quota,
                 )
                 del rows
                 gc.collect()

@@ -910,6 +910,10 @@ class CollectorRunner:
             and (now - self._last_repair_at) < REPAIR_BACKGROUND_INTERVAL_SECONDS
         ):
             return
+        if not self.opendota.rate_limiter.has_spare_capacity(
+            min_day_remaining=min_opendota_day_reserve, min_minute_remaining=8
+        ):
+            return
         self._last_repair_at = now
         try:
             await self._repairer.repair_step(
