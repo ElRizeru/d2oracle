@@ -22,11 +22,10 @@ import {
 } from "../data/liveMatches";
 import type { RecentDraftEntry } from "../data/recentDrafts";
 import type { DraftSlot, HeroMeta } from "../types/oracle";
+import { copyTextToClipboard } from "../utils/clipboard";
 import { AttributeIcon, FactionEmblem, RoleIcon } from "./DotaIcons";
 import { HeroPortraitImg } from "./HeroPortraitImg";
 import { TeamLogoImg } from "./TeamLogoImg";
-
-export { ROLE_NAMES };
 
 const DND_SLOT_MIME = "application/x-d2oracle-slot";
 
@@ -123,30 +122,7 @@ export function DraftWorkspace({
   const handleCopyDraftLink = async () => {
     if (typeof window === "undefined") return;
     const shareUrl = `${window.location.origin}${window.location.pathname}${draftQuery}`;
-    let copied = false;
-    if (navigator.clipboard?.writeText) {
-      try {
-        await navigator.clipboard.writeText(shareUrl);
-        copied = true;
-      } catch {
-        copied = false;
-      }
-    }
-    if (!copied) {
-      try {
-        const ta = document.createElement("textarea");
-        ta.value = shareUrl;
-        ta.setAttribute("readonly", "");
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        ta.select();
-        copied = document.execCommand("copy");
-        document.body.removeChild(ta);
-      } catch {
-        copied = false;
-      }
-    }
+    const copied = await copyTextToClipboard(shareUrl);
     if (copied) {
       setCopiedLink(true);
       if (copyTimerRef.current !== null) {

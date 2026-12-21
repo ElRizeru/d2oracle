@@ -46,9 +46,6 @@ import type {
 } from "./types/oracle";
 
 function getInitialModelParam(): string | null {
-  if (typeof window === "undefined") {
-    return null;
-  }
   const params = new URLSearchParams(window.location.search);
   return sanitizeModelUrlParam(params.get("model"));
 }
@@ -152,10 +149,10 @@ export function App() {
         setRecentDrafts(loadRecentDrafts(loadedMeta.vocab.heroes.by_id));
 
         if (!forceReload && slotsRef.current.every((s) => s.heroId === null)) {
-          const parsed =
-            typeof window !== "undefined"
-              ? parseDraftFromSearch(window.location.search, loadedMeta.vocab.heroes.by_id)
-              : null;
+          const parsed = parseDraftFromSearch(
+            window.location.search,
+            loadedMeta.vocab.heroes.by_id,
+          );
           if (parsed) {
             slotsRef.current = parsed.slots;
             matchPaceRef.current = parsed.matchPace;
@@ -208,10 +205,10 @@ export function App() {
   );
 
   useEffect(() => {
-    if (typeof window === "undefined" || !metadata) return;
+    if (!metadata) return;
     if (slots.every((s) => s.heroId === null)) {
       const params = new URLSearchParams(window.location.search);
-      if (params.has("r") || params.has("d") || params.has("pace") || params.has("pro")) {
+      if (params.has("r") || params.has("d") || params.has("pace")) {
         const cleanUrl = modelParam
           ? `${window.location.pathname}?model=${encodeURIComponent(modelParam)}`
           : window.location.pathname;
@@ -275,7 +272,8 @@ export function App() {
         setActiveLiveMatch((prev) =>
           prev ? (list.find((m) => m.matchId === prev.matchId) ?? prev) : null,
         );
-      } catch {
+      } catch (err) {
+        console.warn("d2oracle live feed error:", err);
         if (liveFetchSeq.current !== seq) return;
         if (!silent) {
           setLiveError("Live feed unavailable");
@@ -379,12 +377,10 @@ export function App() {
     setSlots(empty);
     setMatchPace(0);
     setPrediction(null);
-    if (typeof window !== "undefined") {
-      const cleanUrl = modelParam
-        ? `${window.location.pathname}?model=${encodeURIComponent(modelParam)}`
-        : window.location.pathname;
-      window.history.replaceState(null, "", cleanUrl);
-    }
+    const cleanUrl = modelParam
+      ? `${window.location.pathname}?model=${encodeURIComponent(modelParam)}`
+      : window.location.pathname;
+    window.history.replaceState(null, "", cleanUrl);
   }, [modelParam]);
 
   const handleWordmarkClick = (e: MouseEvent<HTMLAnchorElement>) => {
@@ -395,9 +391,7 @@ export function App() {
     if (filledCount > 0 || matchPace !== 0) {
       handleClearAll();
     }
-    if (typeof window !== "undefined") {
-      window.scrollTo({ top: 0, behavior: "smooth" });
-    }
+    window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
   const handleChangeMatchPace = (nextPace: MatchPaceOption) => {
@@ -616,4 +610,3 @@ export function App() {
     </div>
   );
 }
-export default App;

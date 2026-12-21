@@ -1,6 +1,6 @@
 import type { PredictedItem } from "../types/oracle";
 
-export const BOOT_ITEM_SHORT_NAMES: ReadonlySet<string> = new Set([
+const BOOT_ITEM_SHORT_NAMES: ReadonlySet<string> = new Set([
   "boots",
   "phase_boots",
   "power_treads",

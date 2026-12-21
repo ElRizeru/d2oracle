@@ -454,7 +454,7 @@ class PatchManager:
         prev = self.db.get_active_patch()
         hf_latest: dict[str, Any] | None = None
         if self.stratz is None:
-            if not skip_hf_upload and prev is None:
+            if prev is None:
                 hf_latest = await self.hf_storage.read_latest_manifest()
             (
                 target,

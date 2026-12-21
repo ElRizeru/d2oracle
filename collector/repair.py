@@ -8,6 +8,7 @@ import gc
 import logging
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,7 @@ from collector.clients.stratz import (
 )
 from collector.config import CollectorSettings
 from collector.db import CollectorDB
-from collector.parquet_writer import write_parquet_shard
+from collector.parquet_writer import DEFAULT_PARQUET_CHUNK_SIZE, write_parquet_shard
 from collector.patch_manager import ActivePatchContext, PatchManager
 from collector.rate_limit import (
     QuotaExhaustedError,
@@ -38,18 +39,19 @@ from collector.validator import (
     _extract_hero_damage_received,
     _extract_lead_at_10m,
     _extract_opendota_hero_damage_received,
+    _extract_opendota_purchase_events,
     _extract_player_timelines,
     _od_series_at_10m,
 )
-from shared.constants import MISSING_STAT_SENTINEL
+from shared.constants import (
+    BEX_HERO_ID,
+    MISSING_STAT_SENTINEL,
+    NON_PURCHASABLE_FINAL_SHORT_NAMES,
+)
 from shared.vocab import extract_key_item_purchases
 
 logger = logging.getLogger("d2oracle.repair")
 
-NON_PURCHASABLE_FINAL_SHORT_NAMES: frozenset[str] = frozenset(
-    {"aghanims_shard", "rapier", "gem", "moon_shard"}
-)
-BEX_HERO_ID: int = 150
 STRATZ_REPAIR_BATCH_SIZE: int = 20
 
 
@@ -149,6 +151,63 @@ def _merge_purchase_events_into_slot(
     return True
 
 
+def _apply_match_repair_to_row(
+    row: dict[str, Any],
+    match_payload: dict[str, Any] | None,
+    vocab: dict[str, Any],
+    *,
+    is_parsed: Callable[[dict[str, Any]], bool],
+    slot_key: str,
+    hero_key: str,
+    extract_missing_purchases: Callable[[dict[str, Any], set[int]], list[dict[str, Any]]],
+    extract_damage_received: Callable[[dict[str, Any]], int],
+    extract_xp10: Callable[[dict[str, Any]], int | None],
+    missing_by_slot: dict[int, set[int]],
+    broken_bex_slots: list[int],
+) -> bool:
+    if not isinstance(match_payload, dict) or not is_parsed(match_payload):
+        return False
+    players = match_payload.get("players")
+    if not isinstance(players, list) or len(players) != 10:
+        return False
+
+    by_slot = {
+        int(p[slot_key]): p
+        for p in players
+        if isinstance(p, dict) and p.get(slot_key) is not None
+    }
+    changed = False
+    bex_fixed = False
+    player_slots = row["player_slots"]
+    hero_ids = row["hero_ids"]
+
+    for slot_idx, missing_ids in missing_by_slot.items():
+        player = by_slot.get(int(player_slots[slot_idx]))
+        if player is None or int(player.get(hero_key) or 0) != int(hero_ids[slot_idx]):
+            continue
+        extra = extract_missing_purchases(player, missing_ids)
+        if _merge_purchase_events_into_slot(row, slot_idx, extra, vocab):
+            changed = True
+
+    for slot_idx in broken_bex_slots:
+        player = by_slot.get(int(player_slots[slot_idx]))
+        if player is None or int(player.get(hero_key) or 0) != BEX_HERO_ID:
+            continue
+        dmg_rec = extract_damage_received(player)
+        if dmg_rec > 0 and dmg_rec != MISSING_STAT_SENTINEL:
+            row["hero_damage_received"][slot_idx] = dmg_rec
+            changed = True
+            bex_fixed = True
+
+    # Upstream Bex damage bug also skews the stored @10m XP lead.
+    if bex_fixed:
+        xp10 = extract_xp10(match_payload)
+        if xp10 is not None:
+            row["radiant_xp_lead_10m"] = xp10
+
+    return changed
+
+
 def apply_stratz_repair_to_row(
     row: dict[str, Any],
     stratz_match: dict[str, Any] | None,
@@ -159,29 +218,11 @@ def apply_stratz_repair_to_row(
     broken_bex_slots: list[int],
 ) -> bool:
     """Apply recovered item purchases and Bex damage/XP stats from a fresh STRATZ payload."""
-    if not isinstance(stratz_match, dict) or stratz_match.get("parsedDateTime") is None:
-        return False
-    players = stratz_match.get("players")
-    if not isinstance(players, list) or len(players) != 10:
-        return False
 
-    by_slot = {
-        int(p["playerSlot"]): p
-        for p in players
-        if isinstance(p, dict) and p.get("playerSlot") is not None
-    }
-    changed = False
-    bex_fixed = False
-    player_slots = row["player_slots"]
-    hero_ids = row["hero_ids"]
-
-    for slot_idx, missing_ids in missing_by_slot.items():
-        sp = by_slot.get(int(player_slots[slot_idx]))
-        if sp is None or int(sp.get("heroId") or 0) != int(hero_ids[slot_idx]):
-            continue
+    def _stratz_missing(sp: dict[str, Any], missing_ids: set[int]) -> list[dict[str, Any]]:
         raw_purchases, _abs, _inf, err = _extract_player_timelines(sp, require_abilities=False)
         if err is not None or not raw_purchases:
-            continue
+            return []
         extra: list[dict[str, Any]] = []
         for ev in raw_purchases:
             if not isinstance(ev, dict) or ev.get("itemId") is None:
@@ -189,25 +230,21 @@ def apply_stratz_repair_to_row(
             canon = item_aliases.get(int(ev["itemId"]), int(ev["itemId"]))
             if canon in missing_ids:
                 extra.append({"itemId": canon, "time": int(ev.get("time") or 0)})
-        if _merge_purchase_events_into_slot(row, slot_idx, extra, vocab):
-            changed = True
+        return extra
 
-    for slot_idx in broken_bex_slots:
-        sp = by_slot.get(int(player_slots[slot_idx]))
-        if sp is None or int(sp.get("heroId") or 0) != BEX_HERO_ID:
-            continue
-        dmg_rec = _extract_hero_damage_received(sp)
-        if dmg_rec > 0 and dmg_rec != MISSING_STAT_SENTINEL:
-            row["hero_damage_received"][slot_idx] = dmg_rec
-            changed = True
-            bex_fixed = True
-
-    if bex_fixed:
-        xp10 = _extract_lead_at_10m(stratz_match.get("radiantExperienceLeads"))
-        if xp10 is not None:
-            row["radiant_xp_lead_10m"] = xp10
-
-    return changed
+    return _apply_match_repair_to_row(
+        row,
+        stratz_match,
+        vocab,
+        is_parsed=lambda m: m.get("parsedDateTime") is not None,
+        slot_key="playerSlot",
+        hero_key="heroId",
+        extract_missing_purchases=_stratz_missing,
+        extract_damage_received=_extract_hero_damage_received,
+        extract_xp10=lambda m: _extract_lead_at_10m(m.get("radiantExperienceLeads")),
+        missing_by_slot=missing_by_slot,
+        broken_bex_slots=broken_bex_slots,
+    )
 
 
 def apply_opendota_repair_to_row(
@@ -220,56 +257,23 @@ def apply_opendota_repair_to_row(
     broken_bex_slots: list[int],
 ) -> bool:
     """Apply recovered item purchases and Bex damage/XP stats from a parsed OpenDota payload."""
-    if not isinstance(od_match, dict) or od_match.get("version") is None:
-        return False
-    players = od_match.get("players")
-    if not isinstance(players, list) or len(players) != 10:
-        return False
-
-    by_slot = {
-        int(p["player_slot"]): p
-        for p in players
-        if isinstance(p, dict) and p.get("player_slot") is not None
-    }
-    changed = False
-    bex_fixed = False
-    player_slots = row["player_slots"]
-    hero_ids = row["hero_ids"]
-
-    for slot_idx, missing_ids in missing_by_slot.items():
-        op = by_slot.get(int(player_slots[slot_idx]))
-        if op is None or int(op.get("hero_id") or 0) != int(hero_ids[slot_idx]):
-            continue
-        purchase_log = op.get("purchase_log")
-        if not isinstance(purchase_log, list) or not purchase_log:
-            continue
-        extra: list[dict[str, Any]] = []
-        for ev in purchase_log:
-            if not isinstance(ev, dict):
-                continue
-            key_short = str(ev.get("key") or "").removeprefix("item_")
-            mapped_id = short_to_canon.get(key_short)
-            if mapped_id is not None and mapped_id in missing_ids:
-                extra.append({"itemId": mapped_id, "time": int(ev.get("time") or 0)})
-        if _merge_purchase_events_into_slot(row, slot_idx, extra, vocab):
-            changed = True
-
-    for slot_idx in broken_bex_slots:
-        op = by_slot.get(int(player_slots[slot_idx]))
-        if op is None or int(op.get("hero_id") or 0) != BEX_HERO_ID:
-            continue
-        dmg_rec = _extract_opendota_hero_damage_received(op)
-        if dmg_rec > 0 and dmg_rec != MISSING_STAT_SENTINEL:
-            row["hero_damage_received"][slot_idx] = dmg_rec
-            changed = True
-            bex_fixed = True
-
-    if bex_fixed:
-        xp10 = _od_series_at_10m(od_match.get("radiant_xp_adv"))
-        if xp10 is not None:
-            row["radiant_xp_lead_10m"] = xp10
-
-    return changed
+    return _apply_match_repair_to_row(
+        row,
+        od_match,
+        vocab,
+        is_parsed=lambda m: m.get("version") is not None,
+        slot_key="player_slot",
+        hero_key="hero_id",
+        extract_missing_purchases=lambda op, missing_ids: [
+            ev
+            for ev in _extract_opendota_purchase_events(op, short_to_canon)
+            if ev["itemId"] in missing_ids
+        ],
+        extract_damage_received=_extract_opendota_hero_damage_received,
+        extract_xp10=lambda m: _od_series_at_10m(m.get("radiant_xp_adv")),
+        missing_by_slot=missing_by_slot,
+        broken_bex_slots=broken_bex_slots,
+    )
 
 
 class ShardRepairer:
@@ -299,7 +303,7 @@ class ShardRepairer:
     ) -> RepairStepResult:
         """Scan newest active-patch HF shards, repair broken rows via STRATZ + OpenDota, and upload."""
         res = RepairStepResult()
-        if max_opendota_calls <= 0 or max_shards <= 0:
+        if max_shards <= 0:
             return res
 
         manifest = await self.hf_storage.read_latest_manifest()
@@ -314,19 +318,23 @@ class ShardRepairer:
 
         repaired_shards = self.db.get_repaired_shards()
         valid_ids, aliases, non_purch, short_to_canon = _build_vocab_repair_tables(ctx.vocab)
-        od_budget = int(max_opendota_calls)
+        od_budget = max(0, int(max_opendota_calls))
 
         # Process newest shards first so recent meta & Bex shards are fixed first.
         for shard_entry in reversed(shards):
-            if res.shards_uploaded >= max_shards or od_budget <= 0:
+            if res.shards_uploaded >= max_shards:
                 break
             path_in_repo = str(shard_entry.get("path") or "")
             if not path_in_repo or path_in_repo in repaired_shards:
                 continue
 
-            if not self.opendota.rate_limiter.has_spare_capacity(
+            has_stratz = self.stratz is not None and self.stratz.rate_limiter.has_spare_capacity(
+                min_day_remaining=min_stratz_day_reserve, min_minute_remaining=10
+            )
+            has_od = od_budget > 0 and self.opendota.rate_limiter.has_spare_capacity(
                 min_day_remaining=min_opendota_day_reserve, min_minute_remaining=8
-            ):
+            )
+            if not has_stratz and not has_od:
                 break
 
             res.shards_scanned += 1
@@ -363,17 +371,20 @@ class ShardRepairer:
                     logger.info("Shard %s has no remaining unattempted defects; marked clean", path_in_repo)
                     continue
 
-                target_indices = pending_indices[:od_budget]
+                slice_cap = od_budget if has_od else STRATZ_REPAIR_BATCH_SIZE * 3
+                target_indices = pending_indices[:slice_cap]
                 remaining_after_slice = len(pending_indices) - len(target_indices)
-                shard_repaired_count = 0
+                repaired_row_indices: set[int] = set()
+                checked_row_indices: set[int] = set()
+                shard_stratz_fixed = 0
+                shard_od_fixed = 0
+                shard_unrecoverable = 0
                 processed_records: list[tuple[int, str]] = []
+                stratz_partial_indices: set[int] = set()
                 need_opendota_indices: list[int] = []
 
-                # Step 1: Fast batched STRATZ check when STRATZ has spare quota.
-                use_stratz = self.stratz is not None and self.stratz.rate_limiter.has_spare_capacity(
-                    min_day_remaining=min_stratz_day_reserve, min_minute_remaining=10
-                )
-                if use_stratz and self.stratz is not None:
+                if has_stratz:
+                    assert self.stratz is not None
                     for start_i in range(0, len(target_indices), STRATZ_REPAIR_BATCH_SIZE):
                         batch_idxs = target_indices[start_i : start_i + STRATZ_REPAIR_BATCH_SIZE]
                         batch_mids = [int(rows[i]["match_id"]) for i in batch_idxs]
@@ -388,11 +399,16 @@ class ShardRepairer:
                             StratzTransientError,
                             httpx.HTTPError,
                         ) as exc:
+                            if isinstance(exc, StratzGraphQLError) and (
+                                "HTTP 401" in str(exc) or "HTTP 403" in str(exc)
+                            ):
+                                raise
                             logger.info("Repair STRATZ batch skipped (%s); falling back to OpenDota", exc)
                             need_opendota_indices.extend(target_indices[start_i:])
                             break
 
                         for row_idx in batch_idxs:
+                            checked_row_indices.add(row_idx)
                             mid = int(rows[row_idx]["match_id"])
                             m_slots, bex_slots = defects_by_idx[row_idx]
                             fixed = apply_stratz_repair_to_row(
@@ -410,20 +426,19 @@ class ShardRepairer:
                                 non_purchasable_ids=non_purch,
                             )
                             if fixed and not still_m and not still_bex:
-                                shard_repaired_count += 1
-                                res.repaired_via_stratz += 1
-                                res.matches_checked += 1
+                                repaired_row_indices.add(row_idx)
+                                shard_stratz_fixed += 1
                                 processed_records.append((mid, "repaired"))
                             else:
                                 if fixed:
-                                    shard_repaired_count += 1
-                                    res.repaired_via_stratz += 1
+                                    repaired_row_indices.add(row_idx)
+                                    shard_stratz_fixed += 1
+                                    stratz_partial_indices.add(row_idx)
                                     defects_by_idx[row_idx] = (still_m, still_bex)
                                 need_opendota_indices.append(row_idx)
                 else:
                     need_opendota_indices = list(target_indices)
 
-                # Step 2: OpenDota repair for matches STRATZ didn't fully recover.
                 stopped_early_on_quota = False
                 for row_idx in need_opendota_indices:
                     if od_budget <= 0 or not self.opendota.rate_limiter.has_spare_capacity(
@@ -440,11 +455,13 @@ class ShardRepairer:
                         stopped_early_on_quota = True
                         break
                     except (OpenDotaTransientError, httpx.HTTPError) as exc:
+                        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
+                            raise
                         logger.warning("Repair OpenDota error on match %d: %s", mid, exc)
                         stopped_early_on_quota = True
                         break
 
-                    res.matches_checked += 1
+                    checked_row_indices.add(row_idx)
                     fixed_od = apply_opendota_repair_to_row(
                         rows[row_idx],
                         od_match,
@@ -454,19 +471,26 @@ class ShardRepairer:
                         broken_bex_slots=bex_slots,
                     )
                     if fixed_od:
-                        shard_repaired_count += 1
-                        res.repaired_via_opendota += 1
+                        repaired_row_indices.add(row_idx)
+                        shard_od_fixed += 1
+                        processed_records.append((mid, "repaired"))
+                    elif row_idx in stratz_partial_indices:
                         processed_records.append((mid, "repaired"))
                     else:
-                        res.unrecoverable += 1
+                        shard_unrecoverable += 1
                         processed_records.append((mid, "unrecoverable"))
 
-                if shard_repaired_count > 0:
+                res.matches_checked += len(checked_row_indices)
+                res.repaired_via_stratz += shard_stratz_fixed
+                res.repaired_via_opendota += shard_od_fixed
+                res.unrecoverable += shard_unrecoverable
+
+                if repaired_row_indices:
                     rebuilt_path, shard_meta = write_parquet_shard(
-                        rows, tmp_path / "out", chunk_size=500
+                        rows, tmp_path / "out", chunk_size=DEFAULT_PARQUET_CHUNK_SIZE
                     )
                     commit_msg = (
-                        f"Repair {shard_repaired_count} matches in {Path(path_in_repo).name} "
+                        f"Repair {len(repaired_row_indices)} matches in {Path(path_in_repo).name} "
                         f"via STRATZ/OpenDota for patch {ctx.gv_name}"
                     )
                     await self.hf_storage.replace_shard_and_update_manifest(
@@ -490,10 +514,10 @@ class ShardRepairer:
                     "Repair slice on %s: checked=%d stratz_fixed=%d od_fixed=%d unrecoverable=%d uploaded=%s",
                     path_in_repo,
                     len(processed_records),
-                    res.repaired_via_stratz,
-                    res.repaired_via_opendota,
-                    res.unrecoverable,
-                    shard_repaired_count > 0,
+                    shard_stratz_fixed,
+                    shard_od_fixed,
+                    shard_unrecoverable,
+                    bool(repaired_row_indices),
                 )
                 del rows
                 gc.collect()
@@ -520,7 +544,8 @@ async def _run_cli(args: argparse.Namespace) -> int:
 
     async with httpx.AsyncClient(timeout=30.0) as http_client:
         stratz: StratzClient | None = None
-        if settings.stratz_token is not None:
+        if settings.collector_backend == "hybrid":
+            assert settings.stratz_token is not None
             stratz = StratzClient(
                 token=settings.stratz_token.get_secret_value(),
                 rate_limiter=build_stratz_rate_limiter(
@@ -572,7 +597,6 @@ async def _run_cli(args: argparse.Namespace) -> int:
 
 def cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="d2oracle-repair",
         description="Repair historical HF Parquet shards missing items via STRATZ + OpenDota.",
     )
     parser.add_argument("--max-opendota-calls", type=int, default=500)

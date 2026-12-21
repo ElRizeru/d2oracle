@@ -20,10 +20,10 @@ export const PAD_ITEM_ID = 0;
 export const BOS_ITEM_ID = 1;
 export const EOS_ITEM_ID = 2;
 
-export const TALENT_TIERS: readonly (10 | 15 | 20 | 25)[] = [10, 15, 20, 25];
+const TALENT_TIERS: readonly (10 | 15 | 20 | 25)[] = [10, 15, 20, 25];
 const MASKED_LOGIT_THRESHOLD = -5000;
 
-export interface ItemDecoderStepResult {
+interface ItemDecoderStepResult {
   logits: Float32Array;
   minutes: Float32Array;
 }

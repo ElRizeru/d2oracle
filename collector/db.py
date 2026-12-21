@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from shared.constants import STEAM_ANONYMOUS_ACCOUNT_ID
+from shared.constants import PRO_MATCH_SOURCES, STEAM_ANONYMOUS_ACCOUNT_ID
 
 
 class CollectorDB:
@@ -149,10 +149,6 @@ class CollectorDB:
                 (key, value),
             )
 
-    def delete_meta(self, key: str) -> None:
-        with self._conn:
-            self._conn.execute("DELETE FROM meta WHERE key = ?", (key,))
-
     def get_active_patch(self) -> dict[str, Any] | None:
         raw = self.get_meta("active_patch")
         return json.loads(raw) if raw else None
@@ -179,17 +175,7 @@ class CollectorDB:
 
     @staticmethod
     def _priority_for_source(source: str) -> int:
-        return (
-            10
-            if source
-            in (
-                "opendota_pro",
-                "steam_live_league",
-                "opendota_live_league",
-                "opendota_explorer_pro",
-            )
-            else 0
-        )
+        return 10 if source in PRO_MATCH_SOURCES else 0
 
     def enqueue_matches(
         self, matches: list[tuple[int, str]], *, delay_seconds: int = 0
@@ -713,10 +699,7 @@ class CollectorDB:
         raw = self.get_meta("repaired_shards")
         if not raw:
             return set()
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError:
-            return set()
+        data = json.loads(raw)
         return {str(x) for x in data} if isinstance(data, list) else set()
 
     def mark_shard_repaired(self, shard_path: str) -> None:

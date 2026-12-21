@@ -67,48 +67,6 @@ def build_masked_item_target_distribution(
     return torch.where(can_smooth, smooth_dist, one_hot) * valid_mask
 
 
-def _infer_skill_rank_caps_from_logits(skill_logits: torch.Tensor) -> torch.Tensor:
-    """Fallback [B, 10, 18, C] rank caps inferred from masked skill_logits when not provided."""
-    bsz, n_slots, n_lvls, num_cls = skill_logits.shape
-    device = skill_logits.device
-    unmasked = skill_logits.detach() > -1000.0  # [B, 10, 18, C]
-    caps = torch.zeros((bsz, n_slots, n_lvls, num_cls), device=device, dtype=torch.float32)
-
-    basic_caps = torch.tensor(
-        [min(4, (lvl + 1) // 2) for lvl in range(1, n_lvls + 1)],
-        device=device,
-        dtype=torch.float32,
-    ).view(1, 1, n_lvls)
-    std_ult_caps = torch.tensor(
-        ([0] * 5 + [1] * 6 + [2] * 6 + [3])[:n_lvls], device=device, dtype=torch.float32
-    ).view(1, 1, n_lvls)
-    meepo_ult_caps = torch.tensor(
-        ([0] + [1] * 8 + [2] * 7 + [3] * 2)[:n_lvls], device=device, dtype=torch.float32
-    ).view(1, 1, n_lvls)
-    attr_caps = torch.tensor(
-        ([0] * 5 + [7] * 13)[:n_lvls], device=device, dtype=torch.float32
-    ).view(1, 1, n_lvls)
-
-    skill_cls_end = max(0, num_cls - 2)
-    for c in range(skill_cls_end):
-        m_c = unmasked[..., c]
-        is_basic = m_c[:, :, 0]
-        is_meepo_ult = (~m_c[:, :, 0]) & m_c[:, :, 1]
-        is_std_ult = (
-            (~m_c[:, :, :5].any(dim=2)) & m_c[:, :, 5]
-            if n_lvls > 5
-            else torch.zeros_like(is_basic)
-        )
-        c_cap = torch.where(is_basic.unsqueeze(-1), basic_caps, torch.zeros_like(basic_caps))
-        c_cap = torch.where(is_meepo_ult.unsqueeze(-1), meepo_ult_caps, c_cap)
-        c_cap = torch.where(is_std_ult.unsqueeze(-1), std_ult_caps, c_cap)
-        caps[..., c] = c_cap
-
-    if num_cls >= 2:
-        caps[..., num_cls - 1] = attr_caps
-    return caps
-
-
 def compute_multitask_loss_tensors(
     outputs: dict[str, torch.Tensor],
     batch: dict[str, torch.Tensor],
@@ -133,7 +91,7 @@ def compute_multitask_loss_tensors(
     with torch.amp.autocast(device_type=device.type, enabled=False):
         # ---- Stage 1 losses (computed in float32 for AMP stability) ----
         win_target = batch["radiant_win"].float()
-        win_smooth = float(getattr(cfg, "win_label_smoothing", 0.0))
+        win_smooth = float(cfg.win_label_smoothing)
         if win_smooth > 0.0:
             win_target = win_target * (1.0 - win_smooth) + 0.5 * win_smooth
         win_loss_vec = F.binary_cross_entropy_with_logits(
@@ -190,7 +148,7 @@ def compute_multitask_loss_tensors(
                 reduction="none",
             ).view(bsz, 3)
             loss_lane5 = _weighted_masked_mean(lane_ce5, valid5.to(torch.float32), sample_weight)
-            emd_w = min(0.5, max(0.0, float(getattr(cfg, "lane_emd_weight", 0.0))))
+            emd_w = min(0.5, max(0.0, float(cfg.lane_emd_weight)))
             if emd_w > 0.0:
                 probs5 = F.softmax(lane_logits5.float(), dim=-1)
                 cdf_pred = probs5.cumsum(dim=-1)[..., :4]
@@ -301,7 +259,7 @@ def compute_multitask_loss_tensors(
             sample_weight,
         )
 
-        loser_build_w = float(getattr(cfg, "loser_build_weight", 1.0))
+        loser_build_w = float(cfg.loser_build_weight)
         is_winner = (batch["is_radiant"] > 0) == (batch["radiant_win"].view(bsz, 1) > 0.5)
         build_weight = torch.where(
             is_winner,
@@ -312,7 +270,7 @@ def compute_multitask_loss_tensors(
         item_logits = outputs["item_logits"].float()
         item_targets = batch["item_target_ids"]
         valid_items = item_targets != PAD_ITEM_ID
-        item_smooth = min(0.25, max(0.0, float(getattr(cfg, "item_label_smoothing", 0.0))))
+        item_smooth = min(0.25, max(0.0, float(cfg.item_label_smoothing)))
         if item_smooth > 0.0:
             item_target_dist = build_masked_item_target_distribution(
                 item_targets,
@@ -344,7 +302,7 @@ def compute_multitask_loss_tensors(
             item_time_diff, torch.zeros_like(item_time_diff), reduction="none", beta=0.4
         )
         loss_item_time = _weighted_masked_mean(item_time_err, time_mask, sample_weight)
-        mono_w = max(0.0, float(getattr(cfg, "item_time_mono_weight", 0.0)))
+        mono_w = max(0.0, float(cfg.item_time_mono_weight))
         if mono_w > 0.0 and pred_item_minutes.shape[2] > 1:
             pair_mask = time_mask[:, :, 1:] * time_mask[:, :, :-1]
             mono_viol = F.relu(
@@ -366,7 +324,7 @@ def compute_multitask_loss_tensors(
         ).view(bsz, 10, 18)
         loss_skill = _weighted_masked_mean(skill_ce, valid_skills.to(torch.float32), build_weight)
 
-        w_rank_pen = float(getattr(cfg, "w_skill_rank_penalty", 0.0))
+        w_rank_pen = float(cfg.w_skill_rank_penalty)
         if w_rank_pen > 0.0:
             num_cls = skill_logits.shape[-1]
             act_f = valid_skills.to(torch.float32).unsqueeze(-1)
@@ -386,7 +344,9 @@ def compute_multitask_loss_tensors(
                 caps_t = skill_rank_caps.to(device=device, dtype=torch.float32)
                 lvl_caps = caps_t[batch["hero_idx"]] if caps_t.ndim == 3 else caps_t
             else:
-                lvl_caps = _infer_skill_rank_caps_from_logits(skill_logits)
+                raise ValueError(
+                    "skill_rank_caps must be provided in outputs or as an argument when w_skill_rank_penalty > 0."
+                )
             eff_cap = torch.maximum(lvl_caps, true_cum)
             rank_excess = F.relu(pred_cum - eff_cap).pow(2).sum(dim=-1)  # [B, 10, 18]
             loss_skill_rank = _weighted_masked_mean(

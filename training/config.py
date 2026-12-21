@@ -25,27 +25,6 @@ ITEM_TIME_SCALE_MIN = 10.0
 ITEM_TIME_LOSS_SCALE_MIN = 5.0
 HEAL_SHARE_MIN_TEAM_SUM = 500.0
 
-COMBAT_RATE_NAMES: tuple[str, ...] = (
-    "hero_dpm",
-    "tower_dpm",
-    "damage_taken_dpm",
-    "hero_hpm",
-)
-COMBAT_SHARE_NAMES: tuple[str, ...] = (
-    "hero_damage_share",
-    "tower_damage_share",
-    "damage_taken_share",
-    "hero_healing_share",
-)
-ECON_KDA_NAMES: tuple[str, ...] = (
-    "gpm",
-    "xpm",
-    "cs_per_min",
-    "kills_per_10m",
-    "deaths_per_10m",
-    "assists_per_10m",
-)
-
 
 def default_target_scales() -> dict[str, float]:
     """Return canonical normalization scales stored inside model_config.json."""

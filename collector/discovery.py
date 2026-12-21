@@ -16,6 +16,7 @@ from collector.clients.steam import SteamAPIError, SteamClient, SteamTransientEr
 from collector.clients.stratz import StratzClient
 from collector.db import CollectorDB
 from collector.rate_limit import QuotaExhaustedError
+from collector.validator import _parse_league_id
 from shared.constants import (
     LEADERBOARD_DIVISIONS,
     MIN_DURATION_SECONDS,
@@ -94,6 +95,8 @@ class DiscoveryEngine:
                     if 0 < aid != STEAM_ANONYMOUS_ACCOUNT_ID:
                         player_ids.add(aid)
         except (QuotaExhaustedError, SteamTransientError, SteamAPIError, httpx.HTTPError) as exc:
+            if isinstance(exc, SteamAPIError) and ("HTTP 401" in str(exc) or "HTTP 403" in str(exc)):
+                raise
             logger.warning("Steam GetTopLiveGame failed: %s", exc)
 
         try:
@@ -112,6 +115,8 @@ class DiscoveryEngine:
                     if 0 < aid != STEAM_ANONYMOUS_ACCOUNT_ID:
                         player_ids.add(aid)
         except (QuotaExhaustedError, SteamTransientError, SteamAPIError, httpx.HTTPError) as exc:
+            if isinstance(exc, SteamAPIError) and ("HTTP 401" in str(exc) or "HTTP 403" in str(exc)):
+                raise
             logger.warning("Steam GetLiveLeagueGames failed: %s", exc)
 
         inserted = self.db.enqueue_players(
@@ -148,6 +153,8 @@ class DiscoveryEngine:
         try:
             live_games = await self.opendota.get_live_games()
         except (QuotaExhaustedError, OpenDotaTransientError, httpx.HTTPError) as exc:
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
+                raise
             logger.warning("Skipping OpenDota /live: %s", exc)
             return 0
 
@@ -217,6 +224,8 @@ class DiscoveryEngine:
                 since_start_time=active_gv_as_of, limit=200
             )
         except (QuotaExhaustedError, OpenDotaTransientError, httpx.HTTPError) as exc:
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
+                raise
             logger.warning("Skipping OpenDota explorer proMatches: %s", exc)
             return 0
 
@@ -247,8 +256,10 @@ class DiscoveryEngine:
     async def discover_public_seeds(self, active_gv_as_of: int) -> int:
         """Seed Immortal ranked matches from OpenDota publicMatches?min_rank=80 offset 1-3h back."""
         try:
-            head_page = await self.opendota.get_public_matches(min_rank=80)
+            head_page = await self.opendota.get_public_matches(min_rank=MIN_PUBLIC_AVG_RANK_TIER)
         except (QuotaExhaustedError, OpenDotaTransientError, httpx.HTTPError) as exc:
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
+                raise
             logger.warning("Skipping OpenDota publicMatches: %s", exc)
             return 0
 
@@ -267,9 +278,11 @@ class DiscoveryEngine:
         for _ in range(3):
             try:
                 page = await self.opendota.get_public_matches(
-                    min_rank=80, less_than_match_id=cursor
+                    min_rank=MIN_PUBLIC_AVG_RANK_TIER, less_than_match_id=cursor
                 )
             except (QuotaExhaustedError, OpenDotaTransientError, httpx.HTTPError) as exc:
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
+                    raise
                 logger.warning("OpenDota paused during publicMatches offset: %s", exc)
                 return 0
             if not page:
@@ -359,6 +372,8 @@ class DiscoveryEngine:
                     self.db.enqueue_matches(candidates)
                 raise
             except (OpenDotaTransientError, httpx.HTTPError) as exc:
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
+                    raise
                 logger.warning("Skipping OpenDota proMatches: %s", exc)
                 aborted_early = True
                 break
@@ -372,11 +387,7 @@ class DiscoveryEngine:
                 mid = int(m.get("match_id") or 0)
                 st = int(m.get("start_time") or 0)
                 dur = int(m.get("duration") or 0)
-                raw_league = m.get("leagueid")
-                try:
-                    has_league = raw_league is not None and int(raw_league) > 0
-                except (TypeError, ValueError):
-                    has_league = False
+                has_league = _parse_league_id(m.get("leagueid")) is not None
 
                 if st > 0:
                     newest_seen_start_time = max(newest_seen_start_time, st)
@@ -443,7 +454,13 @@ class DiscoveryEngine:
                 for _ in range(max_pages):
                     try:
                         page = await self.opendota.get_pro_matches(less_than_match_id=backfill_cursor)
-                    except (QuotaExhaustedError, OpenDotaTransientError, httpx.HTTPError) as exc:
+                    except QuotaExhaustedError:
+                        if candidates:
+                            self.db.enqueue_matches(candidates)
+                        raise
+                    except (OpenDotaTransientError, httpx.HTTPError) as exc:
+                        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
+                            raise
                         logger.warning("OpenDota paused during proMatches backfill: %s", exc)
                         break
                     if not page:
@@ -455,13 +472,15 @@ class DiscoveryEngine:
                         mid = int(m.get("match_id") or 0)
                         st = int(m.get("start_time") or 0)
                         dur = int(m.get("duration") or 0)
-                        raw_league = m.get("leagueid")
-                        try:
-                            has_league = raw_league is not None and int(raw_league) > 0
-                        except (TypeError, ValueError):
-                            has_league = False
+                        has_league = _parse_league_id(m.get("leagueid")) is not None
                         if st < active_gv_as_of:
                             page_hit_start = True
+                            continue
+                        end_time = st + (dur if dur > 0 else PRO_FALLBACK_DURATION_SECONDS)
+                        if (
+                            self.pro_min_delay_seconds > 0
+                            and (now_ts - end_time) < self.pro_min_delay_seconds
+                        ):
                             continue
                         if mid > 0 and has_league and dur >= MIN_DURATION_SECONDS:
                             candidates.append((mid, "opendota_pro"))
@@ -620,7 +639,7 @@ class DiscoveryEngine:
         )
         for res in raw_results:
             if isinstance(res, BaseException):
-                if isinstance(res, asyncio.CancelledError):
+                if isinstance(res, (asyncio.CancelledError, QuotaExhaustedError)):
                     raise res
                 if isinstance(res, SteamAPIError) and (
                     "HTTP 401" in str(res) or "HTTP 403" in str(res)

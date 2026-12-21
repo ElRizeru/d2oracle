@@ -15,7 +15,7 @@ from tenacity import (
     wait_exponential_jitter,
 )
 
-from collector.rate_limit import MultiWindowRateLimiter
+from collector.rate_limit import MultiWindowRateLimiter, QuotaExhaustedError
 from shared.constants import STEAM_API_BASE_URL
 
 logger = logging.getLogger(__name__)
@@ -28,6 +28,18 @@ class SteamTransientError(RuntimeError):
 
 class SteamAPIError(RuntimeError):
     """Non-retryable Steam Web API error (401/403/4xx or invalid payload)."""
+
+
+def _handle_gather_exceptions(results: list[object], label: str) -> None:
+    """Re-raise fatal batch exceptions and log non-fatal failures so partial batches survive."""
+    for res in results:
+        if not isinstance(res, BaseException):
+            continue
+        if isinstance(res, (asyncio.CancelledError, QuotaExhaustedError)):
+            raise res
+        if isinstance(res, SteamAPIError) and ("HTTP 401" in str(res) or "HTTP 403" in str(res)):
+            raise res
+        logger.warning("%s failed (%s); preserving partial batch", label, res)
 
 
 class SteamClient:
@@ -195,15 +207,7 @@ class SteamClient:
             *(_fetch_cluster(c) for c in clusters),
             return_exceptions=True,
         )
-        for res in cluster_results:
-            if isinstance(res, BaseException):
-                if isinstance(res, asyncio.CancelledError):
-                    raise res
-                if isinstance(res, SteamAPIError) and (
-                    "HTTP 401" in str(res) or "HTTP 403" in str(res)
-                ):
-                    raise res
-                logger.warning("Steam sequence cluster fetch failed (%s); preserving partial batch", res)
+        _handle_gather_exceptions(cluster_results, "Steam sequence cluster fetch")
 
         if missed_pairs:
             async def _fetch_single(seq: int, expected_mid: int) -> None:
@@ -218,18 +222,7 @@ class SteamClient:
                 *(_fetch_single(s, mid) for s, mid in missed_pairs),
                 return_exceptions=True,
             )
-            for res in single_results:
-                if isinstance(res, BaseException):
-                    if isinstance(res, asyncio.CancelledError):
-                        raise res
-                    if isinstance(res, SteamAPIError) and (
-                        "HTTP 401" in str(res) or "HTTP 403" in str(res)
-                    ):
-                        raise res
-                    logger.warning(
-                        "Steam single-sequence fallback fetch failed (%s); preserving partial batch",
-                        res,
-                    )
+            _handle_gather_exceptions(single_results, "Steam single-sequence fallback fetch")
 
         return matched_by_mid
 

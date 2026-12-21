@@ -17,10 +17,8 @@ import torch
 import torch.nn.functional as F
 
 from shared.constants import (
-    INVOKER_HERO_ID,
     LANE_OUTCOME_LABELS,
     LANE_OUTCOME_TO_ID,
-    MEEPO_HERO_ID,
 )
 from training.config import TrainingConfig
 from training.dataset import (
@@ -154,43 +152,18 @@ def _skill_legality_stats(
     if total_active == 0:
         return {"total_checked_steps": 0, "masked_violation_rate": 0.0, "rank_rule_violation_rate": 0.0}
 
-    legal_step = skill_mask[hero_idx.unsqueeze(-1).expand(-1, -1, num_lvls), torch.arange(num_lvls).view(1, 1, num_lvls).expand(n, 10, num_lvls), pred]
+    dev = skill_logits.device
+    h_grid = hero_idx.to(device=dev, dtype=torch.long).unsqueeze(-1).expand(-1, -1, num_lvls)
+    l_grid = torch.arange(num_lvls, device=dev).view(1, 1, num_lvls).expand(n, 10, num_lvls)
+    legal_step = skill_mask.to(device=dev)[h_grid, l_grid, pred]
     masked_violations = int((active & (~legal_step)).sum().item())
 
-    # Cumulative rank violations over active skill steps
+    # Cumulative rank violations over active skill steps using canonical hero rank caps
     pred_oh = F.one_hot(pred, num_classes=num_classes) * active.unsqueeze(-1).to(torch.long)
     cum_counts = pred_oh.cumsum(dim=2)  # [N, 10, 18, C]
     rank_at_step = torch.gather(cum_counts, dim=-1, index=pred.unsqueeze(-1)).squeeze(-1)
-
-    rank_violations = 0
-    for s_i in range(n):
-        for slot_i in range(10):
-            h_i = int(hero_idx[s_i, slot_i].item())
-            hid = vidx._hero_id_by_idx.get(h_i, 0)
-            ult_slots = vidx.hero_ult_slots.get(h_i, ())
-            is_invoker = hid == INVOKER_HERO_ID
-            is_meepo = hid == MEEPO_HERO_ID
-            for lvl_idx in range(num_lvls):
-                if not bool(active[s_i, slot_i, lvl_idx].item()):
-                    continue
-                lvl = lvl_idx + 1
-                cls = int(pred[s_i, slot_i, lvl_idx].item())
-                rk = int(rank_at_step[s_i, slot_i, lvl_idx].item())
-                if cls == vidx.slot_talent:
-                    cap = 4
-                elif cls == vidx.slot_attr:
-                    cap = 7
-                elif cls in ult_slots:
-                    if is_meepo:
-                        cap = 3 if lvl >= 17 else (2 if lvl >= 10 else (1 if lvl >= 2 else 0))
-                    else:
-                        cap = 3 if lvl >= 18 else (2 if lvl >= 12 else (1 if lvl >= 6 else 0))
-                elif is_invoker:
-                    cap = 8
-                else:
-                    cap = min(4, (lvl + 1) // 2)
-                if rk > cap:
-                    rank_violations += 1
+    cap_at_step = vidx.build_skill_rank_caps().to(device=dev)[h_grid, l_grid, pred]
+    rank_violations = int((active & (rank_at_step.to(cap_at_step.dtype) > cap_at_step)).sum().item())
 
     return {
         "total_checked_steps": total_active,
@@ -237,7 +210,7 @@ def collect_validation_diagnostics(
     model.eval()
     skill_mask = vidx.build_skill_mask()
     eff_eos_stop = (
-        spec.eos_stop_prob_by_pos if spec.eos_stop_prob_by_pos is not None else cfg.eos_stop_prob
+        spec.eos_stop_prob_by_pos if spec.eos_stop_prob_by_pos is not None else spec.eos_stop_prob
     )
 
     if n_val > max_eval_matches:
@@ -483,8 +456,7 @@ def collect_validation_diagnostics(
         gm = p_mask & gpm_mask_all
         hm = p_mask & hdpm_mask_all
         hlm = p_mask & hhpm_mask_all
-        csm = cshare_mask_all
-        cs_vals = cshare_abs_all[:, :, p_idx, :]
+        csm = p_mask.view(-1, 2, 5).unsqueeze(-1) & cshare_mask_all.unsqueeze(2)
         im = p_mask.unsqueeze(-1) & (item_true_all != PAD_ITEM_ID)
         imm = p_mask.unsqueeze(-1) & item_min_mask_all
         sm = p_mask.unsqueeze(-1) & (skill_true_all != IGNORE_INDEX)
@@ -502,7 +474,7 @@ def collect_validation_diagnostics(
             "hero_hpm_mae": round(float(torch.abs(hhpm_pred_all[hlm] - hhpm_true_all[hlm]).mean().item()), 1)
             if hlm.any()
             else None,
-            "combat_share_mae": round(float(cs_vals[csm].mean().item()), 4) if csm.any() else None,
+            "combat_share_mae": round(float(cshare_abs_all[csm].mean().item()), 4) if csm.any() else None,
             "item_acc": round(float((item_pred_all[im] == item_true_all[im]).float().mean().item()), 4)
             if im.any()
             else None,
@@ -564,7 +536,7 @@ def collect_validation_diagnostics(
         max_len_hits = 0
         total_slots = 0
 
-        max_steps = cfg.max_item_len - 1
+        max_steps = spec.max_item_len - 1
         max_win_diff_25 = 0.0
         max_win_diff_50 = 0.0
         max_dur_diff_50 = 0.0
@@ -597,7 +569,7 @@ def collect_validation_diagnostics(
                 max_steps=max_steps,
                 bos_id=BOS_ITEM_ID,
                 eos_id=EOS_ITEM_ID,
-                eos_penalty=cfg.eos_logit_penalty,
+                eos_penalty=spec.eos_logit_penalty,
                 eos_stop_prob=eff_eos_stop,
                 pos_idx=b["pos_idx"],
             )
@@ -606,7 +578,7 @@ def collect_validation_diagnostics(
                 max_steps=max_steps,
                 bos_id=BOS_ITEM_ID,
                 eos_id=EOS_ITEM_ID,
-                eos_penalty=cfg.eos_logit_penalty,
+                eos_penalty=spec.eos_logit_penalty,
                 eos_stop_prob=eff_eos_stop,
                 pos_idx=b["pos_idx"],
                 max_minute=None,
@@ -616,7 +588,7 @@ def collect_validation_diagnostics(
                 max_steps=max_steps,
                 bos_id=BOS_ITEM_ID,
                 eos_id=EOS_ITEM_ID,
-                eos_penalty=cfg.eos_logit_penalty,
+                eos_penalty=spec.eos_logit_penalty,
                 eos_stop_prob=eff_eos_stop,
                 pos_idx=b["pos_idx"],
                 max_minute=50.0,
@@ -734,7 +706,8 @@ def collect_validation_diagnostics(
             "stage1_dur_max_diff": float(max_dur_diff_50),
             "gpm_p50_mean": {k: round(float(np.mean(v)), 1) for k, v in gpm_means.items()},
             "hdpm_mean": {k: round(float(np.mean(v)), 1) for k, v in hdpm_means.items()},
-            "avg_items_unclamped": {k: round(float(np.mean(v)), 2) for k, v in item_lens.items()},
+            # auto and 25m run without max_minute cap; 50m caps item timings at 50.0 min.
+            "avg_items_by_mode": {k: round(float(np.mean(v)), 2) for k, v in item_lens.items()},
             "raw_items_over_25_5m_at_25m_override": round(
                 raw_over_25_num / max(1, raw_over_25_den), 4
             ),
@@ -783,10 +756,14 @@ def format_sample_comparison(
     enc_sess = ort.InferenceSession(str(enc_path), providers=["CPUExecutionProvider"])
     dec_sess = ort.InferenceSession(str(dec_path), providers=["CPUExecutionProvider"])
     mc_path = export_dir / "model_config.json"
-    export_mc = json.loads(mc_path.read_text(encoding="utf-8")) if mc_path.exists() else {}
-    eff_stop_prob = export_mc.get("eos_stop_prob_by_pos") or export_mc.get(
-        "eos_stop_prob", cfg.eos_stop_prob
-    )
+    if not mc_path.exists():
+        raise FileNotFoundError(f"model_config.json not found in {export_dir}")
+    export_mc = json.loads(mc_path.read_text(encoding="utf-8"))
+    eff_stop_prob = export_mc.get("eos_stop_prob_by_pos")
+    if eff_stop_prob is None:
+        eff_stop_prob = export_mc.get("eos_stop_prob", cfg.eos_stop_prob)
+    eff_max_steps = int(export_mc.get("max_item_len", cfg.max_item_len)) - 1
+    eff_eos_penalty = float(export_mc.get("eos_logit_penalty", cfg.eos_logit_penalty))
 
     def _run_mode(dur_override: float, max_min: float | None) -> tuple[list[np.ndarray], np.ndarray, np.ndarray]:
         outs = enc_sess.run(
@@ -801,10 +778,10 @@ def format_sample_comparison(
         p_ids, p_mins = decode_items_onnx_greedy(
             dec_sess,
             outs[9],
-            max_steps=cfg.max_item_len - 1,
+            max_steps=eff_max_steps,
             bos_id=BOS_ITEM_ID,
             eos_id=EOS_ITEM_ID,
-            eos_penalty=cfg.eos_logit_penalty,
+            eos_penalty=eff_eos_penalty,
             eos_stop_prob=eff_stop_prob,
             pos_idx=pos_idx_np,
             max_minute=max_min,

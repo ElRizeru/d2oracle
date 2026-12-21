@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Loader2, Search, Sparkles, X } from "lucide-react";
+import { Loader2, Search, X } from "lucide-react";
 
 import { ROLE_NAMES } from "../data/draftPresets";
 import { matchesHeroQuery } from "../data/heroSearch";
@@ -282,12 +282,11 @@ export function HeroPickerModal({
           </div>
         </div>
 
-        <div className="picker-body" role="listbox" aria-label="Available heroes">
+        <div className="picker-body">
           {showSuggestionsStrip ? (
             <section className="best-fits-strip" aria-label="Best hero fits for this slot">
               <header className="best-fits-strip__head">
                 <span className="best-fits-strip__title">
-                  <Sparkles size={13} aria-hidden="true" />
                   <span>Best fits</span>
                 </span>
                 {loadingSuggestions ? (
@@ -376,14 +375,18 @@ export function HeroPickerModal({
                     </span>
                     <span className="measured picker-group__count">{group.heroes.length}</span>
                   </header>
-                  <div className="picker-group__grid">
+                  <div
+                    className="picker-group__grid"
+                    role="listbox"
+                    aria-label={`${group.label} heroes`}
+                  >
                     {group.heroes.map(renderHeroOption)}
                   </div>
                 </section>
               ))}
             </div>
           ) : (
-            <div className="picker-group__grid">
+            <div className="picker-group__grid" role="listbox" aria-label="Available heroes">
               {filteredHeroes.map(renderHeroOption)}
             </div>
           )}

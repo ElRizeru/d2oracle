@@ -54,7 +54,7 @@ class CollectorSettings(BaseSettings):
     steam_rpd_limit: int = Field(default=90000, ge=1, le=100000)
     steam_match_concurrency: int = Field(default=4, ge=1, le=10)
 
-    # Discovery lag windows so OpenDota has time to parse matches
+    # Discovery lag windows so STRATZ/OpenDota have time to parse matches
     public_match_min_delay_seconds: int = Field(default=3600, ge=0)
     public_match_max_delay_seconds: int = Field(default=10800, ge=60)
     pro_match_min_delay_seconds: int = Field(default=1800, ge=0)

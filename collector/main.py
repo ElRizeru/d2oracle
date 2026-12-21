@@ -14,6 +14,12 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
+from huggingface_hub.errors import (
+    EntryNotFoundError,
+    HfHubHTTPError,
+    RemoteEntryNotFoundError,
+    RepositoryNotFoundError,
+)
 
 from collector.clients.hf_storage import HFDatasetStorage, is_hf_auth_error
 from collector.clients.opendota import OpenDotaClient, OpenDotaTransientError
@@ -43,7 +49,12 @@ from collector.validator import (
     validate_and_transform_match,
     validate_and_transform_opendota_match,
 )
-from shared.constants import PRO_GAME_MODE, STEAM_GAME_MODE_TO_NAME
+from shared.constants import (
+    NON_PURCHASABLE_FINAL_SHORT_NAMES,
+    PRO_GAME_MODE,
+    PRO_MATCH_SOURCES,
+    STEAM_GAME_MODE_TO_NAME,
+)
 
 logger = logging.getLogger("d2oracle.collector")
 STRATZ_MATCH_BATCH_SIZE: int = 20
@@ -53,9 +64,6 @@ PUBLIC_DISCOVERY_PENDING_THRESHOLD: int = 15
 STEAM_HISTORY_PENDING_THRESHOLD: int = 5
 PUB_OPENDOTA_RECOVERY_PER_CYCLE_CAP: int = 12
 REPAIR_BACKGROUND_INTERVAL_SECONDS: float = 1200.0
-PRO_MATCH_SOURCES: frozenset[str] = frozenset(
-    {"opendota_pro", "steam_live_league", "opendota_live_league", "opendota_explorer_pro"}
-)
 OPENDOTA_EXPLORER_PRO_INTERVAL_SECONDS: float = 7200.0
 STEAM_HISTORY_MIN_EMPTY_BFS_STREAK: int = 3
 STEAM_HISTORY_INTERVAL_SECONDS: float = 300.0
@@ -165,6 +173,8 @@ class CollectorRunner:
             except QuotaExhaustedError as exc:
                 logger.warning("Pro discovery skipped (OpenDota quota): %s", exc)
             except (OpenDotaTransientError, httpx.HTTPError) as exc:
+                if _is_auth_error(exc):
+                    raise
                 logger.warning("Pro discovery skipped (transient error): %s", exc)
             else:
                 self._last_pro_discovery_at = self._clock()
@@ -179,6 +189,8 @@ class CollectorRunner:
             except QuotaExhaustedError as exc:
                 logger.warning("Explorer pro discovery skipped (OpenDota quota): %s", exc)
             except (OpenDotaTransientError, httpx.HTTPError) as exc:
+                if _is_auth_error(exc):
+                    raise
                 logger.warning("Explorer pro discovery skipped (transient error): %s", exc)
             else:
                 self._last_explorer_pro_discovery_at = self._clock()
@@ -201,6 +213,8 @@ class CollectorRunner:
             except QuotaExhaustedError as exc:
                 logger.warning("OpenDota /live discovery skipped (quota): %s", exc)
             except (OpenDotaTransientError, httpx.HTTPError) as exc:
+                if _is_auth_error(exc):
+                    raise
                 logger.warning("OpenDota /live discovery skipped (transient error): %s", exc)
             else:
                 self._last_opendota_live_discovery_at = self._clock()
@@ -220,6 +234,8 @@ class CollectorRunner:
             except QuotaExhaustedError as exc:
                 logger.warning("Public discovery skipped (OpenDota quota): %s", exc)
             except (OpenDotaTransientError, httpx.HTTPError) as exc:
+                if _is_auth_error(exc):
+                    raise
                 logger.warning("Public discovery skipped (transient error): %s", exc)
             else:
                 self._last_public_discovery_at = self._clock()
@@ -327,15 +343,15 @@ class CollectorRunner:
             ):
                 return None
         else:
-            # Avoid burning pub OpenDota quota solely for Tormentor-granted Aghanim's Shard
+            # Avoid burning pub OpenDota quota solely for non-purchasable finals (shard, rapier, gem, moon shard)
             items_by_id = (vocab.get("items") or {}).get("by_id") or {}
-            non_shard_missing = [
+            purchasable_missing = [
                 iid
                 for iid in missing_ids
                 if str((items_by_id.get(str(iid)) or {}).get("short_name") or "")
-                != "aghanims_shard"
+                not in NON_PURCHASABLE_FINAL_SHORT_NAMES
             ]
-            if not non_shard_missing:
+            if not purchasable_missing:
                 return None
             if self._pub_od_recovery_this_cycle >= PUB_OPENDOTA_RECOVERY_PER_CYCLE_CAP:
                 return None
@@ -347,6 +363,8 @@ class CollectorRunner:
         try:
             return await self.opendota.get_match(match_id)
         except (QuotaExhaustedError, OpenDotaTransientError, httpx.HTTPError) as exc:
+            if _is_auth_error(exc):
+                raise
             logger.debug(
                 "Optional OpenDota new-item lookup skipped for match %d (is_pro=%s): %s",
                 match_id,
@@ -892,10 +910,6 @@ class CollectorRunner:
             and (now - self._last_repair_at) < REPAIR_BACKGROUND_INTERVAL_SECONDS
         ):
             return
-        if not self.opendota.rate_limiter.has_spare_capacity(
-            min_day_remaining=min_opendota_day_reserve, min_minute_remaining=10
-        ):
-            return
         self._last_repair_at = now
         try:
             await self._repairer.repair_step(
@@ -904,7 +918,18 @@ class CollectorRunner:
                 max_shards=1,
                 min_opendota_day_reserve=min_opendota_day_reserve,
             )
-        except Exception as exc:
+        except (
+            QuotaExhaustedError,
+            StratzGraphQLError,
+            StratzTransientError,
+            OpenDotaTransientError,
+            httpx.HTTPError,
+            HfHubHTTPError,
+            EntryNotFoundError,
+            RemoteEntryNotFoundError,
+            RepositoryNotFoundError,
+            OSError,
+        ) as exc:
             if _is_auth_error(exc):
                 raise
             logger.warning("Background shard repair slice skipped (%s)", exc)
@@ -958,6 +983,7 @@ class CollectorRunner:
                         self._last_steam_live_discovery_at = None
                         self._last_opendota_live_discovery_at = None
                         self._last_steam_history_at = None
+                        self._last_repair_at = None
                         self._empty_bfs_streak = 0
                         logger.info(
                             "Switched cleanly to new patch %s (gv=%d)",
@@ -1020,16 +1046,13 @@ class CollectorRunner:
                             batch_res = await self.stratz.get_matches_batch(
                                 [mid for mid, _src, _att in chunk]
                             )
-                        except QuotaExhaustedError:
-                            raise
                         except (
                             StratzBatchFallbackError,
                             StratzGraphQLError,
                             StratzTransientError,
                             httpx.HTTPError,
                         ) as exc:
-                            err_text = str(exc)
-                            if "HTTP 401" in err_text or "HTTP 403" in err_text:
+                            if _is_auth_error(exc):
                                 raise
                             logger.info(
                                 "Batch GetMatches fallback to single GetMatch (%d matches): %s",
@@ -1090,7 +1113,7 @@ class CollectorRunner:
                 logger.warning("Quota exhausted: %s", exc)
                 if dry_run or once:
                     break
-                if "stratz" in str(exc).lower():
+                if exc.limiter_name == "stratz":
                     await self._maybe_run_background_repair(
                         ctx,
                         dry_run=dry_run,
@@ -1238,7 +1261,7 @@ async def _run_from_args(args: argparse.Namespace) -> int:
             )
         else:
             logger.warning(
-                "STEAM_API_KEY is not set; running without Steam enrichment/BFS"
+                "STEAM_API_KEY is not set; running without Steam enrichment, live seeds, or match history discovery"
             )
 
         hf_storage = HFDatasetStorage(

@@ -20,15 +20,22 @@ from torch.utils.data import Dataset
 
 from shared.constants import (
     ATTRIBUTE_BONUS_ABILITY_ID,
+    BEX_HERO_ID,
     INVOKER_HERO_ID,
     LANE_OUTCOME_5_TO_ID,
     LANE_OUTCOME_TO_ID,
     MEEPO_HERO_ID,
     MISSING_STAT_SENTINEL,
+    NON_PURCHASABLE_FINAL_SHORT_NAMES,
     PARQUET_ARROW_SCHEMA,
     PARQUET_SCHEMA_VERSION,
     VOCAB_SCHEMA_VERSION,
     infer_skill_point_level,
+)
+from shared.vocab import (
+    LINKED_ABILITY_NAME_ALIASES,
+    MISSING_LINKED_ABILITY_ID_FALLBACKS,
+    NON_LEVELABLE_ABILITY_NAMES,
 )
 from training.config import (
     HEAL_SHARE_MIN_TEAM_SUM,
@@ -115,6 +122,12 @@ def download_hf_dataset(
             f"Incompatible HF manifest parquet_schema_version={parquet_ver!r}; "
             f"expected {PARQUET_SCHEMA_VERSION}."
         )
+    vocab_manifest_ver = manifest.get("vocab_schema_version")
+    if vocab_manifest_ver is not None and vocab_manifest_ver != VOCAB_SCHEMA_VERSION:
+        raise ValueError(
+            f"Incompatible HF manifest vocab_schema_version={vocab_manifest_ver!r}; "
+            f"expected {VOCAB_SCHEMA_VERSION}."
+        )
 
     vocab_rel = manifest["vocab_path"]
     vocab_local = api.hf_hub_download(
@@ -179,11 +192,9 @@ class VocabIndex:
             int(iid_str)
             for iid_str, meta in items_by_id.items()
             if isinstance(meta, dict)
-            and str(meta.get("short_name") or "")
-            in {"aghanims_shard", "rapier", "gem", "moon_shard"}
+            and str(meta.get("short_name") or "") in NON_PURCHASABLE_FINAL_SHORT_NAMES
         }
 
-        abilities_by_id = vocab["abilities"]["by_id"]
         self.max_hero_skills = max(
             (len(h.get("skill_ability_ids") or []) for h in heroes_sec["by_id"].values()),
             default=4,
@@ -195,12 +206,6 @@ class VocabIndex:
         self.hero_skill_id_to_slot: dict[int, dict[int, int]] = {}
         self.hero_talent_id_to_choice: dict[int, dict[int, tuple[int, int]]] = {}
         self._hero_num_skills_by_idx: dict[int, int] = {}
-
-        from shared.vocab import (
-            LINKED_ABILITY_NAME_ALIASES,
-            MISSING_LINKED_ABILITY_ID_FALLBACKS,
-            NON_LEVELABLE_ABILITY_NAMES,
-        )
 
         abilities_sec = vocab.get("abilities") or {}
         abilities_by_id = abilities_sec.get("by_id") or {}
@@ -804,7 +809,7 @@ def _encode_match_row_into_arrays(
         (
             raw_dmg_rec_row[p_i] is not None
             and float(raw_dmg_rec_row[p_i]) == 0.0
-            and (int(deaths_row[p_i] or 0) > 0 or int(hero_ids_row[p_i]) == 150)
+            and (int(deaths_row[p_i] or 0) > 0 or int(hero_ids_row[p_i]) == BEX_HERO_ID)
         )
         for p_i in range(10)
     ]
@@ -902,30 +907,6 @@ def _encode_match_row_into_arrays(
     is_pro_flag = bool(row.get("is_pro", False))
     arrays["sample_weight"][idx] = pro_sample_weight if is_pro_flag else 1.0
     arrays["is_pro_meta"][idx] = is_pro_flag
-
-
-def _encode_match_row_into_tensors(
-    tensors: dict[str, torch.Tensor],
-    idx: int,
-    row: dict[str, Any],
-    v: VocabIndex,
-    *,
-    max_item_len: int,
-    pro_sample_weight: float,
-    skill_mask: torch.Tensor,
-    zero_tier_lookup: Mapping[int, Mapping[int, int | None]],
-) -> None:
-    """Encode one v2 match dict directly into row idx of pre-allocated tensor dict."""
-    _encode_match_row_into_arrays(
-        _tensors_to_numpy_views(tensors),
-        idx,
-        row,
-        v,
-        max_item_len=max_item_len,
-        pro_sample_weight=pro_sample_weight,
-        skill_mask_py=skill_mask.tolist(),
-        zero_tier_lookup=zero_tier_lookup,
-    )
 
 
 def _apply_skill_mask_clamp(
@@ -1029,6 +1010,7 @@ class DotaDraftDataset(Dataset[dict[str, torch.Tensor]]):
         *,
         max_item_len: int = 12,
         pro_sample_weight: float = 1.0,
+        recency_min_weight: float = 1.0,
     ) -> DotaDraftDataset:
         """Construct a DotaDraftDataset directly around pre-allocated tensors."""
         obj = cls.__new__(cls)
@@ -1036,6 +1018,7 @@ class DotaDraftDataset(Dataset[dict[str, torch.Tensor]]):
         obj.vidx = vocab_index
         obj.max_item_len = int(max_item_len)
         obj.pro_sample_weight = float(pro_sample_weight)
+        obj.recency_min_weight = float(recency_min_weight)
         obj._tensors = tensors
         obj._num_samples = int(tensors["hero_idx"].shape[0])
         return obj
@@ -1290,14 +1273,22 @@ def build_streaming_datasets(
 
     _apply_skill_mask_clamp(train_tensors, skill_mask)
     train_ds = DotaDraftDataset.from_tensors(
-        train_tensors, vocab_index, max_item_len=max_item_len, pro_sample_weight=pro_sample_weight
+        train_tensors,
+        vocab_index,
+        max_item_len=max_item_len,
+        pro_sample_weight=pro_sample_weight,
+        recency_min_weight=recency_min_weight,
     )
     num_pro = int(train_tensors["is_pro_meta"].sum().item())
     val_ds: DotaDraftDataset | None = None
     if val_tensors is not None:
         _apply_skill_mask_clamp(val_tensors, skill_mask)
         val_ds = DotaDraftDataset.from_tensors(
-            val_tensors, vocab_index, max_item_len=max_item_len, pro_sample_weight=1.0
+            val_tensors,
+            vocab_index,
+            max_item_len=max_item_len,
+            pro_sample_weight=1.0,
+            recency_min_weight=1.0,
         )
         num_pro += int(val_tensors["is_pro_meta"].sum().item())
 

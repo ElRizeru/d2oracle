@@ -9,8 +9,6 @@ venv
 /training
 /checkpoints
 /exports
-runs
-wandb
 node_modules
 *.sqlite*
 *.db*
@@ -20,5 +18,4 @@ __pycache__
 *.py[cod]
 .pytest_cache
 .ruff_cache
-.mypy_cache
 .DS_Store

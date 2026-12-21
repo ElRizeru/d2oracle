@@ -214,7 +214,10 @@ class CausalSkillHead(nn.Module):
         return base_raw + delta
 
 
-def _derive_skill_rank_caps_from_mask(skill_mask: torch.Tensor) -> torch.Tensor:
+def _derive_skill_rank_caps_from_mask(
+    skill_mask: torch.Tensor,
+    invoker_idx: int | None = None,
+) -> torch.Tensor:
     """Derive [H+1, 18, C] legal cumulative rank caps from hero skill_mask."""
     n_heroes, n_lvls, num_cls = skill_mask.shape
     mask_b = skill_mask.bool()
@@ -222,6 +225,9 @@ def _derive_skill_rank_caps_from_mask(skill_mask: torch.Tensor) -> torch.Tensor:
 
     basic_caps = torch.tensor(
         [min(4, (lvl + 1) // 2) for lvl in range(1, n_lvls + 1)], dtype=torch.float32
+    )
+    invoker_orb_caps = torch.tensor(
+        [min(8, (lvl + 1) // 2) for lvl in range(1, n_lvls + 1)], dtype=torch.float32
     )
     std_ult_caps = torch.tensor([0] * 5 + [1] * 6 + [2] * 6 + [3], dtype=torch.float32)[:n_lvls]
     meepo_ult_caps = torch.tensor([0] + [1] * 8 + [2] * 7 + [3] * 2, dtype=torch.float32)[:n_lvls]
@@ -237,6 +243,11 @@ def _derive_skill_rank_caps_from_mask(skill_mask: torch.Tensor) -> torch.Tensor:
         caps[is_basic, :, c] = basic_caps
         caps[is_meepo_ult, :, c] = meepo_ult_caps
         caps[is_std_ult, :, c] = std_ult_caps
+
+    if invoker_idx is not None and 0 < invoker_idx < n_heroes:
+        for c in range(min(3, skill_cls_end)):
+            if mask_b[invoker_idx, 0, c]:
+                caps[invoker_idx, :, c] = invoker_orb_caps
 
     if num_cls >= 2:
         attr_valid = mask_b[:, :, num_cls - 1].any(dim=1)
@@ -475,7 +486,7 @@ class D2OracleEncoder(nn.Module):
             skill_rank_caps.to(torch.float32)
             if skill_rank_caps is not None
             else _derive_skill_rank_caps_from_mask(skill_mask)
-        )
+        )  # Pass vidx.build_skill_rank_caps() for exact Invoker orb caps.
         self.register_buffer("skill_rank_caps", caps)
 
     def _stage1_submodules(self) -> tuple[nn.Module, ...]:
@@ -807,6 +818,25 @@ class D2OracleEncoder(nn.Module):
             dim=-1,
         )
 
+    def _build_slot_rel_bias(
+        self,
+        is_radiant: torch.Tensor,
+        same_team_bias: torch.Tensor,
+        opp_team_bias: torch.Tensor,
+        self_bias: torch.Tensor,
+    ) -> torch.Tensor:
+        """Build [B, H, 10, 10] side-equivariant slot-to-slot relative attention bias."""
+        rad_f = is_radiant.to(torch.float32)
+        dire_f = 1.0 - rad_f
+        same = rad_f.unsqueeze(2) * rad_f.unsqueeze(1) + dire_f.unsqueeze(2) * dire_f.unsqueeze(1)
+        off_diag = self.pair_off_diag
+        diag = 1.0 - off_diag
+        return (
+            (same * off_diag).unsqueeze(1) * same_team_bias
+            + ((1.0 - same) * off_diag).unsqueeze(1) * opp_team_bias
+            + diag.unsqueeze(1) * self_bias
+        )
+
     def _encode_stage2_memory(
         self,
         s1_slot_memory: torch.Tensor,
@@ -835,15 +865,8 @@ class D2OracleEncoder(nn.Module):
         out = self.stage2_norm(modulated + delta)
 
         if len(self.stage2_layers) > 0:
-            rad_f = is_radiant.to(torch.float32)
-            dire_f = 1.0 - rad_f
-            same = rad_f.unsqueeze(2) * rad_f.unsqueeze(1) + dire_f.unsqueeze(2) * dire_f.unsqueeze(1)
-            off_diag = self.pair_off_diag
-            diag = 1.0 - off_diag
-            s2_rel_bias = (
-                (same * off_diag).unsqueeze(1) * self.s2_same_team_bias
-                + ((1.0 - same) * off_diag).unsqueeze(1) * self.s2_opp_team_bias
-                + diag.unsqueeze(1) * self.s2_self_bias
+            s2_rel_bias = self._build_slot_rel_bias(
+                is_radiant, self.s2_same_team_bias, self.s2_opp_team_bias, self.s2_self_bias
             )  # [B, H, 10, 10]
             s2_key_bias = ((1.0 - (hero_idx > 0).to(torch.float32)) * -1e4).view(bsz, 1, 1, 10)
             s2_attn_bias = s2_rel_bias + s2_key_bias
@@ -869,19 +892,8 @@ class D2OracleEncoder(nn.Module):
         x = self.emb_drop(torch.cat([cls, slot_emb], dim=1))
 
         # Side-equivariant relative attention bias + <PAD> key masking
-        rad_f = is_radiant.to(torch.float32)
-        dire_f = 1.0 - rad_f
-        same = rad_f.unsqueeze(2) * rad_f.unsqueeze(1) + dire_f.unsqueeze(2) * dire_f.unsqueeze(1)
-        off_diag = self.pair_off_diag
-        diag = 1.0 - off_diag
-        same_other = (same * off_diag).unsqueeze(1)
-        opp_other = ((1.0 - same) * off_diag).unsqueeze(1)
-        self_mask = diag.unsqueeze(1)
-
-        slot_to_slot = (
-            same_other * self.s1_same_team_bias
-            + opp_other * self.s1_opp_team_bias
-            + self_mask * self.s1_self_bias
+        slot_to_slot = self._build_slot_rel_bias(
+            is_radiant, self.s1_same_team_bias, self.s1_opp_team_bias, self.s1_self_bias
         )  # [B, H, 10, 10]
         top_row = torch.cat(
             [
@@ -1173,7 +1185,7 @@ class D2OracleItemDecoder(nn.Module):
         target_slot_idx: torch.Tensor,
         item_seq: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Predict next_item_logits [N, T, V] and next_item_minutes [N, T]."""
+        """Predict next_item_logits [N, T, V] and next_item_minutes [N, T, V]."""
         seq_len = item_seq.shape[1]
         gather_idx = target_slot_idx.view(-1, 1, 1).expand(-1, 1, self.spec.d_model)
         target_ctx = self.target_proj(torch.gather(slot_memory, dim=1, index=gather_idx))
@@ -1212,13 +1224,6 @@ class D2OracleModel(nn.Module):
     def set_stage1_frozen(self, frozen: bool) -> None:
         """Freeze or unfreeze Stage-1 backbone & heads while keeping Stage-2/decoder trainable."""
         self.encoder.set_stage1_frozen(frozen)
-
-    def train(self, mode: bool = True) -> D2OracleModel:
-        super().train(mode)
-        if mode and self.encoder._stage1_frozen:
-            for mod in self.encoder._stage1_submodules():
-                mod.eval()
-        return self
 
     def forward_stage1(
         self,
@@ -1298,7 +1303,7 @@ class D2OracleModel(nn.Module):
         """Autoregressively decode greedy key item IDs and minutes for all 10 slots."""
         self.eval()
         bsz, _, d = slot_memory.shape
-        steps = max_steps or (self.spec.max_item_len - 1)
+        steps = self.spec.max_item_len - 1 if max_steps is None else max_steps
         eff_eos_penalty = float(self.spec.eos_logit_penalty if eos_penalty is None else eos_penalty)
         if eos_stop_prob is None:
             raw_stop: float | Sequence[float] = (
@@ -1322,7 +1327,7 @@ class D2OracleModel(nn.Module):
         )
 
         n_streams = bsz * 10
-        if isinstance(raw_stop, Sequence):
+        if isinstance(raw_stop, Sequence) and not isinstance(raw_stop, (str, bytes)):
             if len(raw_stop) != 5:
                 raise ValueError(f"eos_stop_prob_by_pos must have 5 entries, got {len(raw_stop)}")
             stop_table = torch.tensor([float(x) for x in raw_stop], device=device, dtype=torch.float32)

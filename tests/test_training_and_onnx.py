@@ -43,6 +43,7 @@ from training.dataset import (
     split_rows_train_val,
 )
 from training.diagnostics import (
+    _skill_legality_stats,
     build_model_summary_metadata,
     collect_validation_diagnostics,
     format_sample_comparison,
@@ -56,7 +57,12 @@ from training.losses import (
     compute_multitask_loss,
     compute_multitask_loss_tensors,
 )
-from training.model import CausalSkillHead, D2OracleEncoder, D2OracleModel
+from training.model import (
+    CausalSkillHead,
+    D2OracleEncoder,
+    D2OracleModel,
+    _derive_skill_rank_caps_from_mask,
+)
 from training.train import (
     _compute_val_selection_score,
     _optimizer_step,
@@ -711,7 +717,6 @@ def test_attribute_bonus_with_is_talent_maps_to_slot_attr_and_aid_zero_handling(
 ) -> None:
     vidx = VocabIndex(sample_vocab)
     row = _make_training_row(match_id=9001, start_datetime=1794600000)
-    row["ability_learn_ids"][0] = [5003, 0, 999999, ATTRIBUTE_BONUS_ABILITY_ID, 0, 0]
     row["ability_learn_levels"][0] = [1, 8, 12, 14, 17, 18]
     row["ability_learn_times"][0] = [60, 420, 720, 900, 1140, 1200]
     row["ability_learn_ranks"][0] = [1, 1, 1, 1, 1, 1]
@@ -749,8 +754,8 @@ def test_attribute_bonus_with_is_talent_maps_to_slot_attr_and_aid_zero_handling(
     unshifted_sample = DotaDraftDataset([shifted], vidx_ult)[0]
     assert unshifted_sample["skill_targets"][0, 9].item() == 2   # Lv 10 = 10th skill (7314)
     assert unshifted_sample["skill_targets"][0, 10].item() == 2  # Lv 11 = 11th skill (7314)
-    assert unshifted_sample["skill_targets"][0, 11].item() == 3  # Lv 12 = Ult rank 2 (5006)!
-    assert unshifted_sample["skill_targets"][0, 17].item() == 3  # Lv 18 = Ult rank 3 (5006)!
+    assert unshifted_sample["skill_targets"][0, 11].item() == 3  # Lv 12 = Ult rank 2 (5006)
+    assert unshifted_sample["skill_targets"][0, 17].item() == 3  # Lv 18 = Ult rank 3 (5006)
     assert unshifted_sample["talent_targets"][0, :2].tolist() == [0, 0]
 
 
@@ -1075,7 +1080,7 @@ def test_infer_zero_talent_tiers_and_recovery_without_val_leakage(
         r = _make_training_row(match_id=9200 + i, start_datetime=1794602000 + i * 60)
         # Keep only one AM slot (0) and one Hero-12 slot (2); remaining slots are Largo (155) with full choices
         r["hero_ids"] = [1, 155, 12, 155, 155, 155, 155, 155, 155, 155]
-        # Slot 0: AM with T10=[0: 16], T15=both, T20=[0: 2] (<15 -> must NOT be marked!), T25=both, aid=0 at lvl>=10
+        # Slot 0: AM with T10=[0: 16], T15=both, T20=[0: 2] (<15 -> must NOT be marked), T25=both, aid=0 at lvl>=10
         am_ab = [5003, 1495, 6800 if i % 2 == 0 else 665, 6012 if i % 2 == 0 else 6353, 0]
         am_lvl = [1, 10, 15, 25, 11]
         if i < 2:
@@ -2610,7 +2615,7 @@ def test_skill_rank_penalty_enforces_hero_specific_ultimate_caps(
     illegal_ult["skill_logits"][:, :, 3, 1] = 20.0
     illegal_ult["skill_logits"][:, :, 4, 0] = 20.0
     illegal_ult["skill_logits"][:, :, 5, 3] = 20.0  # rank 1 ult at lvl 6 (legal)
-    illegal_ult["skill_logits"][:, :, 6, 3] = 20.0  # rank 2 ult at lvl 7 (ILLEGAL! cap=1)
+    illegal_ult["skill_logits"][:, :, 6, 3] = 20.0  # rank 2 ult at lvl 7 (illegal, cap=1)
 
     _, sc_no_pen = compute_multitask_loss(illegal_ult, batch, cfg_no_pen, stage_mode="stage2")
     _, sc_pen = compute_multitask_loss(illegal_ult, batch, cfg_pen, stage_mode="stage2")
@@ -2643,7 +2648,7 @@ def test_item_ce_masked_label_smoothing_zero_pad_bos_and_already_bought() -> Non
     assert float(dist[0, 0, 0, 4].item()) == pytest.approx(0.10 / 5.0, abs=1e-6)
     assert float(dist[0, 0, 0].sum().item()) == pytest.approx(1.0, abs=1e-6)
 
-    # Step 1 (target=5, item 3 already bought in item_in[:, :, 1]): item 3 gets 0.0 smoothing mass!
+    # Step 1 (target=5, item 3 already bought in item_in[:, :, 1]): item 3 gets 0.0 smoothing mass
     assert float(dist[0, 0, 1, 3].item()) == 0.0
     assert float(dist[0, 0, 1, EOS_ITEM_ID].item()) == 0.0
     assert float(dist[0, 0, 1, 5].item()) == pytest.approx(0.90 + 0.10 / 4.0, abs=1e-6)
@@ -2750,7 +2755,7 @@ def test_recency_weights_eos_by_pos_int8_quantization_and_snapshot_utc(
         res["val_ds"],
         vidx,
         cfg,
-        max_eval_matches=2,  # Intentionally smaller than len(val_ds)=4 to prove full-val Stage 1!
+        max_eval_matches=2,  # Intentionally smaller than len(val_ds)=4 to check full-val Stage 1
         max_decode_matches=2,
     )
     assert diag["win_calibration"]["count"] == len(res["val_ds"]) == 4
@@ -2800,7 +2805,7 @@ def test_training_dataset_masks_incomplete_stratz_items_and_broken_bex() -> None
         vocab=vocab,
     )
     assert res.valid and res.record is not None
-    row = json.loads(json.dumps(res.record))
+    row = copy.deepcopy(res.record)
 
     row["key_item_ids"][0] = [50]
     row["key_item_times"][0] = [420]
@@ -2819,3 +2824,119 @@ def test_training_dataset_masks_incomplete_stratz_items_and_broken_bex() -> None
     assert float(sample["combat_share_mask"][0, 2]) == 0.0
     assert float(sample["lead10_mask"][0]) == 1.0
     assert float(sample["lead10_mask"][1]) == 0.0
+
+
+def test_invoker_orb_rank_caps_in_model_and_diagnostics(sample_vocab: dict[str, Any]) -> None:
+    vocab = copy.deepcopy(sample_vocab)
+    inv_idx = int(vocab["heroes"]["num_heroes"]) + 1
+    vocab["heroes"]["num_heroes"] = inv_idx
+    vocab["heroes"]["id_to_idx"]["74"] = inv_idx
+    vocab["heroes"]["by_id"]["74"] = {
+        "idx": inv_idx,
+        "name": "invoker",
+        "display_name": "Invoker",
+        "skill_ability_ids": [5370, 5371, 5372],
+        "talent_tiers": {"10": [], "15": [], "20": [], "25": []},
+    }
+    for sid, nm in ((5370, "invoker_quas"), (5371, "invoker_wex"), (5372, "invoker_exort")):
+        vocab["abilities"]["by_id"][str(sid)] = {
+            "id": sid,
+            "name": nm,
+            "display_name": nm,
+            "is_talent": False,
+            "is_innate": False,
+            "is_levelable": True,
+            "is_ultimate": False,
+            "img": None,
+        }
+
+    vidx = VocabIndex(vocab)
+    skill_mask = vidx.build_skill_mask()
+    expected_caps = vidx.build_skill_rank_caps()
+    derived_caps = _derive_skill_rank_caps_from_mask(skill_mask, invoker_idx=inv_idx)
+    assert torch.equal(derived_caps[inv_idx], expected_caps[inv_idx])
+    assert derived_caps[inv_idx, 0, 0].item() == 1.0
+    assert derived_caps[inv_idx, 1, 0].item() == 1.0
+    assert derived_caps[inv_idx, 14, 0].item() == 8.0
+
+    # Illegal: Quas picked at both level 1 and level 2 (rank 2 > cap 1 at level 2).
+    hero_idx = torch.full((1, 10), 1, dtype=torch.long)
+    hero_idx[0, 0] = inv_idx
+    skill_targets = torch.full((1, 10, 18), IGNORE_INDEX, dtype=torch.long)
+    skill_targets[0, 0, :2] = 0
+    logits_bad = torch.full((1, 10, 18, vidx.num_skill_classes), -20.0)
+    logits_bad[0, 0, 0, 0] = 20.0
+    logits_bad[0, 0, 1, 0] = 20.0
+    stats_bad = _skill_legality_stats(logits_bad, skill_targets, hero_idx, vidx, skill_mask)
+    assert stats_bad["rank_rule_violation_rate"] == pytest.approx(0.5)
+
+    # Legal: Quas reaches rank 5 at level 9 (cap 5 under min(8, (lvl + 1) // 2)).
+    skill_targets_ok = torch.full((1, 10, 18), IGNORE_INDEX, dtype=torch.long)
+    skill_targets_ok[0, 0, :9] = torch.tensor([0, 1, 0, 1, 0, 1, 0, 1, 0])
+    logits_ok = torch.full((1, 10, 18, vidx.num_skill_classes), -20.0)
+    for lvl_i, cls_i in enumerate([0, 1, 0, 1, 0, 1, 0, 1, 0]):
+        logits_ok[0, 0, lvl_i, cls_i] = 20.0
+    stats_ok = _skill_legality_stats(logits_ok, skill_targets_ok, hero_idx, vidx, skill_mask)
+    assert stats_ok["rank_rule_violation_rate"] == 0.0
+
+
+def test_resume_auto_schedule_and_from_tensors_recency(
+    tmp_path: Path, sample_vocab: dict[str, Any]
+) -> None:
+    vidx = VocabIndex(sample_vocab)
+    rows = [_make_training_row(match_id=99100 + i, start_datetime=1794800000 + i * 60) for i in range(12)]
+    train_rows, val_rows = split_rows_train_val(rows, val_split=0.2, seed=42)
+    train_ds = DotaDraftDataset(train_rows, vidx, max_item_len=8, recency_min_weight=0.65)
+    ds_from_t = DotaDraftDataset.from_tensors(
+        train_ds._tensors, vidx, max_item_len=8, recency_min_weight=0.65
+    )
+    assert ds_from_t.recency_min_weight == pytest.approx(0.65)
+
+    cfg = TrainingConfig(
+        checkpoint_dir=tmp_path / "ckpt_sched",
+        data_dir=tmp_path / "data",
+        export_dir=tmp_path / "export",
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=1,
+        stage2_num_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        max_item_len=8,
+        batch_size=4,
+        epochs=2,
+        two_phase=False,
+        auto_schedule=True,
+        target_stage2_steps=500,
+        fm_l2_weight=3e-3,
+        tune_eos_by_pos=False,
+        use_amp=False,
+        resume=False,
+    )
+    first_res = train_from_rows(train_rows, val_rows, sample_vocab, cfg)
+    sched_cfg = first_res["resolved_config"]
+    last_pt = cfg.checkpoint_dir / "last.pt"
+    ckpt = torch.load(last_pt, map_location="cpu", weights_only=True)
+    assert ckpt["schedule_config"]["epochs"] == sched_cfg.epochs
+    assert ckpt["schedule_config"]["batch_size"] == sched_cfg.batch_size
+    assert ckpt["schedule_config"]["fm_l2_weight"] == pytest.approx(sched_cfg.fm_l2_weight)
+
+    # Resuming with auto_schedule=True restores the saved schedule instead of unscheduled cfg.
+    cfg_resume = copy.deepcopy(cfg)
+    cfg_resume.epochs = 2
+    cfg_resume.batch_size = 2
+    cfg_resume.fm_l2_weight = 1e-1
+    cfg_resume.resume = True
+    resumed = train_from_rows(train_rows, val_rows, sample_vocab, cfg_resume)
+    assert resumed["resolved_config"].epochs == sched_cfg.epochs
+    assert resumed["resolved_config"].batch_size == sched_cfg.batch_size
+    assert resumed["resolved_config"].fm_l2_weight == pytest.approx(sched_cfg.fm_l2_weight)
+
+    # Legacy checkpoint without schedule_config falls back to resolve_adaptive_training_schedule.
+    legacy = torch.load(last_pt, map_location="cpu", weights_only=True)
+    legacy.pop("schedule_config")
+    torch.save(legacy, last_pt)
+    expected_legacy = resolve_adaptive_training_schedule(len(train_rows), cfg_resume)
+    resumed_legacy = train_from_rows(train_rows, val_rows, sample_vocab, cfg_resume)
+    assert resumed_legacy["resolved_config"].epochs == expected_legacy.epochs
+    assert resumed_legacy["resolved_config"].batch_size == expected_legacy.batch_size

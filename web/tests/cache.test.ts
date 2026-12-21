@@ -31,20 +31,20 @@ function makeModelConfig(overrides: Partial<ModelConfigJson> = {}): ModelConfigJ
     slot_attr: 15,
     d_model: 192,
     nhead: 6,
-    num_encoder_layers: 3,
+    num_encoder_layers: 2,
     num_decoder_layers: 2,
-    dim_feedforward: 512,
+    dim_feedforward: 384,
     dropout: 0.1,
     target_scales: {
       duration_center_min: 35,
       duration_scale_min: 10,
       min_match_duration_min: 15,
-      max_duration_override_min: 90,
+      max_duration_override_min: 120,
       gold_xp_lead_scale: 1000,
       dpm_hpm_scale: 100,
       gpm_xpm_scale: 100,
       item_time_scale_min: 10,
-      heal_share_min_team_sum: 2000,
+      heal_share_min_team_sum: 500,
     },
     model_summary: {
       trained_at_utc: "2026-12-05T22:03:58.497980+00:00",
@@ -86,7 +86,7 @@ function makeVocab(gameVersionId: number = 192, gameVersionName: string = "7.42a
       num_heroes: 1,
     },
     items: {
-      special_tokens: { PAD: 0, BOS: 1, EOS: 2 },
+      special_tokens: { "<PAD>": 0, "<BOS>": 1, "<EOS>": 2 },
       by_id: {},
       id_to_idx: {},
       idx_to_id: [0, 0, 0],
@@ -204,6 +204,22 @@ describe("model bundle cache busting", () => {
 
     // Entry is stored in v2 CacheStorage under the exact versioned URL.
     expect(stores.get(MODEL_CACHE_NAME)?.has(expectedVocabUrl)).toBe(true);
+
+    // Repeating loadOracleMetadata reuses the cached metadata without re-fetching.
+    const meta2 = await loadOracleMetadata(baseUrl, false);
+    expect(meta2).toBe(meta1);
+    expect(fetchCalls).toHaveLength(2);
+
+    // Re-importing with a cold in-memory cache still reuses vocab.json from v2 CacheStorage.
+    vi.resetModules();
+    const freshInference = await import("../src/ml/inference");
+    const meta3 = await freshInference.loadOracleMetadata(baseUrl, false);
+    expect(meta3.modelConfig.game_version_name).toBe("7.42a");
+    expect(fetchCalls).toEqual([
+      { url: `${baseUrl}/model_config.json`, cache: "no-cache" },
+      { url: expectedVocabUrl, cache: "no-cache" },
+      { url: `${baseUrl}/model_config.json`, cache: "no-cache" },
+    ]);
   });
 
   it("evicts vocab.json from CacheStorage if metadata validation fails due to patch mismatch", async () => {

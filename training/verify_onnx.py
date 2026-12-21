@@ -14,24 +14,16 @@ import onnx
 import onnxruntime as ort
 import torch
 
-from training.config import DPM_HPM_SCALE, GOLD_XP_LEAD_SCALE, GPM_XPM_SCALE
+from training.config import (
+    CS_PER_MIN_SCALE,
+    DPM_HPM_SCALE,
+    GOLD_XP_LEAD_SCALE,
+    GPM_XPM_SCALE,
+)
 from training.dataset import BOS_ITEM_ID, EOS_ITEM_ID
-from training.export_onnx import load_model_from_checkpoint
+from training.export_onnx import ENCODER_OUTPUT_NAMES, load_model_from_checkpoint
 
 logger = logging.getLogger("d2oracle.verify_onnx")
-
-ENCODER_OUTPUT_NAMES: tuple[str, ...] = (
-    "win_prob",
-    "duration_quantiles",
-    "lane_probs",
-    "lead10",
-    "combat_rates",
-    "combat_shares",
-    "econ_kda_quantiles",
-    "skill_logits",
-    "talent_logits",
-    "slot_memory",
-)
 
 
 def _output_scale_array(name: str) -> float | np.ndarray:
@@ -42,7 +34,7 @@ def _output_scale_array(name: str) -> float | np.ndarray:
         return DPM_HPM_SCALE
     if name == "econ_kda_quantiles":
         return np.array(
-            [GPM_XPM_SCALE, GPM_XPM_SCALE, 1.0, 1.0, 1.0, 1.0],
+            [GPM_XPM_SCALE, GPM_XPM_SCALE, CS_PER_MIN_SCALE, 1.0, 1.0, 1.0],
             dtype=np.float32,
         )[None, None, :, None]
     return 1.0
@@ -67,7 +59,7 @@ def decode_items_onnx_greedy(
     eff_max_min = float(max_minute) if (max_minute is not None and max_minute > 0.0) else None
 
     n_streams = bsz * 10
-    if isinstance(eos_stop_prob, Sequence):
+    if isinstance(eos_stop_prob, Sequence) and not isinstance(eos_stop_prob, (str, bytes)):
         if len(eos_stop_prob) != 5:
             raise ValueError(
                 f"eos_stop_prob_by_pos must have 5 entries, got {len(eos_stop_prob)}"
@@ -171,11 +163,9 @@ def verify_onnx_parity(
     model, spec, vocab = load_model_from_checkpoint(checkpoint_path, vocab=vocab)
 
     export_mc_path = export_dir / "model_config.json"
-    export_mc: dict[str, Any] = (
-        json.loads(export_mc_path.read_text(encoding="utf-8"))
-        if export_mc_path.exists()
-        else {}
-    )
+    if not export_mc_path.exists():
+        raise FileNotFoundError(f"model_config.json not found in {export_dir}")
+    export_mc: dict[str, Any] = json.loads(export_mc_path.read_text(encoding="utf-8"))
     is_quantized = (
         bool(quantized)
         if quantized is not None
@@ -230,7 +220,8 @@ def verify_onnx_parity(
             for name, pt_tensor, ort_arr in zip(
                 ENCODER_OUTPUT_NAMES, pt_tuple, ort_tuple, strict=True
             ):
-                assert np.all(np.isfinite(ort_arr)), f"Non-finite ONNX output on '{name}'"
+                if not np.all(np.isfinite(ort_arr)):
+                    raise AssertionError(f"Non-finite ONNX output on '{name}'")
                 scale = _output_scale_array(name)
                 norm_diff = float(np.max(np.abs(pt_tensor.numpy() - ort_arr) / scale))
                 max_diffs[name] = max(max_diffs.get(name, 0.0), norm_diff)
@@ -242,18 +233,27 @@ def verify_onnx_parity(
 
             # Structural invariants check
             dur_q = ort_by_name["duration_quantiles"]
-            assert np.all(dur_q[:, 0] >= 15.0 - 1e-5)
-            assert np.all(dur_q[:, 0] <= dur_q[:, 1] + 1e-5)
-            assert np.all(dur_q[:, 1] <= dur_q[:, 2] + 1e-5)
+            if not np.all(dur_q[:, 0] >= 15.0 - 1e-5):
+                raise AssertionError("duration_quantiles p25 below minimum match duration")
+            if not np.all(dur_q[:, 0] <= dur_q[:, 1] + 1e-5):
+                raise AssertionError("duration_quantiles violated p25 <= p50")
+            if not np.all(dur_q[:, 1] <= dur_q[:, 2] + 1e-5):
+                raise AssertionError("duration_quantiles violated p50 <= p75")
 
             econ_q = ort_by_name["econ_kda_quantiles"]
-            assert np.all(econ_q >= -1e-5)
-            assert np.all(econ_q[..., 0] <= econ_q[..., 1] + 1e-4)
-            assert np.all(econ_q[..., 1] <= econ_q[..., 2] + 1e-4)
+            if not np.all(econ_q >= -1e-5):
+                raise AssertionError("econ_kda_quantiles produced negative values")
+            if not np.all(econ_q[..., 0] <= econ_q[..., 1] + 1e-4):
+                raise AssertionError("econ_kda_quantiles violated p25 <= p50")
+            if not np.all(econ_q[..., 1] <= econ_q[..., 2] + 1e-4):
+                raise AssertionError("econ_kda_quantiles violated p50 <= p75")
 
-            assert np.all(ort_by_name["combat_rates"] >= -1e-5)
-            assert np.allclose(ort_by_name["lane_probs"].sum(axis=-1), 1.0, atol=1e-4)
-            assert np.allclose(ort_by_name["combat_shares"].sum(axis=2), 1.0, atol=1e-4)
+            if not np.all(ort_by_name["combat_rates"] >= -1e-5):
+                raise AssertionError("combat_rates produced negative values")
+            if not np.allclose(ort_by_name["lane_probs"].sum(axis=-1), 1.0, atol=1e-4):
+                raise AssertionError("lane_probs do not sum to 1")
+            if not np.allclose(ort_by_name["combat_shares"].sum(axis=2), 1.0, atol=1e-4):
+                raise AssertionError("combat_shares do not sum to 1")
 
             ort_skill = ort_by_name["skill_logits"]
             for b in range(bsz):
@@ -261,8 +261,10 @@ def verify_onnx_parity(
                     h_idx = int(hero_idx_np[b, s])
                     expected_mask = model.encoder.skill_mask_bias[h_idx].numpy()
                     illegal = expected_mask < -1000.0
-                    if np.any(illegal):
-                        assert float(np.max(ort_skill[b, s][illegal])) < -5000.0
+                    if np.any(illegal) and float(np.max(ort_skill[b, s][illegal])) >= -5000.0:
+                        raise AssertionError(
+                            f"Illegal skill action unmasked for hero_idx={h_idx} (b={b}, s={s})"
+                        )
 
         # Verify Stage 1 invariance & Stage 2 scenario responsiveness across duration_override
         auto_out = mode_outputs[0.0]
@@ -310,7 +312,8 @@ def verify_onnx_parity(
                     ("next_item_logits", (pt_ilog.numpy(), ort_ilog)),
                     ("next_item_minutes", (pt_imin.numpy(), ort_imin)),
                 ):
-                    assert np.all(np.isfinite(ort_arr)), f"Non-finite ONNX decoder output '{name}'"
+                    if not np.all(np.isfinite(ort_arr)):
+                        raise AssertionError(f"Non-finite ONNX decoder output '{name}'")
                     diff = float(np.max(np.abs(pt_arr - ort_arr)))
                     max_diffs[name] = max(max_diffs.get(name, 0.0), diff)
                     if diff > eff_atol:
@@ -335,9 +338,17 @@ def verify_onnx_parity(
                 eos_stop_prob=eff_stop_prob,
                 max_minute=max_min_arg,
             )
-            assert np.all(np.isfinite(ort_mins)), "Non-finite greedy item minutes"
-            if max_min_arg is not None and ort_mins.shape[2] > 1:
-                assert float(np.max(ort_mins[:, :, 1:])) <= max_min_arg + 1e-4
+            if not np.all(np.isfinite(ort_mins)):
+                raise AssertionError("Non-finite greedy item minutes")
+            if (
+                max_min_arg is not None
+                and ort_mins.shape[2] > 1
+                and float(np.max(ort_mins[:, :, 1:])) > max_min_arg + 1e-4
+            ):
+                raise AssertionError(
+                    f"Greedy item minutes exceeded max_minute={max_min_arg}: "
+                    f"{float(np.max(ort_mins[:, :, 1:]))}"
+                )
             if not is_quantized:
                 if not np.array_equal(pt_ids.numpy(), ort_ids):
                     raise AssertionError(
@@ -449,6 +460,17 @@ def verify_onnx_parity(
                 raise AssertionError(
                     f"ONNX Stage-2 side-symmetry violated on '{s2_key}': max_norm_diff={sym_diff:.6e}"
                 )
+        ort_share_swapped_a = np.concatenate(
+            [ort_sym_a["combat_shares"][:, 1:2], ort_sym_a["combat_shares"][:, 0:1]], axis=1
+        )
+        ort_share_sym_diff = float(
+            np.max(np.abs(ort_sym_b["combat_shares"] - ort_share_swapped_a))
+        )
+        if ort_share_sym_diff > max(eff_atol, 1e-4):
+            raise AssertionError(
+                f"ONNX Stage-2 side-symmetry violated on 'combat_shares': "
+                f"max_diff={ort_share_sym_diff:.6e}"
+            )
 
     # ---- Partial-draft finite / zero-slot cleanliness check ----
     h0 = valid_hero_indices[0]
@@ -495,11 +517,13 @@ def verify_onnx_parity(
 
     # Empty slots must have zeroed slot_memory and near-zero combat_shares on partially filled teams
     empty_mask = partial_heroes == 0
-    if not is_quantized:
-        assert float(np.max(np.abs(ort_part_map["slot_memory"][empty_mask]))) < 1e-5
+    if not is_quantized and float(np.max(np.abs(ort_part_map["slot_memory"][empty_mask]))) >= 1e-5:
+        raise AssertionError("Empty partial-draft slots have non-zero slot_memory")
     # Row 1 Radiant has 2 active slots (0, 1) and 3 empty slots (2, 3, 4)
-    assert float(np.max(ort_part_map["combat_shares"][1, 0, 2:, :])) < 1e-3
-    assert np.allclose(ort_part_map["combat_shares"][1, 0, :2, :].sum(axis=0), 1.0, atol=1e-3)
+    if float(np.max(ort_part_map["combat_shares"][1, 0, 2:, :])) >= 1e-3:
+        raise AssertionError("Empty partial-draft slots received non-negligible combat_shares")
+    if not np.allclose(ort_part_map["combat_shares"][1, 0, :2, :].sum(axis=0), 1.0, atol=1e-3):
+        raise AssertionError("Active partial-draft combat_shares do not sum to 1")
 
     # Decoder on partial-draft slot_memory must also stay strictly finite
     part_dec_logits, part_dec_mins = dec_sess.run(

@@ -15,7 +15,6 @@ services:
       SQLITE_PATH: /app/data/d2oracle.sqlite3
       PARQUET_DIR: /app/data/shards
       CONSTANTS_CACHE_DIR: /app/data/constants
-      HF_HOME: /app/data/hf_cache
     volumes:
       - collector_data:/app/data
     logging:

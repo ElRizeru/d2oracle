@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import httpx
 import pytest
 import respx
@@ -106,7 +104,7 @@ async def test_steam_private_history_and_live_endpoints() -> None:
     assert len(league) == 1 and league[0]["match_id"] == 9096002
 
 
-async def test_steam_redacts_api_key_on_errors_and_respects_day_cap(tmp_path: Path) -> None:
+async def test_steam_redacts_api_key_on_errors_and_respects_day_cap() -> None:
     secret = "TEST_SECRET_STEAM_KEY_98765"
 
     def err_handler(request: httpx.Request) -> httpx.Response:
@@ -124,9 +122,8 @@ async def test_steam_redacts_api_key_on_errors_and_respects_day_cap(tmp_path: Pa
         async with httpx.AsyncClient() as http_client:
             rl = build_steam_rate_limiter(rps=20, rpm=600, rpd=90000)
             steam = SteamClient(api_key=secret, rate_limiter=rl, http_client=http_client)
-            steam._get_json.__wrapped__ if hasattr(steam._get_json, "__wrapped__") else None
 
-            # Disable sleep jitter in transport retry by checking exception text after 403 first
+            # Check 403 secret redaction before transport retry test
             with pytest.raises(SteamAPIError) as api_exc:
                 await steam.get_top_live_games()
             assert secret not in str(api_exc.value)
@@ -207,3 +204,34 @@ async def test_steam_seq_batch_preserves_partial_results_on_single_cluster_failu
         steam_mod.wait_exponential_jitter = orig_wait
 
     assert list(out.keys()) == [9001]
+
+
+async def test_steam_seq_batch_propagates_quota_exhausted_in_cluster_and_fallback() -> None:
+    async with httpx.AsyncClient() as http_client:
+        steam = SteamClient(
+            api_key="dummy_steam_key",
+            rate_limiter=build_steam_rate_limiter(rps=20, rpm=600, rpd=90000),
+            http_client=http_client,
+        )
+
+        # Cluster fetch raises QuotaExhaustedError -> must propagate
+        async def _raise_cluster_quota(_seq: int, *, matches_requested: int = 1) -> list[dict]:
+            raise QuotaExhaustedError("steam", "day", 3600.0)
+
+        steam.get_matches_by_seq_num = _raise_cluster_quota  # type: ignore[method-assign]
+        with pytest.raises(QuotaExhaustedError):
+            await steam.get_matches_for_seq_nums({1000: 9001})
+
+        # Coalesced cluster misses 1005 -> single-sequence fallback raises QuotaExhaustedError
+        calls = {"n": 0}
+
+        async def _miss_then_quota(seq: int, *, matches_requested: int = 1) -> list[dict]:
+            calls["n"] += 1
+            if matches_requested > 1:
+                return [{"match_id": 9001, "match_seq_num": 1000}]
+            raise QuotaExhaustedError("steam", "day", 3600.0)
+
+        steam.get_matches_by_seq_num = _miss_then_quota  # type: ignore[method-assign]
+        with pytest.raises(QuotaExhaustedError):
+            await steam.get_matches_for_seq_nums({1000: 9001, 1005: 9002})
+        assert calls["n"] == 2

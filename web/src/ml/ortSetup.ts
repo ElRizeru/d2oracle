@@ -10,7 +10,7 @@ export function normalizeModelBaseUrl(input: string): string {
   return base.replace(/\/+$/, "");
 }
 
-export function resolveRuntimeDirUrl(relativeDir: string): string {
+function resolveRuntimeDirUrl(relativeDir: string): string {
   const clean = relativeDir.replace(/^\/+|\/+$/g, "") + "/";
   if (typeof window !== "undefined") {
     return new URL(clean, window.location.href).toString();
@@ -18,7 +18,7 @@ export function resolveRuntimeDirUrl(relativeDir: string): string {
   return `./${clean}`;
 }
 
-export interface OrtEnvLike {
+interface OrtEnvLike {
   wasm: Pick<Env.WebAssemblyFlags, "numThreads" | "proxy" | "wasmPaths">;
 }
 

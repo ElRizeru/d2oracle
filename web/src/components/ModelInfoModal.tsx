@@ -10,13 +10,13 @@ interface ModelInfoModalProps {
   onClose: () => void;
 }
 
-export interface ModelInfoTile {
+interface ModelInfoTile {
   label: string;
   value: string;
   sub?: string;
 }
 
-export interface ModelInfoViewData {
+interface ModelInfoViewData {
   patchName: string;
   overviewTiles: ModelInfoTile[];
   validationCaption: string;

@@ -127,7 +127,9 @@ describe("selectNextItemToken & decodeItemsGreedy", () => {
             minutes[s * seqLen + (seqLen - 1)] = 12.5 + s;
           } else if (seqLen === 2) {
             logits[offset + (s === 0 ? 3 : EOS_ITEM_ID)] = 6.0;
-            logits[offset + (s === 0 ? 5 : -1)] = s === 0 ? 4.0 : -10;
+            if (s === 0) {
+              logits[offset + 5] = 4.0;
+            }
             minutes[s * seqLen + (seqLen - 1)] = 21.0;
           } else {
             logits[offset + EOS_ITEM_ID] = 9.0;
@@ -611,7 +613,7 @@ describe("decodeSkillBuild1To18 & decodeTalentChoices", () => {
     const willowSteps = decodeSkillBuild1To18(willow, willowLogits, 0, numClasses, 14, 15, byId);
     expect(willowSteps.filter((s) => s.isUltimate).map((s) => s.level)).toEqual([6, 12, 18]);
 
-    // Meepo (id=82): Divided We Stand unlocks at levels 2, 10, 17 in 7.41f and continues cleanly at level 18.
+    // Meepo (id=82): Divided We Stand unlocks at levels 2, 10, 17 and continues cleanly at level 18.
     expect(getSkippedSkillLevel(82)).toBeNull();
     expect(getMaxUltRankForLevel(82, 1)).toBe(0);
     expect(getMaxUltRankForLevel(82, 2)).toBe(1);
@@ -911,9 +913,8 @@ describe("real v2 ONNX bundle inference in Node/WASM", () => {
       for (const step of heroPred.skills) {
         if (step.abilityId !== null) {
           const ab = vocab.abilities.by_id[String(step.abilityId)];
-          if (ab) {
-            expect(NON_LEVELABLE_ABILITY_NAMES.has(ab.name)).toBe(false);
-          }
+          expect(ab).toBeDefined();
+          expect(NON_LEVELABLE_ABILITY_NAMES.has(ab!.name)).toBe(false);
         }
       }
       if (heroPred.hero.id !== 74) {
@@ -1088,7 +1089,6 @@ describe("real v2 ONNX bundle inference in Node/WASM", () => {
     const invokerOrbEntry = {
       abilityId: 5370,
       origSlotIdx: 0,
-      filteredIdx: 0,
       ability: undefined,
       shortTag: "Q",
       isUltimate: false,

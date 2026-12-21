@@ -19,6 +19,19 @@ from training.model import D2OracleModel
 
 logger = logging.getLogger("d2oracle.export")
 
+ENCODER_OUTPUT_NAMES: tuple[str, ...] = (
+    "win_prob",
+    "duration_quantiles",
+    "lane_probs",
+    "lead10",
+    "combat_rates",
+    "combat_shares",
+    "econ_kda_quantiles",
+    "skill_logits",
+    "talent_logits",
+    "slot_memory",
+)
+
 
 def load_model_from_checkpoint(
     checkpoint_path: Path,
@@ -97,18 +110,7 @@ def export_to_onnx(
     dummy_pos = torch.tensor([[0, 1, 2, 3, 4, 0, 1, 2, 3, 4]] * 2, dtype=torch.long)
     dummy_dur_override = torch.tensor([0.0, 45.0], dtype=torch.float32)
 
-    encoder_outputs = [
-        "win_prob",
-        "duration_quantiles",
-        "lane_probs",
-        "lead10",
-        "combat_rates",
-        "combat_shares",
-        "econ_kda_quantiles",
-        "skill_logits",
-        "talent_logits",
-        "slot_memory",
-    ]
+    encoder_outputs = list(ENCODER_OUTPUT_NAMES)
     dynamic_axes = {
         name: {0: "batch"}
         for name in (
@@ -116,7 +118,7 @@ def export_to_onnx(
             "is_radiant",
             "pos_idx",
             "duration_override",
-            *encoder_outputs,
+            *ENCODER_OUTPUT_NAMES,
         )
     }
 

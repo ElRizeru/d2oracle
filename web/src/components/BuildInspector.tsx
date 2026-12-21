@@ -39,6 +39,7 @@ import type {
   TeamSide,
   VocabJson,
 } from "../types/oracle";
+import { copyTextToClipboard } from "../utils/clipboard";
 import { FactionEmblem, RoleIcon, TalentTreeGlyph } from "./DotaIcons";
 import { HeroPortraitImg } from "./HeroPortraitImg";
 
@@ -537,31 +538,7 @@ function HeroDetailContent({
   }, []);
 
   const handleCopyBuild = async () => {
-    const text = formatHeroBuildText(hp);
-    let ok = false;
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      try {
-        await navigator.clipboard.writeText(text);
-        ok = true;
-      } catch {
-        ok = false;
-      }
-    }
-    if (!ok && typeof document !== "undefined") {
-      try {
-        const ta = document.createElement("textarea");
-        ta.value = text;
-        ta.setAttribute("readonly", "");
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        ta.select();
-        ok = document.execCommand("copy");
-        document.body.removeChild(ta);
-      } catch {
-        ok = false;
-      }
-    }
+    const ok = await copyTextToClipboard(formatHeroBuildText(hp));
     if (ok) {
       setCopiedBuild(true);
       if (copyTimerRef.current !== null) {
@@ -1376,9 +1353,9 @@ export function BuildInspector({
     return (
       <div className="scoreboard-compare-grid" aria-label="Team totals comparison">
         {comparisons.map((cmp) => {
-          const sum = Math.max(1, cmp.radVal + cmp.direVal);
-          const radPct = (cmp.radVal / sum) * 100;
-          const direPct = 100 - radPct;
+          const total = cmp.radVal + cmp.direVal;
+          const radPct = total > 0 ? (cmp.radVal / total) * 100 : 0;
+          const direPct = total > 0 ? 100 - radPct : 0;
           const radLeads = cmp.radVal > cmp.direVal;
           const direLeads = cmp.direVal > cmp.radVal;
           return (

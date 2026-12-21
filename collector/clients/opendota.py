@@ -14,7 +14,7 @@ from tenacity import (
 )
 
 from collector.rate_limit import MultiWindowRateLimiter
-from shared.constants import OPENDOTA_API_URL
+from shared.constants import IMMORTAL_BRACKET, MIN_DURATION_SECONDS, OPENDOTA_API_URL
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +43,11 @@ class OpenDotaClient:
         if self._api_key and self._api_key in text:
             return text.replace(self._api_key, "[REDACTED]")
         return text
+
+    def _redacted_request(self, request: httpx.Request) -> httpx.Request:
+        if self._api_key is None or "api_key" not in request.url.params:
+            return request
+        return httpx.Request(request.method, request.url.copy_remove_param("api_key"))
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -81,14 +86,12 @@ class OpenDotaClient:
                     raise OpenDotaTransientError(f"OpenDota HTTP {resp.status_code}")
                 if resp.status_code == 404:
                     return None
-                if resp.status_code in (401, 403):
+                if resp.status_code >= 400:
                     raise httpx.HTTPStatusError(
                         f"OpenDota HTTP {resp.status_code} on {path}",
-                        request=resp.request,
+                        request=self._redacted_request(resp.request),
                         response=resp,
                     )
-                if resp.status_code >= 400:
-                    raise OpenDotaTransientError(f"OpenDota HTTP {resp.status_code} on {path}")
                 try:
                     return resp.json()
                 except ValueError as exc:
@@ -101,7 +104,7 @@ class OpenDotaClient:
     async def get_public_matches(
         self,
         *,
-        min_rank: int = 80,
+        min_rank: int = IMMORTAL_BRACKET * 10,
         less_than_match_id: int | None = None,
     ) -> list[dict[str, Any]]:
         params: dict[str, Any] = {"min_rank": int(min_rank)}
@@ -133,7 +136,7 @@ class OpenDotaClient:
         sql = (
             "SELECT match_id, start_time, duration, leagueid "
             "FROM matches "
-            f"WHERE leagueid > 0 AND game_mode = 2 AND duration >= 900 AND start_time >= {since_int} "
+            f"WHERE leagueid > 0 AND game_mode = 2 AND duration >= {MIN_DURATION_SECONDS} AND start_time >= {since_int} "
             f"ORDER BY match_id DESC LIMIT {lim}"
         )
         data = await self._get_json("explorer", params={"sql": sql})

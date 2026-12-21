@@ -1,6 +1,6 @@
 import type { HeroMeta } from "../types/oracle";
 
-export const HERO_SEARCH_ALIASES: Readonly<Record<string, readonly string[]>> = {
+const HERO_SEARCH_ALIASES: Readonly<Record<string, readonly string[]>> = {
   ancient_apparition: ["aa"],
   antimage: ["am", "magina"],
   arc_warden: ["aw"],

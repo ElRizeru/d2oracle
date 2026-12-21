@@ -26,7 +26,6 @@ dist/
 .venv/
 venv/
 .pytest_cache/
-.mypy_cache/
 .ruff_cache/
 .coverage
 htmlcov/
@@ -40,15 +39,12 @@ htmlcov/
 *.onnx.data
 checkpoints/
 /exports/
-runs/
-wandb/
 
 # Node / Web
 node_modules/
 web/dist/
 web/public/ort/
 .vite/
-deno.lock
 
 # OS & IDE
 .DS_Store

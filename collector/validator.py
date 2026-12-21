@@ -106,7 +106,7 @@ def _extract_player_timelines(
     stats = player.get("stats")
     purchases = stats.get("itemPurchases") if isinstance(stats, dict) else None
     abilities = player.get("abilities")
-    if purchases is None and abilities is None:
+    if purchases is None and not abilities:
         return None, None, False, "missing_playback_data"
     if not purchases:
         return None, None, False, "empty_purchase_events"
@@ -461,7 +461,6 @@ def _merge_opendota_missing_key_purchases(
         return stratz_purchases
 
     items_sec = vocab.get("items") or {}
-    by_id = items_sec.get("by_id") or {}
     aliases = {int(k): int(v) for k, v in (items_sec.get("aliases") or {}).items()}
     bought_canon = {
         aliases.get(int(ev["itemId"]), int(ev["itemId"]))
@@ -472,22 +471,11 @@ def _merge_opendota_missing_key_purchases(
     if not missing_key_ids:
         return stratz_purchases
 
-    short_to_canon: dict[str, int] = {}
-    for iid_str, meta in by_id.items():
-        if isinstance(meta, dict) and meta.get("short_name"):
-            short_to_canon[str(meta["short_name"])] = int(iid_str)
-    for src_short, dst_short in ITEM_ALIAS_TARGETS.items():
-        if dst_short in short_to_canon:
-            short_to_canon[src_short] = short_to_canon[dst_short]
-
+    short_to_canon = _build_item_short_to_id_map(vocab)
     merged = list(stratz_purchases)
-    for ev in purchase_log:
-        if not isinstance(ev, dict):
-            continue
-        key_short = str(ev.get("key") or "").removeprefix("item_")
-        mapped_id = short_to_canon.get(key_short)
-        if mapped_id is not None and mapped_id in missing_key_ids:
-            merged.append({"time": int(ev.get("time") or 0), "itemId": mapped_id})
+    for ev in _extract_opendota_purchase_events(opendota_player, short_to_canon):
+        if ev["itemId"] in missing_key_ids:
+            merged.append(ev)
     return merged
 
 
@@ -1056,6 +1044,24 @@ def _extract_opendota_purchase_events(
 _OPENDOTA_UNPARSED_RETRY_MAX_AGE_SECONDS: int = 2 * 3600
 
 
+def _has_immortal_opendota_ranks(players: list[dict[str, Any]], source: str) -> bool:
+    known_ranks: list[int] = []
+    for p in players:
+        rt = p.get("rank_tier")
+        if rt is not None:
+            try:
+                rt_int = int(rt)
+            except (TypeError, ValueError):
+                rt_int = 0
+            if rt_int > 0:
+                known_ranks.append(rt_int)
+    if len(known_ranks) >= 5:
+        immortal_cnt = sum(1 for r in known_ranks if r >= IMMORTAL_BRACKET * 10)
+        avg_rt = sum(known_ranks) / len(known_ranks)
+        return immortal_cnt >= 5 or avg_rt >= 77.5
+    return len(known_ranks) == 0 and source in _TRUSTED_IMMORTAL_LIVE_SOURCES
+
+
 def prevalidate_opendota_match(
     od_match: dict[str, Any] | None,
     *,
@@ -1112,7 +1118,6 @@ def prevalidate_opendota_match(
     if len(rad_players) != 5 or len(dire_players) != 5:
         return ValidationResult(valid=False, retryable=False, reason="invalid_team_split")
 
-    known_ranks: list[int] = []
     for p in players:
         if p.get("leaver_status") not in (None, *STEAM_ALLOWED_LEAVER_STATUSES):
             return ValidationResult(valid=False, retryable=False, reason="leaver_detected")
@@ -1122,25 +1127,9 @@ def prevalidate_opendota_match(
         plog = p.get("purchase_log")
         if not isinstance(plog, list) or not plog:
             return ValidationResult(valid=False, retryable=False, reason="empty_purchase_events")
-        rt = p.get("rank_tier")
-        if rt is not None:
-            try:
-                rt_int = int(rt)
-            except (TypeError, ValueError):
-                rt_int = 0
-            if rt_int > 0:
-                known_ranks.append(rt_int)
 
-    if not is_pro:
-        immortal_ok = False
-        if len(known_ranks) >= 5:
-            immortal_cnt = sum(1 for r in known_ranks if r >= 80)
-            avg_rt = sum(known_ranks) / len(known_ranks)
-            immortal_ok = immortal_cnt >= 5 or avg_rt >= 77.5
-        elif len(known_ranks) == 0 and source in _TRUSTED_IMMORTAL_LIVE_SOURCES:
-            immortal_ok = True
-        if not immortal_ok:
-            return ValidationResult(valid=False, retryable=False, reason="wrong_bracket")
+    if not is_pro and not _has_immortal_opendota_ranks(players, source):
+        return ValidationResult(valid=False, retryable=False, reason="wrong_bracket")
 
     return ValidationResult(valid=True)
 
@@ -1200,6 +1189,22 @@ def validate_and_transform_opendota_match(
             duration = int(steam_match["duration"])
             if duration < MIN_DURATION_SECONDS:
                 return ValidationResult(valid=False, retryable=False, reason="short_duration")
+        if steam_match.get("radiant_win") is not None:
+            did_radiant_win = bool(steam_match["radiant_win"])
+        if steam_match.get("game_mode") is not None:
+            game_mode = STEAM_GAME_MODE_TO_NAME.get(int(steam_match["game_mode"]), game_mode)
+        if steam_match.get("lobby_type") is not None:
+            lobby_type = STEAM_LOBBY_TYPE_TO_NAME.get(int(steam_match["lobby_type"]), lobby_type)
+        steam_league = _parse_league_id(steam_match.get("leagueid"))
+        if steam_league is not None:
+            league_id = steam_league
+
+    is_pro = (league_id is not None) and (game_mode == PRO_GAME_MODE)
+    if not is_pro:
+        if not (lobby_type == "RANKED" and game_mode in VALID_PUB_GAME_MODES):
+            return ValidationResult(valid=False, retryable=False, reason="invalid_mode_or_lobby")
+        if not _has_immortal_opendota_ranks(players, source):
+            return ValidationResult(valid=False, retryable=False, reason="wrong_bracket")
 
     rad_players = [p for p in players if int(p["player_slot"]) < 128]
     dire_players = [p for p in players if int(p["player_slot"]) >= 128]
@@ -1390,7 +1395,7 @@ def validate_and_transform_opendota_match(
         "game_version_name": str(active_gv_name),
         "game_mode": game_mode,
         "lobby_type": lobby_type,
-        "bracket": IMMORTAL_BRACKET if not is_pro else (IMMORTAL_BRACKET if (avg_rank or 0) >= 80 else 0),
+        "bracket": IMMORTAL_BRACKET if not is_pro else (IMMORTAL_BRACKET if (avg_rank or 0) >= IMMORTAL_BRACKET * 10 else 0),
         "rank": avg_rank,
         "average_rank": avg_rank,
         "actual_rank": avg_rank,

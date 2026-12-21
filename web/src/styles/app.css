@@ -1132,19 +1132,10 @@
   color: var(--color-ink-2);
 }
 
-.banner-pill--pace,
-.summary-badge--pace {
+.banner-pill--pace {
   background: var(--color-cool-soft);
   border: var(--rule-hair) solid rgba(77, 184, 255, 0.42);
   color: var(--color-cool);
-}
-
-.summary-badge {
-  padding: 2px 8px;
-  border: var(--rule-hair) solid var(--color-rule);
-  border-radius: var(--radius-chip);
-  font-size: var(--text-xs);
-  font-weight: 600;
 }
 
 @media (max-width: 34rem) {
@@ -2578,10 +2569,6 @@
   color: var(--color-ink);
   text-align: left;
   cursor: pointer;
-}
-
-.mobile-hero-card__head--static {
-  cursor: default;
 }
 
 .mobile-hero-card__id {
@@ -4640,11 +4627,6 @@
   color: var(--color-ink);
 }
 
-.best-fits-strip__title svg {
-  color: var(--color-cool);
-}
-
-.best-fits-strip__sub,
 .best-fits-strip__status {
   display: inline-flex;
   align-items: center;
@@ -4772,7 +4754,13 @@
 .live-dialog__kicker .live-dot {
   background: var(--color-ok-bright);
   box-shadow: 0 0 0 3px var(--color-ok-soft);
-  animation: live-pulse 2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .live-dot.is-active,
+  .live-dialog__kicker .live-dot {
+    animation: live-pulse 2s ease-in-out infinite;
+  }
 }
 
 @keyframes live-pulse {
@@ -5248,7 +5236,7 @@
   flex-direction: column;
   gap: 10px;
   padding: 12px 14px;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-card);
   background: var(--color-paper-2);
   border: var(--rule-hair) solid var(--color-rule);
   color: inherit;
@@ -5284,7 +5272,21 @@
   cursor: default;
   background: linear-gradient(90deg, var(--color-paper-2) 25%, var(--color-paper-3) 50%, var(--color-paper-2) 75%);
   background-size: 200% 100%;
-  animation: shimmer 1.4s infinite;
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .live-card--skeleton {
+    animation: shimmer 1.4s infinite;
+  }
 }
 
 .live-card__meta {
@@ -5612,10 +5614,5 @@
     height: 13px;
     right: 1px;
     bottom: 1px;
-  }
-
-  .live-roster-slot__role svg {
-    width: 9px;
-    height: 9px;
   }
 }

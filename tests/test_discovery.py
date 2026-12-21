@@ -1,4 +1,4 @@
-"""Unit tests for all 3 discovery sources using respx-mocked STRATZ and OpenDota APIs."""
+"""Unit tests for Steam, OpenDota, and STRATZ discovery sources using respx-mocked APIs."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import httpx
+import pytest
 import respx
 
 from collector.clients.opendota import OpenDotaClient
@@ -15,6 +16,7 @@ from collector.clients.stratz import StratzClient
 from collector.db import CollectorDB
 from collector.discovery import DiscoveryEngine
 from collector.rate_limit import (
+    QuotaExhaustedError,
     build_opendota_rate_limiter,
     build_steam_rate_limiter,
     build_stratz_rate_limiter,
@@ -368,7 +370,7 @@ async def test_public_seeds_uses_min_rank_80_and_bfs_skips_prepatch_or_unparsed(
                             {"id": 8001, "durationSeconds": 2000, "gameMode": "ALL_PICK_RANKED", "startDateTime": now_ts - 3600, "parsedDateTime": now_ts - 1200},
                             {"id": 8002, "durationSeconds": 2000, "gameMode": "ALL_PICK_RANKED", "startDateTime": now_ts - 3600, "parsedDateTime": None},
                             {"id": 8003, "durationSeconds": 2000, "gameMode": "ALL_PICK_RANKED", "startDateTime": patch_as_of - 500, "parsedDateTime": patch_as_of - 100},
-                            # Within patch, but older than 14-day BFS window -> filtered out in Python
+                            # Within patch and older than 14 days -> kept when bfs_max_age_seconds=0
                             {"id": 8004, "durationSeconds": 2000, "gameMode": "ALL_PICK_RANKED", "startDateTime": now_ts - 15 * 86400, "parsedDateTime": now_ts - 15 * 86400 + 500},
                         ]
                     }
@@ -764,4 +766,74 @@ async def test_bfs_demotes_private_empty_players_and_opendota_live_explorer_work
     # Explorer pro match pops first immediately, delayed live games stay held back
     popped = db.pop_pending_matches()
     assert [m[0] for m in popped] == [9124001, 9120001]
+    db.close()
+
+
+async def test_discovery_propagates_quota_and_auth_errors(tmp_path: Path) -> None:
+    db = CollectorDB(tmp_path / "disc_errors.sqlite3")
+    now_ts = 1796500000
+    patch_as_of = now_ts - 86400
+    db.enqueue_players([9901], source="match_bfs", priority=10)
+
+    # Steam history propagates QuotaExhaustedError
+    async with httpx.AsyncClient() as client:
+        od = OpenDotaClient(build_opendota_rate_limiter(), http_client=client)
+        steam = SteamClient("steam_tok", build_steam_rate_limiter(), http_client=client)
+        eng = DiscoveryEngine(db=db, opendota=od, steam=steam, wall_clock=lambda: float(now_ts))
+
+        async def _raise_steam_quota(**_kw: object) -> list[dict]:
+            raise QuotaExhaustedError("steam", "day", 3600.0)
+
+        steam.get_match_history = _raise_steam_quota  # type: ignore[method-assign]
+        with pytest.raises(QuotaExhaustedError):
+            await eng.discover_steam_player_history(patch_as_of)
+
+    # OpenDota pro backfill flushes forward candidates before propagating QuotaExhaustedError
+    db.set_meta("opendota_pro_newest_id", "900100")
+    db.set_meta("opendota_pro_backfill_cursor", "900100")
+
+    async with httpx.AsyncClient() as client:
+        od = OpenDotaClient(build_opendota_rate_limiter(), http_client=client)
+        eng = DiscoveryEngine(
+            db=db,
+            opendota=od,
+            pro_min_delay_seconds=1800,
+            wall_clock=lambda: float(now_ts),
+        )
+        call_count = {"n": 0}
+
+        async def _pro_then_quota(*, less_than_match_id: int | None = None) -> list[dict]:
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                return [
+                    {"match_id": 900150, "start_time": now_ts - 6000, "duration": 1800, "leagueid": 1},
+                    {"match_id": 900100, "start_time": now_ts - 7000, "duration": 1800, "leagueid": 1},
+                ]
+            raise QuotaExhaustedError("opendota", "day", 1200.0)
+
+        od.get_pro_matches = _pro_then_quota  # type: ignore[method-assign]
+        with pytest.raises(QuotaExhaustedError):
+            await eng.discover_pro_matches(patch_as_of, max_pages=1)
+
+    assert [m[0] for m in db.pop_pending_matches()] == [900150, 900100]
+
+    # Auth errors (401/403) propagate from OpenDota public discovery and Steam live discovery
+    with respx.mock:
+        respx.get(f"{OPENDOTA_API_URL}/publicMatches").mock(
+            return_value=httpx.Response(401, text="Unauthorized")
+        )
+        respx.get(f"{STEAM_API_BASE_URL}/IDOTA2Match_570/GetTopLiveGame/v1/").mock(
+            return_value=httpx.Response(403, text="Forbidden")
+        )
+        async with httpx.AsyncClient() as client:
+            od = OpenDotaClient(build_opendota_rate_limiter(), http_client=client)
+            steam = SteamClient("steam_tok", build_steam_rate_limiter(), http_client=client)
+            eng = DiscoveryEngine(db=db, opendota=od, steam=steam, wall_clock=lambda: float(now_ts))
+            with pytest.raises(httpx.HTTPStatusError):
+                await eng.discover_public_seeds(patch_as_of)
+            from collector.clients.steam import SteamAPIError
+
+            with pytest.raises(SteamAPIError, match="HTTP 403"):
+                await eng.discover_steam_live_seeds()
+
     db.close()

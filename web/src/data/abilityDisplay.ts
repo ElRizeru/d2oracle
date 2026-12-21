@@ -4,7 +4,7 @@ const BASIC_SKILL_LABELS = ["Q", "W", "E", "D", "F", "G"] as const;
 
 const INVOKER_HERO_ID = 74;
 
-export const EXPLICIT_ULTIMATE_ABILITY_NAMES: ReadonlySet<string> = new Set([
+const EXPLICIT_ULTIMATE_ABILITY_NAMES: ReadonlySet<string> = new Set([
   "dark_willow_bedlam",
   "dark_willow_terrorize",
   "kez_raptor_dance",
@@ -304,7 +304,6 @@ export const NON_LEVELABLE_ABILITY_NAMES: ReadonlySet<string> = new Set([
 export interface LevelableSkillEntry {
   abilityId: number;
   origSlotIdx: number;
-  filteredIdx: number;
   ability: AbilityMeta | undefined;
   shortTag: string;
   isUltimate: boolean;
@@ -359,10 +358,9 @@ export function getLevelableSkillEntries(
 
   const isInvoker = hero.id === INVOKER_HERO_ID;
   const hasVocabUlt = raw.some((item) => item.ability?.is_ultimate === true);
-  const explicitUltMatches = raw.filter(
+  const hasExplicitUlt = raw.some(
     (item) => item.ability && EXPLICIT_ULTIMATE_ABILITY_NAMES.has(item.ability.name),
   );
-  const hasExplicitUlt = explicitUltMatches.length > 0;
 
   let basicOrderIdx = 0;
   return raw.map((item, filteredIdx) => {
@@ -390,7 +388,6 @@ export function getLevelableSkillEntries(
     return {
       abilityId: item.abilityId,
       origSlotIdx: item.origSlotIdx,
-      filteredIdx,
       ability: item.ability,
       shortTag,
       isUltimate,

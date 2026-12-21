@@ -33,6 +33,15 @@ function isValidEntry(raw: unknown): raw is RecentDraftEntry {
   if (typeof pace !== "number" || !VALID_MATCH_PACES.includes(pace as MatchPaceOption)) {
     return false;
   }
+  if (
+    obj.radiantWinProb !== undefined &&
+    (typeof obj.radiantWinProb !== "number" ||
+      !Number.isFinite(obj.radiantWinProb) ||
+      obj.radiantWinProb < 0 ||
+      obj.radiantWinProb > 1)
+  ) {
+    return false;
+  }
   return true;
 }
 

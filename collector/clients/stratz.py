@@ -16,7 +16,12 @@ from tenacity import (
 )
 
 from collector.rate_limit import MultiWindowRateLimiter
-from shared.constants import LEADERBOARD_DIVISIONS, STRATZ_GRAPHQL_URL
+from shared.constants import (
+    IMMORTAL_BRACKET,
+    LEADERBOARD_DIVISIONS,
+    RANKED_LOBBY_TYPE_ID,
+    STRATZ_GRAPHQL_URL,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -252,7 +257,9 @@ class StratzClient:
                 errors = body.get("errors")
                 data = body.get("data")
                 if errors and not (allow_partial_data and isinstance(data, dict)):
-                    msg = "; ".join(str(e.get("message", e)) for e in errors)
+                    msg = "; ".join(
+                        str(e.get("message", e)) if isinstance(e, dict) else str(e) for e in errors
+                    )
                     raise StratzGraphQLError(
                         self._redact_secrets(f"STRATZ GraphQL error: {msg}")
                     )
@@ -362,7 +369,7 @@ class StratzClient:
             aliases.append(
                 f"p{idx}: player(steamAccountId: {int(sid)}) {{ "
                 f"matches(request: {{ take: {int(take)}, isParsed: true, "
-                f"{gv_filter}, lobbyTypeIds: [7], bracketIds: [8]{since_clause} }}) {{ "
+                f"{gv_filter}, lobbyTypeIds: [{RANKED_LOBBY_TYPE_ID}], bracketIds: [{IMMORTAL_BRACKET}]{since_clause} }}) {{ "
                 f"id startDateTime parsedDateTime durationSeconds gameMode }} }}"
             )
         if use_since:

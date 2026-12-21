@@ -422,6 +422,7 @@ def save_checkpoint(
     phase: int | None = None,
     stage2_start_epoch: int | None = None,
     history: list[dict[str, Any]] | None = None,
+    schedule_config: dict[str, Any] | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
@@ -448,6 +449,8 @@ def save_checkpoint(
         payload["stage2_start_epoch"] = int(stage2_start_epoch)
     if history is not None:
         payload["history"] = history
+    if schedule_config is not None:
+        payload["schedule_config"] = dict(schedule_config)
     torch.save(payload, path)
 
 
@@ -761,6 +764,42 @@ def tune_eos_stop_prob_by_pos(
     return tuned_vec, tuned_scalar
 
 
+_CHECKPOINT_COMPAT_KEYS: tuple[str, ...] = (
+    "model_schema_version",
+    "encoder_arch_version",
+    "parquet_schema_version",
+    "vocab_schema_version",
+    "game_version_id",
+    "num_heroes",
+    "item_vocab_size",
+    "max_hero_skills",
+    "d_model",
+    "nhead",
+    "num_encoder_layers",
+    "stage2_num_layers",
+    "num_decoder_layers",
+    "dim_feedforward",
+    "max_item_len",
+    "stage1_pair_dim",
+    "stage1_win_trunk_scale",
+    "use_stage2_block",
+)
+
+
+def _validate_checkpoint_spec(
+    saved_spec: dict[str, Any],
+    spec: ModelSpec,
+    ckpt_path: Path,
+) -> None:
+    cur_spec = spec.to_dict()
+    mismatches = [k for k in _CHECKPOINT_COMPAT_KEYS if saved_spec.get(k) != cur_spec.get(k)]
+    if mismatches:
+        raise ValueError(
+            f"Cannot load incompatible checkpoint {ckpt_path}; mismatched fields: {mismatches}. "
+            "Delete the stale checkpoint or set resume=False."
+        )
+
+
 def _load_resume_checkpoint(
     last_path: Path,
     model: D2OracleModel,
@@ -768,32 +807,7 @@ def _load_resume_checkpoint(
     cfg: TrainingConfig,
 ) -> dict[str, Any]:
     ckpt = torch.load(last_path, map_location="cpu", weights_only=False)
-    saved_spec = ckpt.get("spec") or {}
-    compat_keys = (
-        "model_schema_version",
-        "encoder_arch_version",
-        "game_version_id",
-        "num_heroes",
-        "item_vocab_size",
-        "max_hero_skills",
-        "d_model",
-        "nhead",
-        "num_encoder_layers",
-        "stage2_num_layers",
-        "num_decoder_layers",
-        "dim_feedforward",
-        "max_item_len",
-        "stage1_pair_dim",
-        "stage1_win_trunk_scale",
-        "use_stage2_block",
-    )
-    cur_spec = spec.to_dict()
-    mismatches = [k for k in compat_keys if saved_spec.get(k) != cur_spec.get(k)]
-    if mismatches:
-        raise ValueError(
-            f"Cannot resume from incompatible checkpoint {last_path}; mismatched fields: {mismatches}. "
-            "Delete the stale checkpoint or set resume=False."
-        )
+    _validate_checkpoint_spec(ckpt.get("spec") or {}, spec, last_path)
     try:
         model.load_state_dict(ckpt["model_state_dict"], strict=True)
     except RuntimeError as exc:
@@ -921,11 +935,43 @@ def train_from_datasets(
     ckpt: dict[str, Any] | None = None
     train_start = time.monotonic()
 
-    s1_epochs = _resolve_stage1_epochs(cfg)
     has_val = val_ds is not None and len(val_ds) > 0
 
     if cfg.resume and last_path.exists():
         ckpt = _load_resume_checkpoint(last_path, model, spec, cfg)
+        if cfg.auto_schedule:
+            saved_sched = ckpt.get("schedule_config")
+            if isinstance(saved_sched, dict):
+                cfg = replace(
+                    cfg,
+                    batch_size=int(saved_sched["batch_size"]),
+                    epochs=int(saved_sched["epochs"]),
+                    stage1_epochs=(
+                        None
+                        if saved_sched.get("stage1_epochs") is None
+                        else int(saved_sched["stage1_epochs"])
+                    ),
+                    fm_l2_weight=float(saved_sched["fm_l2_weight"]),
+                )
+                logger.info(
+                    "Restored adaptive schedule from %s: batch_size=%d, epochs=%d (s1=%s), fm_l2=%.6f",
+                    last_path,
+                    cfg.batch_size,
+                    cfg.epochs,
+                    cfg.stage1_epochs,
+                    cfg.fm_l2_weight,
+                )
+            else:
+                cfg = resolve_adaptive_training_schedule(len(train_ds), cfg)
+                logger.info(
+                    "Legacy checkpoint lacks schedule_config; resolved adaptive schedule "
+                    "(n_train=%d): batch_size=%d, epochs=%d (s1=%s), fm_l2=%.6f",
+                    len(train_ds),
+                    cfg.batch_size,
+                    cfg.epochs,
+                    cfg.stage1_epochs,
+                    cfg.fm_l2_weight,
+                )
         best_score = float(ckpt.get("best_val_score", best_score))
         best_loss = float(ckpt.get("best_val_loss", best_loss))
         best_stage1_score = float(ckpt.get("best_stage1_score", best_stage1_score))
@@ -934,6 +980,14 @@ def train_from_datasets(
         raw_phase = ckpt.get("phase")
         resume_phase = int(raw_phase) if raw_phase is not None else None
         logger.info("Resumed training from %s at epoch %d/%d", last_path, start_epoch, cfg.epochs)
+
+    s1_epochs = _resolve_stage1_epochs(cfg)
+    schedule_cfg = {
+        "batch_size": int(cfg.batch_size),
+        "epochs": int(cfg.epochs),
+        "stage1_epochs": cfg.stage1_epochs,
+        "fm_l2_weight": float(cfg.fm_l2_weight),
+    }
 
     effective_bs = min(int(cfg.batch_size), max(1, len(train_ds)))
     steps_per_epoch = max(1, (len(train_ds) + effective_bs - 1) // effective_bs)
@@ -1053,6 +1107,7 @@ def train_from_datasets(
                     best_val_loss=best_loss,
                     phase=0,
                     history=history,
+                    schedule_config=schedule_cfg,
                 )
                 (cfg.checkpoint_dir / "history.json").write_text(
                     json.dumps(history, indent=2), encoding="utf-8"
@@ -1188,6 +1243,7 @@ def train_from_datasets(
                         best_stage1_score=best_stage1_score,
                         phase=1,
                         history=history,
+                        schedule_config=schedule_cfg,
                     )
                     (cfg.checkpoint_dir / "history.json").write_text(
                         json.dumps(history, indent=2), encoding="utf-8"
@@ -1228,7 +1284,8 @@ def train_from_datasets(
         if s2_start <= cfg.epochs:
             entering_phase2_fresh = resume_phase != 2
             if entering_phase2_fresh and best_stage1_path.exists():
-                s1_ckpt = torch.load(best_stage1_path, map_location="cpu", weights_only=False)
+                s1_ckpt = torch.load(best_stage1_path, map_location="cpu", weights_only=True)
+                _validate_checkpoint_spec(s1_ckpt.get("spec") or {}, spec, best_stage1_path)
                 model.load_state_dict(s1_ckpt["model_state_dict"], strict=True)
                 best_stage1_epoch = int(s1_ckpt.get("epoch", best_stage1_epoch or 0)) or None
                 best_stage1_metrics = dict(s1_ckpt.get("metrics") or {}) or best_stage1_metrics
@@ -1393,6 +1450,7 @@ def train_from_datasets(
                         phase=2,
                         stage2_start_epoch=s2_origin_epoch,
                         history=history,
+                        schedule_config=schedule_cfg,
                     )
                     (cfg.checkpoint_dir / "history.json").write_text(
                         json.dumps(history, indent=2), encoding="utf-8"
@@ -1422,18 +1480,21 @@ def train_from_datasets(
         best_epoch = int(history[-1]["epoch"])
         best_val_metrics = dict(history[-1]["val"])
         save_checkpoint(best_path, model, spec, best_epoch, best_val_metrics)
-    elif best_path.exists() and best_epoch is None:
+
+    b_ckpt: dict[str, Any] | None = None
+    need_eos_tune = cfg.tune_eos_by_pos and has_val and val_ds is not None
+    if best_path.exists() and (best_epoch is None or need_eos_tune):
         b_ckpt = torch.load(best_path, map_location="cpu", weights_only=True)
-        best_epoch = int(b_ckpt.get("epoch", 0)) or None
-        best_val_metrics = dict(b_ckpt.get("metrics") or {}) or None
+        if best_epoch is None:
+            best_epoch = int(b_ckpt.get("epoch", 0)) or None
+            best_val_metrics = dict(b_ckpt.get("metrics") or {}) or None
 
     if best_stage1_path.exists() and best_stage1_epoch is None:
         s1_ckpt = torch.load(best_stage1_path, map_location="cpu", weights_only=True)
         best_stage1_epoch = int(s1_ckpt.get("epoch", 0)) or None
         best_stage1_metrics = dict(s1_ckpt.get("metrics") or {}) or None
 
-    if cfg.tune_eos_by_pos and has_val and val_ds is not None and best_path.exists():
-        b_ckpt = torch.load(best_path, map_location="cpu", weights_only=False)
+    if cfg.tune_eos_by_pos and has_val and val_ds is not None and b_ckpt is not None:
         model.load_state_dict(b_ckpt["model_state_dict"], strict=True)
         tuned_by_pos, tuned_scalar = tune_eos_stop_prob_by_pos(
             model,
@@ -1537,8 +1598,21 @@ def train_from_shards(
             len(bundle.zero_talent_tiers),
             sum(len(t) for t in bundle.zero_talent_tiers.values()),
         )
-    patch_name = str((manifest or {}).get("game_version_name", vidx.gv_name))
-    gv_id = int((manifest or {}).get("game_version_id", vidx.gv_id))
+    patch_name = vidx.gv_name
+    gv_id = vidx.gv_id
+    if manifest is not None:
+        manifest_gv_id = manifest.get("game_version_id")
+        manifest_gv_name = manifest.get("game_version_name")
+        if manifest_gv_id is not None and int(manifest_gv_id) != vidx.gv_id:
+            raise ValueError(
+                f"Manifest game_version_id={manifest_gv_id!r} does not match "
+                f"vocab game_version_id={vidx.gv_id!r}."
+            )
+        if manifest_gv_name is not None and str(manifest_gv_name) != vidx.gv_name:
+            raise ValueError(
+                f"Manifest game_version_name={manifest_gv_name!r} does not match "
+                f"vocab game_version_name={vidx.gv_name!r}."
+            )
     n_val = len(bundle.val_ds) if bundle.val_ds is not None else 0
     logger.info(
         "Streamed %d unique matches on patch %s (gv=%s, pro=%d, ranked=%d): train=%d val=%d in %.1fs",

@@ -65,3 +65,7 @@ jobs:
       - name: Unit tests
         working-directory: web
         run: npm test
+
+      - name: Build
+        working-directory: web
+        run: npm run build

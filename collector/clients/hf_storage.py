@@ -46,7 +46,9 @@ def is_hf_auth_error(exc: BaseException) -> bool:
 
 
 def _is_retryable_hf_error(exc: BaseException) -> bool:
-    return not is_hf_auth_error(exc)
+    if is_hf_auth_error(exc):
+        return False
+    return not isinstance(exc, (ValueError, TypeError))
 
 
 def sanitize_patch_name(name: str) -> str:
@@ -152,6 +154,49 @@ class HFDatasetStorage:
     async def download_file(self, path_in_repo: str, local_dir: Path) -> Path:
         return await asyncio.to_thread(self._download_file_sync, path_in_repo, local_dir)
 
+    async def _commit_shard_and_manifest(
+        self,
+        *,
+        gv_id: int,
+        gv_name: str,
+        as_of_datetime: int,
+        existing: dict[str, Any] | None,
+        path_in_repo: str,
+        shard_path: Path,
+        shards: list[dict[str, Any]],
+        commit_message: str,
+    ) -> dict[str, Any]:
+        prefix = patch_data_prefix(gv_id, gv_name)
+        vocab_path = (
+            existing.get("vocab_path")
+            if existing and int(existing.get("game_version_id") or -1) == int(gv_id)
+            else f"{prefix}/vocab.json"
+        )
+        manifest = self._build_manifest(
+            gv_id=gv_id,
+            gv_name=gv_name,
+            as_of_datetime=as_of_datetime,
+            vocab_path=str(vocab_path),
+            shards=shards,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            local_manifest = Path(tmpdir) / "latest.json"
+            local_manifest.write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            operations = [
+                CommitOperationAdd(
+                    path_in_repo=path_in_repo,
+                    path_or_fileobj=str(shard_path),
+                ),
+                CommitOperationAdd(
+                    path_in_repo="latest.json",
+                    path_or_fileobj=str(local_manifest),
+                ),
+            ]
+            await asyncio.to_thread(self._create_commit_sync, operations, commit_message)
+        return manifest
+
     async def replace_shard_and_update_manifest(
         self,
         *,
@@ -175,45 +220,20 @@ class HFDatasetStorage:
             else:
                 updated_shards.append(entry)
         if not replaced:
-            updated_shards.append({**shard_meta, "path": path_in_repo})
+            raise ValueError(
+                f"Shard {path_in_repo!r} not found in compatible manifest for gv={gv_id}"
+            )
 
-        prefix = patch_data_prefix(gv_id, gv_name)
-        vocab_path = (
-            existing.get("vocab_path")
-            if existing and int(existing.get("game_version_id") or -1) == int(gv_id)
-            else f"{prefix}/vocab.json"
-        )
-        manifest = self._build_manifest(
+        manifest = await self._commit_shard_and_manifest(
             gv_id=gv_id,
             gv_name=gv_name,
             as_of_datetime=as_of_datetime,
-            vocab_path=str(vocab_path),
+            existing=existing,
+            path_in_repo=path_in_repo,
+            shard_path=shard_path,
             shards=updated_shards,
+            commit_message=commit_message,
         )
-        with tempfile.TemporaryDirectory() as tmpdir:
-            local_manifest = Path(tmpdir) / "latest.json"
-            local_manifest.write_text(
-                json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            if hasattr(self._api, "create_commit"):
-                operations = [
-                    CommitOperationAdd(
-                        path_in_repo=path_in_repo,
-                        path_or_fileobj=str(shard_path),
-                    ),
-                    CommitOperationAdd(
-                        path_in_repo="latest.json",
-                        path_or_fileobj=str(local_manifest),
-                    ),
-                ]
-                await asyncio.to_thread(self._create_commit_sync, operations, commit_message)
-            else:
-                await asyncio.to_thread(
-                    self._upload_file_sync, shard_path, path_in_repo, commit_message
-                )
-                await asyncio.to_thread(
-                    self._upload_file_sync, local_manifest, "latest.json", commit_message
-                )
         logger.info("Replaced repaired shard %s (%d rows)", path_in_repo, shard_meta["num_rows"])
         return manifest
 
@@ -257,12 +277,32 @@ class HFDatasetStorage:
     ) -> list[dict[str, Any]]:
         if not existing or int(existing.get("game_version_id") or -1) != int(gv_id):
             return []
+        shards = list(existing.get("shards") or [])
         existing_schema = int(
             existing.get("parquet_schema_version") or existing.get("schema_version") or 1
         )
         if existing_schema != PARQUET_SCHEMA_VERSION:
+            if shards:
+                logger.warning(
+                    "Dropping %d existing shards for gv=%d due to parquet_schema_version %d != %d",
+                    len(shards),
+                    gv_id,
+                    existing_schema,
+                    PARQUET_SCHEMA_VERSION,
+                )
             return []
-        return list(existing.get("shards") or [])
+        existing_vocab_schema = int(existing.get("vocab_schema_version") or 1)
+        if existing_vocab_schema != VOCAB_SCHEMA_VERSION:
+            if shards:
+                logger.warning(
+                    "Dropping %d existing shards for gv=%d due to vocab_schema_version %d != %d",
+                    len(shards),
+                    gv_id,
+                    existing_vocab_schema,
+                    VOCAB_SCHEMA_VERSION,
+                )
+            return []
+        return shards
 
     @staticmethod
     def _build_manifest(
@@ -343,53 +383,20 @@ class HFDatasetStorage:
         ]
         shards.append({**shard_meta, "path": path_in_repo})
 
-        vocab_path = (
-            existing.get("vocab_path")
-            if existing and int(existing.get("game_version_id") or -1) == int(gv_id)
-            else f"{prefix}/vocab.json"
-        )
-        manifest = self._build_manifest(
-            gv_id=gv_id,
-            gv_name=gv_name,
-            as_of_datetime=as_of_datetime,
-            vocab_path=str(vocab_path),
-            shards=shards,
-        )
-
         commit_message = (
             f"Upload {shard_meta['num_rows']} matches ({shard_path.name}) "
             f"and update latest.json for patch {gv_name} (gv={gv_id})"
         )
-        with tempfile.TemporaryDirectory() as tmpdir:
-            local_manifest = Path(tmpdir) / "latest.json"
-            local_manifest.write_text(
-                json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            if hasattr(self._api, "create_commit"):
-                operations = [
-                    CommitOperationAdd(
-                        path_in_repo=path_in_repo,
-                        path_or_fileobj=str(shard_path),
-                    ),
-                    CommitOperationAdd(
-                        path_in_repo="latest.json",
-                        path_or_fileobj=str(local_manifest),
-                    ),
-                ]
-                await asyncio.to_thread(self._create_commit_sync, operations, commit_message)
-            else:
-                await asyncio.to_thread(
-                    self._upload_file_sync,
-                    shard_path,
-                    path_in_repo,
-                    f"Upload {shard_meta['num_rows']} matches for patch {gv_name} (gv={gv_id})",
-                )
-                await asyncio.to_thread(
-                    self._upload_file_sync,
-                    local_manifest,
-                    "latest.json",
-                    f"Add shard {shard_path.name} ({shard_meta['num_rows']} matches) to latest.json",
-                )
+        manifest = await self._commit_shard_and_manifest(
+            gv_id=gv_id,
+            gv_name=gv_name,
+            as_of_datetime=as_of_datetime,
+            existing=existing,
+            path_in_repo=path_in_repo,
+            shard_path=shard_path,
+            shards=shards,
+            commit_message=commit_message,
+        )
         logger.info(
             "Uploaded shard %s (%d rows) and updated latest.json atomically",
             path_in_repo,

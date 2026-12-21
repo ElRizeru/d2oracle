@@ -7,8 +7,9 @@ const OPENDOTA_PRO_MATCHES_URL = "https://api.opendota.com/api/proMatches";
 const OPENDOTA_TEAM_URL = "https://api.opendota.com/api/teams";
 
 const LEAGUE_NAME_CACHE_TTL_MS = 10 * 60_000;
+const TEAM_LOGO_CONCURRENCY = 4;
 
-export interface LiveMatchPlayer {
+interface LiveMatchPlayer {
   accountId: number;
   heroId: number | null;
   team: 0 | 1;
@@ -424,13 +425,19 @@ async function fetchTeamLogos(
   const missing = uniqueIds.filter((id) => !teamLogoCache.has(id));
 
   if (missing.length > 0) {
-    await Promise.all(
-      missing.map(async (teamId) => {
+    let nextIdx = 0;
+    const worker = async () => {
+      while (nextIdx < missing.length) {
+        if (signal?.aborted) return;
+        const teamId = missing[nextIdx++]!;
         try {
           const resp = await fetch(`${OPENDOTA_TEAM_URL}/${teamId}`, { signal });
-          if (!resp.ok) {
+          if (resp.status === 404) {
             teamLogoCache.set(teamId, null);
-            return;
+            continue;
+          }
+          if (!resp.ok) {
+            continue;
           }
           const data = (await resp.json()) as { logo_url?: unknown };
           const url =
@@ -439,10 +446,12 @@ async function fetchTeamLogos(
               : null;
           teamLogoCache.set(teamId, url);
         } catch {
-          teamLogoCache.set(teamId, null);
+          // Leave transient failures uncached so later polls can retry.
         }
-      }),
-    );
+      }
+    };
+    const workerCount = Math.min(TEAM_LOGO_CONCURRENCY, missing.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
   }
 
   const resolved: Record<number, string | null> = {};
@@ -488,9 +497,4 @@ export async function fetchLiveTournamentMatches(
     radiantLogoUrl: m.radiantTeamId > 0 ? (logos[m.radiantTeamId] ?? null) : null,
     direLogoUrl: m.direTeamId > 0 ? (logos[m.direTeamId] ?? null) : null,
   }));
-}
-
-export function clearLiveMatchesCache(): void {
-  cachedLeagueNames = null;
-  teamLogoCache.clear();
 }

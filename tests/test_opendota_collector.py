@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import pyarrow.parquet as pq
 import pytest
 import respx
 
+from collector.clients.hf_storage import HFDatasetStorage
 from collector.clients.opendota import OpenDotaClient
 from collector.config import CollectorSettings
 from collector.db import CollectorDB
 from collector.discovery import DiscoveryEngine
 from collector.main import CollectorRunner
-from collector.patch_manager import PatchManager
-from collector.rate_limit import build_opendota_rate_limiter
+from collector.parquet_writer import write_parquet_shard
+from collector.patch_manager import ActivePatchContext, PatchManager
+from collector.rate_limit import build_opendota_rate_limiter, build_stratz_rate_limiter
+from collector.repair import ShardRepairer
 from collector.validator import (
     compute_opendota_lane_outcomes,
     infer_opendota_team_positions,
@@ -471,12 +477,6 @@ async def test_collector_runner_pure_opendota_mode(tmp_path: Path) -> None:
 async def test_shard_repairer_fixes_missing_items_and_bex_via_stratz_and_opendota(
     tmp_path: Path,
 ) -> None:
-    import pyarrow.parquet as pq
-
-    from collector.parquet_writer import write_parquet_shard
-    from collector.patch_manager import ActivePatchContext
-    from collector.repair import ShardRepairer
-
     vocab = _sample_vocab_with_bex_and_742_items()
     od_m1 = _make_opendota_match(match_id=9135000101)
     od_m2 = _make_opendota_match(match_id=9135000102)
@@ -502,7 +502,7 @@ async def test_shard_repairer_fixes_missing_items_and_bex_via_stratz_and_opendot
     r1["hero_damage_received"][3] = 0
     r1["radiant_xp_lead_10m"] = 9999
 
-    # Corrupt r2: STRATZ dropped Bloodslinger (1942) on slot 1 (will be fixed by STRATZ batch!)
+    # Corrupt r2: STRATZ dropped Bloodslinger (1942) on slot 1
     r2["key_item_ids"][1] = [1]
     r2["key_item_times"][1] = [900]
     r2["purchase_item_ids"][1] = [1]
@@ -543,13 +543,9 @@ async def test_shard_repairer_fixes_missing_items_and_bex_via_stratz_and_opendot
 
     class _FakeStratz:
         def __init__(self) -> None:
-            from collector.rate_limit import build_stratz_rate_limiter
-
             self.rate_limiter = build_stratz_rate_limiter()
 
         async def get_matches_batch(self, match_ids: list[int]) -> Any:
-            from types import SimpleNamespace
-
             # STRATZ has fixed 9135000102 (Bloodslinger 1942), still broken on 9135000101
             m2_players = [
                 {
@@ -602,11 +598,347 @@ async def test_shard_repairer_fixes_missing_items_and_bex_via_stratz_and_opendot
 
     rebuilt = pq.read_table(hf.replaced_path).to_pylist()
     by_mid = {int(row["match_id"]): row for row in rebuilt}
-    # r1 repaired via OpenDota: Sabatons 1953 restored, Bex dmg_rec restored, xp10m restored!
     assert by_mid[9135000101]["key_item_ids"][0] == [50, 1953]
     assert by_mid[9135000101]["hero_damage_received"][3] == 16500
     assert by_mid[9135000101]["radiant_xp_lead_10m"] == 4100
-    # r2 repaired via STRATZ: Bloodslinger 1942 restored!
     assert by_mid[9135000102]["key_item_ids"][1] == [1942, 1]
     assert shard_repo_path in db.get_repaired_shards()
     db.close()
+
+
+@pytest.mark.asyncio
+async def test_shard_repairer_partial_stratz_and_zero_od_budget(tmp_path: Path) -> None:
+    vocab = _sample_vocab_with_bex_and_742_items()
+    od_m1 = _make_opendota_match(match_id=9135000201)
+    r1 = validate_and_transform_opendota_match(
+        od_m1, active_gv_id=192, active_gv_name="7.42a", source="bfs", vocab=vocab
+    ).record
+    assert r1 is not None
+    for s in range(10):
+        k = list(r1["key_item_ids"][s])
+        r1["final_items"][s] = (k + [0] * 7)[:7]
+    # Corrupt both Sabatons (1953) on slot 0 and Bex dmg_rec on slot 3.
+    r1["key_item_ids"][0] = [50]
+    r1["key_item_times"][0] = [420]
+    r1["purchase_item_ids"][0] = [50]
+    r1["purchase_times"][0] = [420]
+    r1["hero_damage_received"][3] = 0
+
+    src_dir = tmp_path / "remote_hf"
+    shard_file, shard_meta = write_parquet_shard([r1], src_dir)
+    shard_repo_path = f"data/gv_192_7.42a/{shard_file.name}"
+
+    class _RepairHF:
+        def __init__(self) -> None:
+            self.replaced_path: Path | None = None
+            self.manifest = {
+                "schema_version": PARQUET_SCHEMA_VERSION,
+                "parquet_schema_version": PARQUET_SCHEMA_VERSION,
+                "vocab_schema_version": VOCAB_SCHEMA_VERSION,
+                "game_version_id": 192,
+                "game_version_name": "7.42a",
+                "as_of_datetime": 1795507200,
+                "vocab_path": "data/gv_192_7.42a/vocab.json",
+                "shards": [{**shard_meta, "path": shard_repo_path}],
+            }
+
+        async def read_latest_manifest(self) -> dict[str, Any]:
+            return self.manifest
+
+        async def download_file(self, path_in_repo: str, local_dir: Path) -> Path:
+            return shard_file
+
+        async def replace_shard_and_update_manifest(
+            self, *, shard_path: Path, **_kw: Any
+        ) -> dict[str, Any]:
+            dest = tmp_path / "uploaded.parquet"
+            dest.write_bytes(shard_path.read_bytes())
+            self.replaced_path = dest
+            return self.manifest
+
+    class _PartialStratz:
+        def __init__(self) -> None:
+            self.rate_limiter = build_stratz_rate_limiter()
+
+        async def get_matches_batch(self, match_ids: list[int]) -> Any:
+            players = [
+                {
+                    "playerSlot": r1["player_slots"][i],
+                    "heroId": r1["hero_ids"][i],
+                    "stats": {
+                        "itemPurchases": (
+                            [{"itemId": 50, "time": 420}, {"itemId": 1953, "time": 1200}]
+                            if i == 0
+                            else [{"itemId": 1, "time": 600}]
+                        )
+                    },
+                }
+                for i in range(10)
+            ]
+            return SimpleNamespace(
+                matches={9135000201: {"id": 9135000201, "parsedDateTime": 1797000000, "players": players}},
+                failed_ids=set(),
+            )
+
+    db = CollectorDB(tmp_path / "partial.sqlite3")
+    hf = _RepairHF()
+    ctx = ActivePatchContext(gv_id=192, gv_name="7.42a", as_of_datetime=1795507200, vocab=vocab)
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get("https://api.opendota.com/api/matches/9135000201").mock(
+            return_value=httpx.Response(200, json={"match_id": 9135000201, "version": None})
+        )
+        async with httpx.AsyncClient() as http_client:
+            od_client = OpenDotaClient(
+                rate_limiter=build_opendota_rate_limiter(), http_client=http_client
+            )
+            repairer = ShardRepairer(
+                db=db,
+                hf_storage=hf,  # type: ignore[arg-type]
+                opendota=od_client,
+                stratz=_PartialStratz(),  # type: ignore[arg-type]
+            )
+            res = await repairer.repair_step(ctx, max_opendota_calls=5, max_shards=1)
+
+    assert res.repaired_via_stratz == 1
+    assert res.repaired_via_opendota == 0
+    assert res.unrecoverable == 0
+    assert hf.replaced_path is not None
+    rebuilt = pq.read_table(hf.replaced_path).to_pylist()
+    assert rebuilt[0]["key_item_ids"][0] == [50, 1953]
+    row = db._conn.execute(
+        "SELECT status FROM repaired_matches WHERE match_id = ?", (9135000201,)
+    ).fetchone()
+    assert row is not None and row["status"] == "repaired"
+
+    # Zero OpenDota budget still runs STRATZ repair without marking shard clean if OD is needed.
+    db2 = CollectorDB(tmp_path / "zero_od.sqlite3")
+    hf2 = _RepairHF()
+    async with httpx.AsyncClient() as http_client:
+        od_client = OpenDotaClient(
+            rate_limiter=build_opendota_rate_limiter(), http_client=http_client
+        )
+        repairer2 = ShardRepairer(
+            db=db2,
+            hf_storage=hf2,  # type: ignore[arg-type]
+            opendota=od_client,
+            stratz=_PartialStratz(),  # type: ignore[arg-type]
+        )
+        res2 = await repairer2.repair_step(ctx, max_opendota_calls=0, max_shards=1)
+    assert res2.repaired_via_stratz == 1
+    assert res2.shards_uploaded == 1
+    assert shard_repo_path not in db2.get_repaired_shards()
+    db.close()
+    db2.close()
+
+
+@pytest.mark.asyncio
+async def test_replace_shard_fails_loudly_when_missing_from_manifest(tmp_path: Path) -> None:
+    shard_path = tmp_path / "matches_1.parquet"
+    shard_path.write_bytes(b"parquet")
+    storage = HFDatasetStorage(repo_id="rizeru/d2oracle-data", token="fake_hf")
+
+    class _ManifestApi:
+        def hf_hub_download(self, **kwargs: Any) -> str:
+            manifest_file = tmp_path / "latest.json"
+            manifest_file.write_text(
+                json.dumps(
+                    {
+                        "parquet_schema_version": PARQUET_SCHEMA_VERSION,
+                        "game_version_id": 192,
+                        "game_version_name": "7.42a",
+                        "shards": [{"path": "data/gv_192_7.42a/other.parquet", "num_rows": 1}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return str(manifest_file)
+
+    storage._api = _ManifestApi()  # type: ignore[assignment]
+    with pytest.raises(ValueError, match="not found in compatible manifest"):
+        await storage.replace_shard_and_update_manifest(
+            gv_id=192,
+            gv_name="7.42a",
+            as_of_datetime=1795507200,
+            path_in_repo="data/gv_192_7.42a/missing.parquet",
+            shard_path=shard_path,
+            shard_meta={"num_rows": 1},
+            commit_message="repair",
+        )
+
+
+def test_get_repaired_shards_raises_on_corrupt_json(tmp_path: Path) -> None:
+    db = CollectorDB(tmp_path / "corrupt.sqlite3")
+    db.set_meta("repaired_shards", "{bad json")
+    with pytest.raises(json.JSONDecodeError):
+        db.get_repaired_shards()
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_opendota_redacts_api_key_in_http_status_error_and_skips_400_retry() -> None:
+    secret = "SUPER_SECRET_OD_KEY_42"
+    with respx.mock(assert_all_called=False) as router:
+        route_401 = router.get("https://api.opendota.com/api/matches/100").mock(
+            return_value=httpx.Response(401, text="Unauthorized")
+        )
+        route_400 = router.get("https://api.opendota.com/api/matches/101").mock(
+            return_value=httpx.Response(400, text="Bad Request")
+        )
+        async with httpx.AsyncClient() as http_client:
+            od = OpenDotaClient(
+                rate_limiter=build_opendota_rate_limiter(has_api_key=True),
+                http_client=http_client,
+                api_key=secret,
+            )
+            with pytest.raises(httpx.HTTPStatusError) as exc_401:
+                await od.get_match(100)
+            assert exc_401.value.response.status_code == 401
+            assert secret not in str(exc_401.value.request.url)
+            assert secret not in str(exc_401.value)
+            assert route_401.call_count == 1
+
+            with pytest.raises(httpx.HTTPStatusError) as exc_400:
+                await od.get_match(101)
+            assert exc_400.value.response.status_code == 400
+            assert secret not in str(exc_400.value.request.url)
+            assert route_400.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_shard_repairer_reraises_auth_errors_and_deduplicates_commit_count(
+    tmp_path: Path,
+) -> None:
+    from collector.clients.stratz import StratzGraphQLError
+
+    vocab = _sample_vocab_with_bex_and_742_items()
+    od_m1 = _make_opendota_match(match_id=9135000301)
+    r1 = validate_and_transform_opendota_match(
+        od_m1, active_gv_id=192, active_gv_name="7.42a", source="bfs", vocab=vocab
+    ).record
+    assert r1 is not None
+    for s in range(10):
+        k = list(r1["key_item_ids"][s])
+        r1["final_items"][s] = (k + [0] * 7)[:7]
+    r1["key_item_ids"][0] = [50]
+    r1["key_item_times"][0] = [420]
+    r1["purchase_item_ids"][0] = [50]
+    r1["purchase_times"][0] = [420]
+    r1["hero_damage_received"][3] = 0
+
+    src_dir = tmp_path / "remote_hf"
+    shard_file, shard_meta = write_parquet_shard([r1], src_dir)
+    shard_repo_path = f"data/gv_192_7.42a/{shard_file.name}"
+
+    class _RepairHF:
+        def __init__(self) -> None:
+            self.commit_messages: list[str] = []
+            self.manifest = {
+                "schema_version": PARQUET_SCHEMA_VERSION,
+                "parquet_schema_version": PARQUET_SCHEMA_VERSION,
+                "vocab_schema_version": VOCAB_SCHEMA_VERSION,
+                "game_version_id": 192,
+                "game_version_name": "7.42a",
+                "as_of_datetime": 1795507200,
+                "vocab_path": "data/gv_192_7.42a/vocab.json",
+                "shards": [{**shard_meta, "path": shard_repo_path}],
+            }
+
+        async def read_latest_manifest(self) -> dict[str, Any]:
+            return self.manifest
+
+        async def download_file(self, path_in_repo: str, local_dir: Path) -> Path:
+            return shard_file
+
+        async def replace_shard_and_update_manifest(
+            self, *, commit_message: str, **_kw: Any
+        ) -> dict[str, Any]:
+            self.commit_messages.append(commit_message)
+            return self.manifest
+
+    class _PartialStratz:
+        def __init__(self) -> None:
+            self.rate_limiter = build_stratz_rate_limiter()
+
+        async def get_matches_batch(self, match_ids: list[int]) -> Any:
+            players = [
+                {
+                    "playerSlot": r1["player_slots"][i],
+                    "heroId": r1["hero_ids"][i],
+                    "stats": {
+                        "itemPurchases": (
+                            [{"itemId": 50, "time": 420}, {"itemId": 1953, "time": 1200}]
+                            if i == 0
+                            else [{"itemId": 1, "time": 600}]
+                        )
+                    },
+                }
+                for i in range(10)
+            ]
+            return SimpleNamespace(
+                matches={9135000301: {"id": 9135000301, "parsedDateTime": 1797000000, "players": players}},
+                failed_ids=set(),
+            )
+
+    class _AuthFailStratz:
+        def __init__(self) -> None:
+            self.rate_limiter = build_stratz_rate_limiter()
+
+        async def get_matches_batch(self, match_ids: list[int]) -> Any:
+            raise StratzGraphQLError("STRATZ HTTP 401: Unauthorized")
+
+    ctx = ActivePatchContext(gv_id=192, gv_name="7.42a", as_of_datetime=1795507200, vocab=vocab)
+
+    # 1. Partial STRATZ + OD fix on the same match counts as 1 match in commit message and matches_checked
+    db1 = CollectorDB(tmp_path / "dedup.sqlite3")
+    hf1 = _RepairHF()
+    with respx.mock(assert_all_called=False) as router:
+        router.get("https://api.opendota.com/api/matches/9135000301").mock(
+            return_value=httpx.Response(200, json=od_m1)
+        )
+        async with httpx.AsyncClient() as http_client:
+            od = OpenDotaClient(rate_limiter=build_opendota_rate_limiter(), http_client=http_client)
+            repairer = ShardRepairer(
+                db=db1,
+                hf_storage=hf1,  # type: ignore[arg-type]
+                opendota=od,
+                stratz=_PartialStratz(),  # type: ignore[arg-type]
+            )
+            res = await repairer.repair_step(ctx, max_opendota_calls=5, max_shards=1)
+    assert res.repaired_via_stratz == 1
+    assert res.repaired_via_opendota == 1
+    assert res.matches_checked == 1
+    assert hf1.commit_messages[0].startswith("Repair 1 matches in ")
+    db1.close()
+
+    # 2. STRATZ 401 and OpenDota 403 both propagate immediately
+    db2 = CollectorDB(tmp_path / "stratz_401.sqlite3")
+    async with httpx.AsyncClient() as http_client:
+        od = OpenDotaClient(rate_limiter=build_opendota_rate_limiter(), http_client=http_client)
+        repairer_s = ShardRepairer(
+            db=db2,
+            hf_storage=_RepairHF(),  # type: ignore[arg-type]
+            opendota=od,
+            stratz=_AuthFailStratz(),  # type: ignore[arg-type]
+        )
+        with pytest.raises(StratzGraphQLError, match="HTTP 401"):
+            await repairer_s.repair_step(ctx, max_opendota_calls=5, max_shards=1)
+    db2.close()
+
+    db3 = CollectorDB(tmp_path / "od_403.sqlite3")
+    with respx.mock(assert_all_called=False) as router:
+        router.get("https://api.opendota.com/api/matches/9135000301").mock(
+            return_value=httpx.Response(403, text="Forbidden")
+        )
+        async with httpx.AsyncClient() as http_client:
+            od = OpenDotaClient(rate_limiter=build_opendota_rate_limiter(), http_client=http_client)
+            repairer_o = ShardRepairer(
+                db=db3,
+                hf_storage=_RepairHF(),  # type: ignore[arg-type]
+                opendota=od,
+                stratz=None,
+            )
+            with pytest.raises(httpx.HTTPStatusError) as exc_403:
+                await repairer_o.repair_step(ctx, max_opendota_calls=5, max_shards=1)
+            assert exc_403.value.response.status_code == 403
+    db3.close()

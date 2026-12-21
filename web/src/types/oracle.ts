@@ -6,7 +6,7 @@ export type MatchPaceOption = 0 | 25 | 35 | 50;
 
 export type LaneKey = "top" | "mid" | "bot";
 
-export type LaneVerdictSide = "radiant" | "even" | "dire";
+type LaneVerdictSide = "radiant" | "even" | "dire";
 
 export interface HeroMeta {
   idx: number;
@@ -72,7 +72,7 @@ export interface VocabJson {
   };
 }
 
-export interface TargetScalesJson {
+interface TargetScalesJson {
   duration_center_min: number;
   duration_scale_min: number;
   min_match_duration_min: number;
@@ -84,7 +84,7 @@ export interface TargetScalesJson {
   heal_share_min_team_sum: number;
 }
 
-export interface ModelSummaryJson {
+interface ModelSummaryJson {
   trained_at_utc?: string | null;
   dataset_snapshot_utc?: string | null;
   total_matches?: number | null;

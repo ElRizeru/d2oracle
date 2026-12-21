@@ -41,10 +41,12 @@ POSITION_TO_INT: dict[str, int] = {
     "POSITION_4": 4,
     "POSITION_5": 5,
 }
-INT_TO_POSITION: dict[int, str] = {v: k for k, v in POSITION_TO_INT.items()}
 
 VALID_PUB_GAME_MODES: frozenset[str] = frozenset({"ALL_PICK_RANKED", "CAPTAINS_MODE"})
 PRO_GAME_MODE = "CAPTAINS_MODE"
+PRO_MATCH_SOURCES: frozenset[str] = frozenset(
+    {"opendota_pro", "steam_live_league", "opendota_live_league", "opendota_explorer_pro"}
+)
 IMMORTAL_BRACKET = 8
 MIN_DURATION_SECONDS = 900
 RANKED_LOBBY_TYPE_ID = 7
@@ -54,6 +56,12 @@ LEADERBOARD_DIVISIONS: tuple[str, ...] = ("EUROPE", "AMERICAS", "SE_ASIA", "CHIN
 ATTRIBUTE_BONUS_ABILITY_ID = 730
 INVOKER_HERO_ID = 74
 MEEPO_HERO_ID = 82
+BEX_HERO_ID = 150
+
+# Items that can end up in final slots without a corresponding purchase event (e.g. Tormentor shard, dropped rapier/gem, gifted moon shard).
+NON_PURCHASABLE_FINAL_SHORT_NAMES: frozenset[str] = frozenset(
+    {"aghanims_shard", "rapier", "gem", "moon_shard"}
+)
 
 # Dota 2 7.40+ decoupled talent unlock levels (Talent Points are independent of skill points).
 TALENT_POINT_LEVELS: tuple[int, ...] = (10, 15, 20, 25, 27, 28, 29, 30)

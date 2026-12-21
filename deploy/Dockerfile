@@ -36,6 +36,6 @@ RUN mkdir -p /app/data/hf_cache && chown -R d2oracle:d2oracle /app
 USER d2oracle
 
 HEALTHCHECK --interval=60s --timeout=10s --start-period=30s --retries=3 \
-    CMD python -c "import os, sqlite3; p = os.environ.get('SQLITE_PATH', '/app/data/d2oracle.sqlite3'); c = sqlite3.connect(f'file:{p}?mode=ro', uri=True, timeout=5) if os.path.exists(p) else None; c and c.execute('SELECT 1').fetchone(); c and c.close()"
+    CMD python -c "import os, sqlite3, sys; p = os.environ.get('SQLITE_PATH', '/app/data/d2oracle.sqlite3'); sys.exit(1) if not os.path.exists(p) else None; c = sqlite3.connect(f'file:{p}?mode=ro', uri=True, timeout=5); c.execute('SELECT 1').fetchone(); c.close()"
 
 ENTRYPOINT ["d2oracle-collector"]

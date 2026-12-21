@@ -1,4 +1,4 @@
-"""Header-aware multi-window async rate limiters for STRATZ and OpenDota."""
+"""Header-aware multi-window async rate limiters for STRATZ, OpenDota, and Steam."""
 
 from __future__ import annotations
 
@@ -269,9 +269,9 @@ class MultiWindowRateLimiter:
             if headers:
                 self._update_from_headers_locked(headers)
                 lowered = {k.lower(): v for k, v in headers.items()}
-                parsed = _parse_float(lowered.get("retry-after")) or _parse_float(
-                    lowered.get("ratelimit-reset")
-                )
+                parsed = _parse_float(lowered.get("retry-after"))
+                if parsed is None:
+                    parsed = _parse_float(lowered.get("ratelimit-reset"))
                 if parsed is not None and parsed > 0:
                     wait = max(wait, parsed)
             now = self._clock()

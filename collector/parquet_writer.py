@@ -87,6 +87,7 @@ def write_parquet_shard(
     except Exception:
         if writer is not None:
             writer.close()
+            writer = None
         if tmp_path.exists():
             tmp_path.unlink()
         raise

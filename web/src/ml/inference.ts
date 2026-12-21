@@ -28,7 +28,7 @@ import { configureOrtEnvironment, normalizeModelBaseUrl } from "./ortSetup";
 
 export const EXPECTED_MODEL_SCHEMA_VERSION = 2;
 export const EXPECTED_ENCODER_ARCH_VERSION = 5;
-export const SUPPORTED_ENCODER_ARCH_VERSIONS = new Set<number>([3, 4, 5]);
+const SUPPORTED_ENCODER_ARCH_VERSIONS = new Set<number>([3, 4, 5]);
 export const EXPECTED_PARQUET_SCHEMA_VERSION = 2;
 export const EXPECTED_VOCAB_SCHEMA_VERSION = 2;
 
@@ -403,27 +403,6 @@ export async function loadOracleSessions(
       inFlightBundles.delete(baseUrl);
     }
   }
-}
-
-export async function loadOracleBundle(
-  rawBaseUrl: string = "./models",
-  forceReload: boolean = false,
-): Promise<LoadedOracleBundle> {
-  const baseUrl = normalizeModelBaseUrl(rawBaseUrl);
-
-  if (!forceReload) {
-    const cached = bundleCache.get(baseUrl);
-    if (cached) {
-      return cached;
-    }
-    const existing = inFlightBundles.get(baseUrl);
-    if (existing) {
-      return existing;
-    }
-  }
-
-  const meta = await loadOracleMetadata(baseUrl, forceReload);
-  return loadOracleSessions(meta, forceReload);
 }
 
 export async function predictDraft(
