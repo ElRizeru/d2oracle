@@ -34,6 +34,7 @@ from collector.rate_limit import (
     build_steam_rate_limiter,
     build_stratz_rate_limiter,
 )
+from collector.repair import ShardRepairer
 from collector.validator import (
     _parse_league_id,
     find_missing_key_items_from_finals,
@@ -50,7 +51,8 @@ STRATZ_FETCH_CAP: int = 40
 OPENDOTA_FETCH_CAP: int = 20
 PUBLIC_DISCOVERY_PENDING_THRESHOLD: int = 15
 STEAM_HISTORY_PENDING_THRESHOLD: int = 5
-PUB_OPENDOTA_RECOVERY_PER_CYCLE_CAP: int = 3
+PUB_OPENDOTA_RECOVERY_PER_CYCLE_CAP: int = 12
+REPAIR_BACKGROUND_INTERVAL_SECONDS: float = 1200.0
 PRO_MATCH_SOURCES: frozenset[str] = frozenset(
     {"opendota_pro", "steam_live_league", "opendota_live_league", "opendota_explorer_pro"}
 )
@@ -126,8 +128,15 @@ class CollectorRunner:
         self._last_steam_live_discovery_at: float | None = None
         self._last_opendota_live_discovery_at: float | None = None
         self._last_steam_history_at: float | None = None
+        self._last_repair_at: float | None = None
         self._empty_bfs_streak: int = 0
         self._pub_od_recovery_this_cycle: int = 0
+        self._repairer = ShardRepairer(
+            db=db,
+            hf_storage=hf_storage,
+            opendota=opendota,
+            stratz=stratz,
+        )
 
     def request_stop(self) -> None:
         self._stop_requested = True
@@ -331,7 +340,7 @@ class CollectorRunner:
             if self._pub_od_recovery_this_cycle >= PUB_OPENDOTA_RECOVERY_PER_CYCLE_CAP:
                 return None
             if not self.opendota.rate_limiter.has_spare_capacity(
-                min_day_remaining=600, min_minute_remaining=20
+                min_day_remaining=400, min_minute_remaining=15
             ):
                 return None
             self._pub_od_recovery_this_cycle += 1
@@ -856,6 +865,50 @@ class CollectorRunner:
             await self._sleep_interruptible(sleep_for)
             return 0, next_streak
 
+    async def _maybe_run_background_repair(
+        self,
+        ctx: ActivePatchContext | None,
+        *,
+        dry_run: bool,
+        once: bool,
+        no_upload: bool,
+        max_opendota_calls: int,
+        min_opendota_day_reserve: int,
+        respect_interval: bool = True,
+    ) -> None:
+        if (
+            ctx is None
+            or not self.settings.enable_shard_repair
+            or dry_run
+            or once
+            or no_upload
+            or self._stop_requested
+        ):
+            return
+        now = self._clock()
+        if (
+            respect_interval
+            and self._last_repair_at is not None
+            and (now - self._last_repair_at) < REPAIR_BACKGROUND_INTERVAL_SECONDS
+        ):
+            return
+        if not self.opendota.rate_limiter.has_spare_capacity(
+            min_day_remaining=min_opendota_day_reserve, min_minute_remaining=10
+        ):
+            return
+        self._last_repair_at = now
+        try:
+            await self._repairer.repair_step(
+                ctx,
+                max_opendota_calls=max_opendota_calls,
+                max_shards=1,
+                min_opendota_day_reserve=min_opendota_day_reserve,
+            )
+        except Exception as exc:
+            if _is_auth_error(exc):
+                raise
+            logger.warning("Background shard repair slice skipped (%s)", exc)
+
     async def run(
         self,
         *,
@@ -1020,6 +1073,15 @@ class CollectorRunner:
                     error_backoff_seconds=error_backoff_seconds,
                 )
                 flushed_shards += fl_delta
+                await self._maybe_run_background_repair(
+                    ctx,
+                    dry_run=dry_run,
+                    once=once,
+                    no_upload=no_upload,
+                    max_opendota_calls=60,
+                    min_opendota_day_reserve=500,
+                    respect_interval=True,
+                )
                 consecutive_errors = 0
                 if once:
                     break
@@ -1028,6 +1090,16 @@ class CollectorRunner:
                 logger.warning("Quota exhausted: %s", exc)
                 if dry_run or once:
                     break
+                if "stratz" in str(exc).lower():
+                    await self._maybe_run_background_repair(
+                        ctx,
+                        dry_run=dry_run,
+                        once=once,
+                        no_upload=no_upload,
+                        max_opendota_calls=250,
+                        min_opendota_day_reserve=200,
+                        respect_interval=False,
+                    )
                 sleep_for = min(3600.0, max(60.0, exc.retry_after_seconds))
                 logger.info("Sleeping %.0fs until quota recovers", sleep_for)
                 await self._sleep_interruptible(sleep_for)

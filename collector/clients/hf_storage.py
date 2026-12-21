@@ -132,6 +132,91 @@ class HFDatasetStorage:
     async def read_latest_manifest(self) -> dict[str, Any] | None:
         return await asyncio.to_thread(self._read_latest_manifest_sync)
 
+    @retry(
+        retry=retry_if_exception(_is_retryable_hf_error),
+        stop=stop_after_attempt(3),
+        wait=wait_exponential_jitter(initial=1.0, max=10.0),
+        reraise=True,
+    )
+    def _download_file_sync(self, path_in_repo: str, local_dir: Path) -> Path:
+        local_dir.mkdir(parents=True, exist_ok=True)
+        downloaded = self._api.hf_hub_download(
+            repo_id=self.repo_id,
+            filename=path_in_repo,
+            repo_type="dataset",
+            local_dir=str(local_dir),
+            force_download=True,
+        )
+        return Path(downloaded)
+
+    async def download_file(self, path_in_repo: str, local_dir: Path) -> Path:
+        return await asyncio.to_thread(self._download_file_sync, path_in_repo, local_dir)
+
+    async def replace_shard_and_update_manifest(
+        self,
+        *,
+        gv_id: int,
+        gv_name: str,
+        as_of_datetime: int,
+        path_in_repo: str,
+        shard_path: Path,
+        shard_meta: dict[str, Any],
+        commit_message: str,
+    ) -> dict[str, Any]:
+        """Atomically overwrite an existing Parquet shard on HF and refresh its manifest entry."""
+        existing = await self.read_latest_manifest()
+        existing_shards = self._compatible_existing_shards(existing, gv_id)
+        updated_shards: list[dict[str, Any]] = []
+        replaced = False
+        for entry in existing_shards:
+            if entry.get("path") == path_in_repo:
+                updated_shards.append({**entry, **shard_meta, "path": path_in_repo})
+                replaced = True
+            else:
+                updated_shards.append(entry)
+        if not replaced:
+            updated_shards.append({**shard_meta, "path": path_in_repo})
+
+        prefix = patch_data_prefix(gv_id, gv_name)
+        vocab_path = (
+            existing.get("vocab_path")
+            if existing and int(existing.get("game_version_id") or -1) == int(gv_id)
+            else f"{prefix}/vocab.json"
+        )
+        manifest = self._build_manifest(
+            gv_id=gv_id,
+            gv_name=gv_name,
+            as_of_datetime=as_of_datetime,
+            vocab_path=str(vocab_path),
+            shards=updated_shards,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            local_manifest = Path(tmpdir) / "latest.json"
+            local_manifest.write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            if hasattr(self._api, "create_commit"):
+                operations = [
+                    CommitOperationAdd(
+                        path_in_repo=path_in_repo,
+                        path_or_fileobj=str(shard_path),
+                    ),
+                    CommitOperationAdd(
+                        path_in_repo="latest.json",
+                        path_or_fileobj=str(local_manifest),
+                    ),
+                ]
+                await asyncio.to_thread(self._create_commit_sync, operations, commit_message)
+            else:
+                await asyncio.to_thread(
+                    self._upload_file_sync, shard_path, path_in_repo, commit_message
+                )
+                await asyncio.to_thread(
+                    self._upload_file_sync, local_manifest, "latest.json", commit_message
+                )
+        logger.info("Replaced repaired shard %s (%d rows)", path_in_repo, shard_meta["num_rows"])
+        return manifest
+
     async def upload_vocab(
         self, gv_id: int, gv_name: str, vocab: dict[str, Any]
     ) -> str:

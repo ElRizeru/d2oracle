@@ -21,6 +21,7 @@ class CollectorDB:
         "opendota_pro_backfill_done",
         "opendota_pro_backfill_cursor",
         "leaderboard_cursors",
+        "repaired_shards",
     )
 
     def __init__(self, db_path: Path | str) -> None:
@@ -91,6 +92,12 @@ class CollectorDB:
 
                 CREATE INDEX IF NOT EXISTS idx_match_queue_status_updated
                     ON match_queue (status, updated_at);
+
+                CREATE TABLE IF NOT EXISTS repaired_matches (
+                    match_id INTEGER PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
                 """
             )
             cols = {
@@ -671,10 +678,57 @@ class CollectorDB:
         self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
         self._conn.execute("PRAGMA incremental_vacuum(500);")
 
+    def get_repaired_match_ids(self, match_ids: list[int], *, chunk_size: int = 500) -> set[int]:
+        """Return subset of match_ids already processed by historical shard repair."""
+        if not match_ids:
+            return set()
+        step = max(1, min(500, int(chunk_size)))
+        clean_ids = [int(mid) for mid in match_ids]
+        found: set[int] = set()
+        for i in range(0, len(clean_ids), step):
+            batch = clean_ids[i : i + step]
+            placeholders = ",".join("?" for _ in batch)
+            rows = self._conn.execute(
+                f"SELECT match_id FROM repaired_matches WHERE match_id IN ({placeholders})",
+                batch,
+            ).fetchall()
+            found.update(int(r["match_id"]) for r in rows)
+        return found
+
+    def mark_repaired_matches(self, entries: list[tuple[int, str]]) -> None:
+        """Record match_ids processed by historical shard repair ('repaired' or 'unrecoverable')."""
+        if not entries:
+            return
+        now = int(time.time())
+        rows = [(int(mid), str(status), now) for mid, status in entries]
+        with self._conn:
+            self._conn.executemany(
+                "INSERT INTO repaired_matches (match_id, status, updated_at) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT(match_id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at",
+                rows,
+            )
+
+    def get_repaired_shards(self) -> set[str]:
+        raw = self.get_meta("repaired_shards")
+        if not raw:
+            return set()
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return set()
+        return {str(x) for x in data} if isinstance(data, list) else set()
+
+    def mark_shard_repaired(self, shard_path: str) -> None:
+        shards = self.get_repaired_shards()
+        shards.add(str(shard_path))
+        self.set_meta("repaired_shards", json.dumps(sorted(shards)))
+
     def reset_for_new_patch(self) -> None:
         """Clear match queue, prune stale low-priority players, and reset cursors on patch switch."""
         with self._conn:
             self._conn.execute("DELETE FROM match_queue")
+            self._conn.execute("DELETE FROM repaired_matches")
             self._conn.execute("DELETE FROM players_queue WHERE priority <= 1")
             self._conn.execute(
                 "UPDATE players_queue SET last_fetched_at = NULL, last_match_id = NULL, "

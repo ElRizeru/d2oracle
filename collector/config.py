@@ -18,12 +18,13 @@ class CollectorSettings(BaseSettings):
         extra="ignore",
     )
 
-    collector_backend: Literal["opendota", "hybrid"] = "opendota"
+    collector_backend: Literal["hybrid", "opendota"] = "hybrid"
     stratz_token: SecretStr | None = None
     opendota_api_key: SecretStr | None = None
     hf_token: SecretStr
     steam_api_key: SecretStr | None = None
     hf_repo_id: str = "rizeru/d2oracle-data"
+    enable_shard_repair: bool = True
 
     target_game_version: str = "auto"
 
