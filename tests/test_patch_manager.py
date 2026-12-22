@@ -909,3 +909,62 @@ async def test_bounded_patch_switch_flush_and_chunked_parquet_and_atomic_hf_comm
             is_active_patch=True,
         )
     assert auth_api.commit_calls == 1  # Zero retries on HTTP 401!
+
+
+async def test_hf_storage_normalizes_wrapped_lfs_errors_and_invalid_manifest(
+    tmp_path: Path,
+) -> None:
+    """Wrapped LFS RuntimeError(cause=HfHubHTTPError) and corrupt remote latest.json stay classified."""
+    import pytest
+    from huggingface_hub.errors import HfHubHTTPError
+
+    from collector.clients.hf_storage import HFDatasetStorage, HFStorageError, is_hf_auth_error
+
+    storage = HFDatasetStorage(repo_id="rizeru/d2oracle-data", token="fake_hf")
+    storage._create_commit_sync.retry.sleep = lambda _s: None  # type: ignore[attr-defined]
+    storage._read_latest_manifest_sync.retry.sleep = lambda _s: None  # type: ignore[attr-defined]
+
+    class WrappedLfsApi:
+        def __init__(self, status_code: int) -> None:
+            self.status_code = status_code
+            self.calls = 0
+
+        def create_commit(self, **_kwargs):
+            self.calls += 1
+            resp = httpx.Response(
+                self.status_code, request=httpx.Request("PUT", "https://huggingface.co/lfs")
+            )
+            cause = HfHubHTTPError(f"HTTP {self.status_code}", response=resp)
+            raise RuntimeError("Error while uploading LFS file") from cause
+
+    # 1. Transient 503 wrapped in RuntimeError unwraps to HfHubHTTPError after retries
+    lfs_503 = WrappedLfsApi(503)
+    storage._api = lfs_503  # type: ignore[assignment]
+    with pytest.raises(HfHubHTTPError):
+        storage._create_commit_sync([], "msg")
+    assert lfs_503.calls == 3
+
+    # 2. Auth 401 wrapped in RuntimeError unwraps and fails fast (1 call, detected by is_hf_auth_error)
+    lfs_401 = WrappedLfsApi(401)
+    storage._api = lfs_401  # type: ignore[assignment]
+    with pytest.raises(HfHubHTTPError) as exc_info:
+        storage._create_commit_sync([], "msg")
+    assert lfs_401.calls == 1
+    assert is_hf_auth_error(exc_info.value)
+
+    # 3. Corrupt remote latest.json raises HFStorageError without retrying
+    class CorruptManifestApi:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def hf_hub_download(self, *, local_dir: str, filename: str, **_kwargs) -> str:
+            self.calls += 1
+            p = Path(local_dir) / filename
+            p.write_text("{not valid json", encoding="utf-8")
+            return str(p)
+
+    corrupt_api = CorruptManifestApi()
+    storage._api = corrupt_api  # type: ignore[assignment]
+    with pytest.raises(HFStorageError, match="Invalid JSON"):
+        await storage.read_latest_manifest()
+    assert corrupt_api.calls == 1

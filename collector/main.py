@@ -21,7 +21,7 @@ from huggingface_hub.errors import (
     RepositoryNotFoundError,
 )
 
-from collector.clients.hf_storage import HFDatasetStorage, is_hf_auth_error
+from collector.clients.hf_storage import HFDatasetStorage, HFStorageError, is_hf_auth_error
 from collector.clients.opendota import OpenDotaClient, OpenDotaTransientError
 from collector.clients.steam import SteamAPIError, SteamClient, SteamTransientError
 from collector.clients.stratz import (
@@ -68,6 +68,7 @@ OPENDOTA_EXPLORER_PRO_INTERVAL_SECONDS: float = 7200.0
 STEAM_HISTORY_MIN_EMPTY_BFS_STREAK: int = 3
 STEAM_HISTORY_INTERVAL_SECONDS: float = 300.0
 _HF_STORAGE_ERRORS: tuple[type[Exception], ...] = (
+    HFStorageError,
     HfHubHTTPError,
     EntryNotFoundError,
     RemoteEntryNotFoundError,

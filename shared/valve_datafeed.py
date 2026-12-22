@@ -82,6 +82,23 @@ def _read_cache_json(cache_subdir: Path | None, filename: str) -> Any | None:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _extract_result_data(payload: dict[str, Any], endpoint: str) -> dict[str, Any]:
+    """Return nested payload['result']['data'] dict, raising ValueError on non-dict shapes."""
+    result = payload.get("result")
+    if result is None:
+        return {}
+    if not isinstance(result, dict):
+        raise ValueError(f"Valve {endpoint} 'result' must be a dict, got {type(result).__name__}")
+    data = result.get("data")
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"Valve {endpoint} 'result.data' must be a dict, got {type(data).__name__}"
+        )
+    return data
+
+
 async def fetch_valve_patchnotes_list(
     client: httpx.AsyncClient,
     *,
@@ -99,7 +116,7 @@ async def fetch_valve_patchnotes_list(
         )
         patches = payload.get("patches")
         if patches is None:
-            patches = ((payload.get("result") or {}).get("data") or {}).get("patches")
+            patches = _extract_result_data(payload, "patchnoteslist").get("patches")
         if not isinstance(patches, list):
             raise ValueError("Valve patchnoteslist response missing 'patches' list")
         clean = [p for p in patches if isinstance(p, dict)]
@@ -154,7 +171,7 @@ async def _fetch_hero_list(
         payload = await _get_datafeed_json(
             client, "herolist", params={"language": "english"}, base_url=base_url
         )
-        heroes = ((payload.get("result") or {}).get("data") or {}).get("heroes")
+        heroes = _extract_result_data(payload, "herolist").get("heroes")
         if not isinstance(heroes, list):
             raise ValueError("Valve herolist response missing 'result.data.heroes'")
         clean = [h for h in heroes if isinstance(h, dict) and h.get("id") is not None]
@@ -196,7 +213,11 @@ async def _fetch_all_herodata(
                 params={"language": "english", "hero_id": int(hero_id)},
                 base_url=base_url,
             )
-            heroes = ((payload.get("result") or {}).get("data") or {}).get("heroes") or []
+            heroes = _extract_result_data(payload, "herodata").get("heroes")
+            if heroes is not None and not isinstance(heroes, list):
+                raise ValueError(
+                    f"Valve herodata 'heroes' must be a list, got {type(heroes).__name__}"
+                )
             return heroes[0] if heroes and isinstance(heroes[0], dict) else None
 
     try:
@@ -259,7 +280,7 @@ async def _fetch_item_list(
         payload = await _get_datafeed_json(
             client, "itemlist", params={"language": "english"}, base_url=base_url
         )
-        items = ((payload.get("result") or {}).get("data") or {}).get("itemabilities")
+        items = _extract_result_data(payload, "itemlist").get("itemabilities")
         if not isinstance(items, list):
             raise ValueError("Valve itemlist response missing 'result.data.itemabilities'")
         clean = [it for it in items if isinstance(it, dict) and it.get("id") is not None]
@@ -296,7 +317,11 @@ async def _fetch_all_itemdata(
                 params={"language": "english", "item_id": int(item_id)},
                 base_url=base_url,
             )
-            items = ((payload.get("result") or {}).get("data") or {}).get("items") or []
+            items = _extract_result_data(payload, "itemdata").get("items")
+            if items is not None and not isinstance(items, list):
+                raise ValueError(
+                    f"Valve itemdata 'items' must be a list, got {type(items).__name__}"
+                )
             return items[0] if items and isinstance(items[0], dict) else None
 
     try:
@@ -362,7 +387,7 @@ async def _fetch_ability_list(
         payload = await _get_datafeed_json(
             client, "abilitylist", params={"language": "english"}, base_url=base_url
         )
-        abilities = ((payload.get("result") or {}).get("data") or {}).get("itemabilities")
+        abilities = _extract_result_data(payload, "abilitylist").get("itemabilities")
         if not isinstance(abilities, list):
             raise ValueError("Valve abilitylist response missing 'result.data.itemabilities'")
         clean = [ab for ab in abilities if isinstance(ab, dict) and ab.get("id") is not None]
@@ -405,7 +430,12 @@ async def fetch_valve_constants(
                 client, patch_name, cache_dir=cache_dir, base_url=base_url
             )
             seen_pids: set[int] = set()
-            for entry in pn.get("items") or []:
+            pn_items = pn.get("items")
+            if pn_items is not None and not isinstance(pn_items, list):
+                raise ValueError(
+                    f"Valve patchnotes 'items' must be a list, got {type(pn_items).__name__}"
+                )
+            for entry in pn_items or []:
                 if isinstance(entry, dict) and entry.get("ability_id") is not None:
                     pid = int(entry["ability_id"])
                     if pid not in seen_pids:
