@@ -172,6 +172,8 @@
 /* Shared Table Surface */
 .builds-table-wrap {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   overflow-x: auto;
   border: var(--rule-hair) solid var(--color-rule);
   border-radius: var(--radius-card);
@@ -1167,12 +1169,13 @@
     min-width: 0;
   }
 
-  .combat-table th,
-  .combat-table td {
+  .combat-table > thead > tr > th,
+  .combat-table > tbody > tr:not(.detail-drawer-row) > th,
+  .combat-table > tbody > tr:not(.detail-drawer-row) > td {
     padding: 8px 6px;
   }
 
-  .combat-table thead th:nth-child(1) {
+  .combat-table > thead > tr > th:nth-child(1) {
     width: 12.25rem;
   }
 
