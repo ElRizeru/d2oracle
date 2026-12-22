@@ -24,10 +24,11 @@ from tests.conftest import (
 )
 
 
-def _mock_dotaconstants(odota_payload: dict) -> None:
+def _mock_dotaconstants(odota_payload: dict, router: respx.MockRouter | None = None) -> None:
+    target = router if router is not None else respx
     for fname in DOTACONSTANTS_FILES:
         key = fname.removesuffix(".json")
-        respx.get(f"{DOTACONSTANTS_BASE_URL}/{fname}").mock(
+        target.get(f"{DOTACONSTANTS_BASE_URL}/{fname}").mock(
             return_value=httpx.Response(200, json=odota_payload[key])
         )
 
@@ -87,6 +88,7 @@ async def test_patch_auto_switch_flushes_old_buffer_rebuilds_vocab_and_resets_qu
                 http_client=client,
                 constants_cache_dir=tmp_path / "constants",
                 parquet_dir=tmp_path / "shards",
+                use_valve_datafeed=False,
             )
             ctx = await pm.sync_patch()
 
@@ -151,6 +153,7 @@ async def test_manual_target_game_version_pinning(tmp_path: Path) -> None:
                 http_client=client,
                 constants_cache_dir=tmp_path / "constants",
                 parquet_dir=tmp_path / "shards",
+                use_valve_datafeed=False,
             )
             ctx = await pm.sync_patch()
 
@@ -235,6 +238,7 @@ async def test_sync_patch_upgrades_stale_v1_hf_manifest_even_when_patch_unchange
                 http_client=client,
                 constants_cache_dir=constants_dir,
                 parquet_dir=tmp_path / "shards",
+                use_valve_datafeed=False,
             )
             ctx = await pm.sync_patch()
 
@@ -289,6 +293,7 @@ async def test_sync_patch_rebuilds_stale_local_v1_vocab_cache(tmp_path: Path) ->
                 http_client=client,
                 constants_cache_dir=constants_dir,
                 parquet_dir=tmp_path / "shards",
+                use_valve_datafeed=False,
             )
             ctx = await pm.sync_patch()
 
@@ -510,7 +515,7 @@ async def test_valve_ahead_patch_switch_resets_pro_backfill_and_continues_on_str
     with respx.mock(assert_all_called=False) as router:
         router.post(STRATZ_GRAPHQL_URL).mock(side_effect=stratz_handler)
         router.get(url__startswith=DOTA2_DATAFEED_BASE_URL).mock(side_effect=valve_handler)
-        _mock_dotaconstants(odota_payload)
+        _mock_dotaconstants(odota_payload, router=router)
         async with httpx.AsyncClient() as client:
             stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
             pm = PatchManager(
@@ -674,7 +679,7 @@ async def test_sync_patch_skip_hf_upload_and_pre_deploy_lookback(tmp_path: Path)
     with respx.mock(assert_all_called=False) as router:
         router.post(STRATZ_GRAPHQL_URL).mock(side_effect=stratz_handler)
         router.get(url__startswith=DOTA2_DATAFEED_BASE_URL).mock(side_effect=valve_handler)
-        _mock_dotaconstants(odota_payload)
+        _mock_dotaconstants(odota_payload, router=router)
         async with httpx.AsyncClient() as client:
             stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
             pm = PatchManager(

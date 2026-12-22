@@ -67,6 +67,14 @@ REPAIR_BACKGROUND_INTERVAL_SECONDS: float = 1200.0
 OPENDOTA_EXPLORER_PRO_INTERVAL_SECONDS: float = 7200.0
 STEAM_HISTORY_MIN_EMPTY_BFS_STREAK: int = 3
 STEAM_HISTORY_INTERVAL_SECONDS: float = 300.0
+_HF_STORAGE_ERRORS: tuple[type[Exception], ...] = (
+    HfHubHTTPError,
+    EntryNotFoundError,
+    RemoteEntryNotFoundError,
+    RepositoryNotFoundError,
+    httpx.HTTPError,
+    OSError,
+)
 
 
 def _retry_max_attempts(source: str, reason: str | None) -> int:
@@ -859,7 +867,7 @@ class CollectorRunner:
                 limit=self.settings.batch_size,
             )
             return 1, 0
-        except Exception as exc:
+        except _HF_STORAGE_ERRORS as exc:
             if dry_run or once or is_hf_auth_error(exc):
                 raise
             next_streak = hf_error_streak + 1
@@ -925,12 +933,7 @@ class CollectorRunner:
             StratzGraphQLError,
             StratzTransientError,
             OpenDotaTransientError,
-            httpx.HTTPError,
-            HfHubHTTPError,
-            EntryNotFoundError,
-            RemoteEntryNotFoundError,
-            RepositoryNotFoundError,
-            OSError,
+            *_HF_STORAGE_ERRORS,
         ) as exc:
             if _is_auth_error(exc):
                 raise

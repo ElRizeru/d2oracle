@@ -25,7 +25,7 @@ class ValveDatafeedTransientError(RuntimeError):
     """Retryable HTTP error from Valve Dota 2 datafeed."""
 
 
-_FETCH_FALLBACK_ERRORS = (
+DATAFEED_FETCH_ERRORS: tuple[type[Exception], ...] = (
     ValveDatafeedTransientError,
     httpx.HTTPError,
     ValueError,
@@ -105,7 +105,7 @@ async def fetch_valve_patchnotes_list(
         clean = [p for p in patches if isinstance(p, dict)]
         _write_cache_json(cache_subdir, "patchnoteslist.json", clean)
         return clean
-    except _FETCH_FALLBACK_ERRORS as exc:
+    except DATAFEED_FETCH_ERRORS as exc:
         cached = _read_cache_json(cache_subdir, "patchnoteslist.json")
         if isinstance(cached, list):
             logger.warning("Failed to fetch Valve patchnoteslist (%s); falling back to cache", exc)
@@ -133,7 +133,7 @@ async def fetch_valve_patchnotes(
         )
         _write_cache_json(cache_subdir, cache_file, payload)
         return payload
-    except _FETCH_FALLBACK_ERRORS as exc:
+    except DATAFEED_FETCH_ERRORS as exc:
         cached = _read_cache_json(cache_subdir, cache_file)
         if isinstance(cached, dict):
             logger.warning(
@@ -160,7 +160,7 @@ async def _fetch_hero_list(
         clean = [h for h in heroes if isinstance(h, dict) and h.get("id") is not None]
         _write_cache_json(cache_subdir, "herolist.json", clean)
         return clean
-    except _FETCH_FALLBACK_ERRORS as exc:
+    except DATAFEED_FETCH_ERRORS as exc:
         cached = _read_cache_json(cache_subdir, "herolist.json")
         if isinstance(cached, list):
             logger.warning("Failed to fetch Valve herolist (%s); using cache", exc)
@@ -242,7 +242,7 @@ async def _fetch_all_herodata(
         by_id = {str(int(h["id"])): h for h in heroes_out}
         _write_cache_json(cache_subdir, "herodata_by_id.json", by_id)
         return sorted(heroes_out, key=lambda h: int(h["id"]))
-    except _FETCH_FALLBACK_ERRORS as exc:
+    except DATAFEED_FETCH_ERRORS as exc:
         cached = _read_cache_json(cache_subdir, "herodata_by_id.json")
         if isinstance(cached, dict) and cached:
             logger.warning("Failed to fetch Valve herodata (%s); using cache", exc)
@@ -265,7 +265,7 @@ async def _fetch_item_list(
         clean = [it for it in items if isinstance(it, dict) and it.get("id") is not None]
         _write_cache_json(cache_subdir, "itemlist.json", clean)
         return clean
-    except _FETCH_FALLBACK_ERRORS as exc:
+    except DATAFEED_FETCH_ERRORS as exc:
         cached = _read_cache_json(cache_subdir, "itemlist.json")
         if isinstance(cached, list):
             logger.warning("Failed to fetch Valve itemlist (%s); using cache", exc)
@@ -345,7 +345,7 @@ async def _fetch_all_itemdata(
             {str(k): v for k, v in sorted(by_id_int.items())},
         )
         return by_id_int
-    except _FETCH_FALLBACK_ERRORS as exc:
+    except DATAFEED_FETCH_ERRORS as exc:
         cached = _read_cache_json(cache_subdir, "itemdata_by_id.json")
         if isinstance(cached, dict) and cached:
             logger.warning("Failed to fetch Valve itemdata (%s); using cache", exc)
@@ -368,7 +368,7 @@ async def _fetch_ability_list(
         clean = [ab for ab in abilities if isinstance(ab, dict) and ab.get("id") is not None]
         _write_cache_json(cache_subdir, "abilitylist.json", clean)
         return clean
-    except _FETCH_FALLBACK_ERRORS as exc:
+    except DATAFEED_FETCH_ERRORS as exc:
         cached = _read_cache_json(cache_subdir, "abilitylist.json")
         if isinstance(cached, list):
             logger.warning("Failed to fetch Valve abilitylist (%s); using cache", exc)
@@ -411,7 +411,7 @@ async def fetch_valve_constants(
                     if pid not in seen_pids:
                         seen_pids.add(pid)
                         patch_item_ids.append(pid)
-        except _FETCH_FALLBACK_ERRORS as exc:
+        except DATAFEED_FETCH_ERRORS as exc:
             logger.warning(
                 "Could not fetch Valve patchnotes for %s (%s); continuing without patch_item_ids",
                 patch_name,

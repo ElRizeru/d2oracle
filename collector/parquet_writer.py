@@ -84,7 +84,7 @@ def write_parquet_shard(
             if shard_path.exists():
                 shard_path = output_dir / f"matches_{ts}_{n}_{time.monotonic_ns() % 100000}.parquet"
         tmp_path.replace(shard_path)
-    except Exception:
+    except BaseException:
         if writer is not None:
             writer.close()
             writer = None
