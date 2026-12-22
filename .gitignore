@@ -2,7 +2,6 @@
 .env
 .env.*
 !.env.example
-/AGENTS.md
 
 # Local databases & data shards
 *.sqlite

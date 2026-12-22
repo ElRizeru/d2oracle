@@ -1,0 +1,58 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "en-US"
+tone_instructions: "Be direct and technical. Skip praise and filler. Flag concrete bugs, contract mismatches, quota leaks, and unnecessary complexity."
+
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  collapse_walkthrough: true
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - main
+  path_filters:
+    - "!web/public/models/*.onnx"
+    - "!web/public/models/vocab.json"
+    - "!web/public/ort/**"
+    - "!web/dist/**"
+    - "!uv.lock"
+    - "!web/package-lock.json"
+    - "!**/*.png"
+    - "!**/*.ico"
+    - "!**/*.svg"
+  path_instructions:
+    - path: "shared/**"
+      instructions: >-
+        Single source of truth for schemas, URLs, and vocab generation.
+        Check that changes to PARQUET_ARROW_SCHEMA or vocab.json bump PARQUET_SCHEMA_VERSION or VOCAB_SCHEMA_VERSION.
+        Never allow player PII (steam_account_id, nicknames) in PARQUET_ARROW_SCHEMA.
+        Do not hardcode Dota 2 patch names or game version IDs.
+    - path: "collector/**"
+      instructions: >-
+        Check API quota safety (Steam, STRATZ, OpenDota) and header-based rate-limit updates.
+        Secrets must come from SecretStr/headers (x-webapi-key for Steam) and stay redacted in logs/exceptions.
+        Keep Ranked and league Pro filtering strict, with no static MMR thresholds.
+        Avoid broad except Exception blocks that hide parser or logic bugs.
+    - path: "training/**"
+      instructions: >-
+        Verify no train/validation match_id leakage and strict slot ordering (Radiant 0..4, Dire 5..9).
+        Do not add is_pro/pro_emb as model input or ONNX tensor.
+        Continuous forecast heads must stay unweighted by match result; discrete build heads may weight winners higher.
+        Keep ONNX exports opset-17 safe (no fused attention fastpaths or recurrent Scan/GRU ops).
+        Check MODEL_SCHEMA_VERSION and ENCODER_ARCH_VERSION bumps on signature or architecture changes.
+    - path: "web/**"
+      instructions: >-
+        Keep inference 100% client-side with single-threaded WASM compatibility (no COOP/COEP requirement).
+        Flag any ML or developer jargon in user-facing UI copy (quantiles, p25/p50/p75, softmax, WASM, onnxruntime, latency badges).
+        Do not introduce pub/pro mode toggles, manual Swap/Recalculate buttons, or hardcoded patch names.
+        Avoid appending large unrelated sections to app.css or BuildInspector.tsx.
+        Check for NaN, Infinity, -0, or rounded percentages that do not sum sensibly.
+    - path: ".github/**"
+      instructions: >-
+        Require full commit SHA pinning on GitHub Actions, minimal permissions, and no duplicated test/build work.
+
+chat:
+  auto_reply: true

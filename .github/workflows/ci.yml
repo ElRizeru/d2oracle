@@ -18,25 +18,38 @@ jobs:
   python:
     name: Python Lint & Tests
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.6"
           enable-cache: true
 
-      - name: Setup Python 3.12
-        run: uv python install 3.12
+      - name: Setup Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Verify uv.lock
+        if: matrix.python-version == '3.12'
+        run: uv lock --check
 
       - name: Install dependencies
-        run: uv sync --frozen
+        run: uv sync --frozen --python ${{ matrix.python-version }}
 
       - name: Ruff lint
+        if: matrix.python-version == '3.12'
         run: uv run ruff check .
 
+      - name: Ruff format check
+        if: matrix.python-version == '3.12'
+        run: uv run ruff format --check .
+
+      # uv.lock pins CUDA PyTorch wheels for Colab; run training/ONNX tests locally with --extra train.
       - name: Pytest (shared & collector)
         run: uv run pytest tests/ --ignore=tests/test_training_and_onnx.py -q
 
@@ -45,10 +58,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -66,6 +79,7 @@ jobs:
         working-directory: web
         run: npm test
 
+      # postinstall already runs sync-ort.mjs and the Typecheck step runs tsc --noEmit.
       - name: Build
         working-directory: web
-        run: npm run build
+        run: npx vite build

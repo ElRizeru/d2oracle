@@ -1192,3 +1192,51 @@ async def test_shard_repairer_reraises_auth_errors_and_deduplicates_commit_count
                 await repairer_o.repair_step(ctx, max_opendota_calls=5, max_shards=1)
             assert exc_403.value.response.status_code == 403
     db3.close()
+
+
+@pytest.mark.asyncio
+async def test_background_repair_runs_with_stratz_when_opendota_quota_low(tmp_path: Path) -> None:
+    from collector.config import CollectorSettings
+    from collector.main import CollectorRunner
+
+    od_rl = build_opendota_rate_limiter(rpm=50, rpd=10)
+    od_rl.buckets["day"].utc_day_count = 10
+    stratz_rl = build_stratz_rate_limiter()
+    calls: list[dict[str, int]] = []
+
+    class _FakeRepairer:
+        async def repair_step(self, _ctx: Any, **kwargs: Any) -> Any:
+            calls.append(kwargs)
+            return None
+
+    async with httpx.AsyncClient() as http_client:
+        od = OpenDotaClient(rate_limiter=od_rl, http_client=http_client)
+        runner = CollectorRunner(
+            settings=CollectorSettings(
+                collector_backend="hybrid",
+                enable_shard_repair=True,
+                stratz_token="dummy",  # type: ignore[arg-type]
+                steam_api_key="dummy",  # type: ignore[arg-type]
+                hf_token="dummy",  # type: ignore[arg-type]
+            ),
+            db=CollectorDB(tmp_path / "bg.sqlite3"),
+            stratz=SimpleNamespace(rate_limiter=stratz_rl),  # type: ignore[arg-type]
+            opendota=od,
+            hf_storage=SimpleNamespace(),  # type: ignore[arg-type]
+            patch_manager=SimpleNamespace(),  # type: ignore[arg-type]
+            discovery=SimpleNamespace(),  # type: ignore[arg-type]
+        )
+        runner._repairer = _FakeRepairer()  # type: ignore[assignment]
+        ctx = ActivePatchContext(gv_id=192, gv_name="7.42a", as_of_datetime=1795507200, vocab={})
+        await runner._maybe_run_background_repair(
+            ctx,
+            dry_run=False,
+            once=False,
+            no_upload=False,
+            max_opendota_calls=50,
+            min_opendota_day_reserve=500,
+        )
+        runner.db.close()
+
+    assert len(calls) == 1
+    assert calls[0]["min_stratz_day_reserve"] == 1500
