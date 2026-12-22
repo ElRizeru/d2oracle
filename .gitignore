@@ -34,7 +34,7 @@ htmlcov/
 *.pth
 *.ckpt
 *.onnx
-!web/public/models/*.onnx
+web/public/models/*.onnx
 *.onnx.data
 checkpoints/
 /exports/
