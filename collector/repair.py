@@ -34,13 +34,17 @@ from collector.rate_limit import (
     build_stratz_rate_limiter,
 )
 from collector.validator import (
-    _build_item_short_to_id_map,
-    _clamp,
     _extract_hero_damage_received,
     _extract_lead_at_10m,
-    _extract_opendota_hero_damage_received,
-    _extract_opendota_purchase_events,
     _extract_player_timelines,
+)
+from collector.validator_common import (
+    _build_item_short_to_id_map,
+    _clamp,
+    _extract_opendota_purchase_events,
+)
+from collector.validator_opendota import (
+    _extract_opendota_hero_damage_received,
     _od_series_at_10m,
 )
 from shared.constants import (

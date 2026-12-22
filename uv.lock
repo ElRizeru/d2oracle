@@ -178,7 +178,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.9.0,<3.0.0" },
     { name = "pydantic-settings", specifier = ">=2.6.0,<3.0.0" },
     { name = "tenacity", specifier = ">=9.0.0,<10.0.0" },
-    { name = "torch", marker = "extra == 'train'", specifier = ">=2.3.0,<3.0.0" },
+    { name = "torch", marker = "extra == 'train'", specifier = ">=2.3.0,<2.16.0" },
 ]
 provides-extras = ["train"]
 

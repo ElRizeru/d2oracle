@@ -16,6 +16,11 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # PyTorch 2.16 removes TorchScript, which training/export_onnx.py still uses (dynamo=False).
+      - dependency-name: "torch"
+        versions:
+          - ">=2.16.0"
 
   - package-ecosystem: "npm"
     directory: "/web"
