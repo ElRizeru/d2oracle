@@ -34,6 +34,10 @@ jobs:
         working-directory: web
         run: npm ci
 
+      - name: Fetch ONNX weights
+        working-directory: web
+        run: npm run fetch-models
+
       - name: Production build
         working-directory: web
         run: npm run build
