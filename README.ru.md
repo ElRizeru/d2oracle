@@ -189,7 +189,9 @@ d2oracle/
 │   ├── db.py              # очереди SQLite WAL, буфер матчей, состояние починки
 │   ├── main.py            # точка входа CLI и цикл оркестрации
 │   ├── discovery.py       # живые игры Steam/OpenDota, pro/explorer, public, BFS и лидерборды
-│   ├── validator.py       # слияние Steam+STRATZ/OpenDota, фильтры и строки датасета
+│   ├── validator.py       # слияние Steam+STRATZ, фильтры и строки датасета
+│   ├── validator_common.py    # общие примитивы валидации и выравнивания прокачки
+│   ├── validator_opendota.py  # валидация OpenDota+Steam, роли и исходы линий
 │   ├── patch_manager.py   # отслеживание патчей (Valve + STRATZ) и переключение
 │   ├── parquet_writer.py  # запись Parquet-шардов со сжатием zstd
 │   ├── repair.py          # фоновая починка старых шардов на HF
@@ -201,6 +203,7 @@ d2oracle/
 │   ├── losses.py
 │   ├── dataset.py
 │   ├── train.py
+│   ├── calibration.py
 │   ├── diagnostics.py
 │   ├── export_onnx.py
 │   ├── verify_onnx.py
