@@ -10,17 +10,14 @@ import {
 } from "react";
 import { ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
 
-import { getAbilityColorKey, getLevelableSkillEntries } from "../data/abilityDisplay";
+import { getLevelableSkillEntries } from "../data/abilityDisplay";
 import {
-  LEVELS_1_TO_18,
-  STANDARD_ULT_LEVEL_CHECKPOINTS,
   formatHeroBuildText,
   getUltCheckpointsForHero,
-  layoutTimelineItems,
   summarizeTeamCombat,
 } from "../data/buildFormatting";
 import { ROLE_NAMES } from "../data/draftPresets";
-import { formatTimingShort, splitBootsAndCoreItems } from "../data/itemDisplay";
+import { splitBootsAndCoreItems } from "../data/itemDisplay";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import {
   computeCombatSharePercentages,
@@ -34,7 +31,9 @@ import type {
   TeamSide,
   VocabJson,
 } from "../types/oracle";
-import { AbilityPipSummary } from "./BuildMetricCells";
+import { AbilityPipSummary, ItemTileChip } from "./BuildMetricCells";
+import { BuildsAbilitiesView } from "./BuildsAbilitiesView";
+import { BuildsTimelineView } from "./BuildsTimelineView";
 import { FactionEmblem, RoleIcon, TalentTreeGlyph } from "./DotaIcons";
 import {
   FloatingTooltipOverlay,
@@ -214,129 +213,8 @@ export function BuildInspector({
   };
 
   const renderItemChip = (item: PredictedItem, idx: number, kicker: string) => (
-    <span
-      key={`${item.itemToken}-${idx}`}
-      tabIndex={0}
-      className="item-tile"
-      aria-label={`${item.displayName}, ${item.cost.toLocaleString()} gold, ${item.expectedMinute.toFixed(1)} min`}
-      {...bindTip({
-        kicker,
-        title: item.displayName,
-        detail: `${item.cost.toLocaleString()} g · ${item.expectedMinute.toFixed(1)} min`,
-      })}
-    >
-      <span className="item-tile__icon">
-        <HeroPortraitImg
-          src={item.img}
-          alt={item.displayName}
-          fallbackText={item.displayName.slice(0, 2)}
-          width={46}
-          height={33}
-          decorative
-        />
-      </span>
-      <span className="item-tile__min measured">
-        {formatTimingShort(item.expectedMinute)}
-      </span>
-    </span>
+    <ItemTileChip key={`${item.itemToken}-${idx}`} item={item} kicker={kicker} bindTip={bindTip} />
   );
-
-  const renderAbilitiesLevelRow = (hp: HeroPrediction) => {
-    const talentByTier = new Map<number, (typeof hp.talents)[number]>(
-      hp.talents.map((t) => [t.tier, t]),
-    );
-    const ultCheckpoints = getUltCheckpointsForHero(hp.hero.id);
-
-    return hp.skills.map((step) => {
-      const isUltCol = ultCheckpoints.has(step.level);
-      const pairedTalent =
-        step.level === 10 || step.level === 15 ? talentByTier.get(step.level) : undefined;
-      const renderPairedTalent = () =>
-        pairedTalent ? (
-          <span
-            tabIndex={0}
-            className="ab-grid__talent ab-grid__talent--paired"
-            aria-label={`Level ${step.level} talent: ${pairedTalent.displayName}`}
-            {...bindTip({
-              kicker: `Level ${step.level} Talent`,
-              title: pairedTalent.displayName,
-            })}
-          >
-            <TalentTreeGlyph
-              talents={hp.talents}
-              size={16}
-              highlightTier={pairedTalent.tier}
-            />
-          </span>
-        ) : null;
-
-      if (step.kind === "attribute") {
-        const attrNode = (
-          <span
-            tabIndex={0}
-            className="ab-grid__attr measured"
-            aria-label={`Level ${step.level}: Attribute Bonus +2`}
-            {...bindTip({
-              kicker: `Level ${step.level}`,
-              title: "Attribute Bonus (+2)",
-            })}
-          >
-            +2
-          </span>
-        );
-        return (
-          <td key={step.level} className={`ab-grid__cell ${isUltCol ? "is-ult-col" : ""}`}>
-            {pairedTalent ? (
-              <div className="ab-grid__stack">
-                {attrNode}
-                {renderPairedTalent()}
-              </div>
-            ) : (
-              attrNode
-            )}
-          </td>
-        );
-      }
-
-      const colorKey = getAbilityColorKey(step.shortTag, step.isUltimate);
-      const skillNode = (
-        <span
-          tabIndex={0}
-          className={`ab-grid__skill ${step.isUltimate ? "is-ult" : ""}`}
-          aria-label={`Level ${step.level}: ${step.label}${step.rank ? ` (Rank ${step.rank})` : ""}`}
-          {...bindTip({
-            kicker: `Level ${step.level} · ${step.shortTag}`,
-            title: step.label,
-            detail: step.rank ? `Rank ${step.rank}` : undefined,
-          })}
-        >
-          <HeroPortraitImg
-            src={step.img}
-            alt={step.label}
-            fallbackText={step.shortTag}
-            width={26}
-            height={26}
-            decorative
-          />
-          <span className={`ab-grid__tag ab-grid__tag--${colorKey} measured`} aria-hidden="true">
-            {step.shortTag}
-          </span>
-        </span>
-      );
-      return (
-        <td key={step.level} className={`ab-grid__cell ${isUltCol ? "is-ult-col" : ""}`}>
-          {pairedTalent ? (
-            <div className="ab-grid__stack">
-              {skillNode}
-              {renderPairedTalent()}
-            </div>
-          ) : (
-            skillNode
-          )}
-        </td>
-      );
-    });
-  };
 
   return (
     <section className="builds-section" aria-labelledby="builds-heading">
@@ -836,381 +714,33 @@ export function BuildInspector({
       ) : null}
 
       {primaryTab === "builds" && buildsSubTab === "timeline" ? (
-        !isMobile ? (
-          <div className="timeline-panel builds-table-wrap">
-            <div className="timeline-axis-row">
-              <div className="timeline-axis-row__corner">Hero</div>
-              <div className="timeline-axis-row__scale">
-                {timelineTicks.map((tick) => {
-                  const pct = (tick / maxItemMinute) * 100;
-                  return (
-                    <span
-                      key={tick}
-                      className={`timeline-axis-tick measured ${tick === 0 ? "is-start" : tick === maxItemMinute ? "is-end" : ""}`}
-                      style={{ left: `${pct}%` }}
-                    >
-                      {tick}m
-                    </span>
-                  );
-                })}
-              </div>
-            </div>
-
-            {teamSections.map((section) => (
-              <div key={section.side} className="timeline-team-group">
-                <div className={`timeline-team-band timeline-team-band--${section.side}`}>
-                  <FactionEmblem side={section.side} size={14} />
-                  <span>{section.label}</span>
-                </div>
-
-                {section.heroes.map((hp) => {
-                  const positioned = layoutTimelineItems(hp.items, maxItemMinute);
-                  const isExpanded = expandedSlotIdx === hp.slotIdx;
-                  return (
-                    <div key={hp.slotIdx} className="timeline-hero-block">
-                      <div className={`timeline-hero-row row-side--${hp.side}`}>
-                        <button
-                          type="button"
-                          className="timeline-hero-row__id"
-                          onClick={() => toggleRowExpand(hp.slotIdx)}
-                          aria-expanded={isExpanded}
-                        >
-                          <RoleIcon position={hp.position} size={14} />
-                          <span className="hero-cell__thumb">
-                            <HeroPortraitImg
-                              src={hp.hero.img}
-                              alt={hp.hero.display_name}
-                              fallbackText={hp.hero.display_name.slice(0, 2)}
-                              width={44}
-                              height={25}
-                              decorative
-                            />
-                          </span>
-                          <span className="hero-cell__meta">
-                            <span className="hero-cell__name">{hp.hero.display_name}</span>
-                            <span className="hero-cell__role">
-                              {ROLE_NAMES[hp.position].short}
-                            </span>
-                          </span>
-                        </button>
-
-                        <div className="timeline-lane">
-                          {timelineTicks.map((tick) => (
-                            <span
-                              key={tick}
-                              className="timeline-lane__gridline"
-                              style={{ left: `${(tick / maxItemMinute) * 100}%` }}
-                              aria-hidden="true"
-                            />
-                          ))}
-                          <span className="timeline-lane__baseline" aria-hidden="true" />
-                          {positioned.map(({ item, leftPct, tierRow }, idx) => (
-                            <span
-                              key={`${item.itemToken}-tl-${idx}`}
-                              tabIndex={0}
-                              className={`timeline-node ${tierRow === 1 ? "is-staggered" : ""}`}
-                              style={{ left: `${leftPct}%` }}
-                              aria-label={`${hp.hero.display_name}: ${item.displayName} at ${item.expectedMinute.toFixed(1)} min`}
-                              {...bindTip({
-                                kicker: `${hp.hero.display_name} · #${idx + 1}`,
-                                title: item.displayName,
-                                detail: `${item.cost.toLocaleString()} g · ${item.expectedMinute.toFixed(1)} min`,
-                              })}
-                            >
-                              <span className="timeline-node__img">
-                                <HeroPortraitImg
-                                  src={item.img}
-                                  alt={item.displayName}
-                                  fallbackText={item.displayName.slice(0, 2)}
-                                  width={32}
-                                  height={23}
-                                  decorative
-                                />
-                              </span>
-                              <span className="timeline-node__min measured">
-                                {formatTimingShort(item.expectedMinute)}
-                              </span>
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-
-                      {isExpanded ? (
-                        <div className="timeline-drawer-wrap">
-                          <HeroDetailContent
-                            hp={hp}
-                            prediction={prediction}
-                            vocab={vocab}
-                            sharePcts={getSharePcts(hp.slotIdx)}
-                            bindTip={bindTip}
-                            onCloseInline={() => setExpandedSlotIdx(null)}
-                          />
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })}
-              </div>
-            ))}
-          </div>
-        ) : (
-          <div className="mobile-forecast-cards">
-            {teamSections.map((section) => (
-              <div key={section.side} className="mobile-team-group">
-                <div className={`mobile-team-group__head mobile-team-group__head--${section.side}`}>
-                  <FactionEmblem side={section.side} size={14} />
-                  <span>{section.label}</span>
-                </div>
-                {section.heroes.map((hp) => {
-                  const isExpanded = expandedSlotIdx === hp.slotIdx;
-                  return (
-                    <article
-                      key={hp.slotIdx}
-                      className={`mobile-hero-card mobile-hero-card--${hp.side} ${isExpanded ? "is-expanded" : ""}`}
-                    >
-                      <button
-                        type="button"
-                        className="mobile-hero-card__head"
-                        aria-expanded={isExpanded}
-                        onClick={() => toggleRowExpand(hp.slotIdx)}
-                      >
-                        <span className="mobile-hero-card__id">
-                          <RoleIcon position={hp.position} size={14} />
-                          <span className="hero-cell__thumb">
-                            <HeroPortraitImg
-                              src={hp.hero.img}
-                              alt={hp.hero.display_name}
-                              fallbackText={hp.hero.display_name.slice(0, 2)}
-                              width={40}
-                              height={22}
-                              decorative
-                            />
-                          </span>
-                          <span className="hero-cell__meta">
-                            <span className="hero-cell__name">{hp.hero.display_name}</span>
-                            <span className="hero-cell__role">
-                              {ROLE_NAMES[hp.position].short}
-                            </span>
-                          </span>
-                        </span>
-                        <span className="mobile-hero-card__chevron" aria-hidden="true">
-                          {isExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
-                        </span>
-                      </button>
-                      <div className="mobile-hero-card__body">
-                        {hp.items.length === 0 ? (
-                          <span className="muted-note">No key items</span>
-                        ) : (
-                          <ol className="item-chevron-strip">
-                            {hp.items.map((item, idx) => (
-                              <li key={`${item.itemToken}-m-${idx}`} className="item-chevron-strip__node">
-                                {idx > 0 ? (
-                                  <ChevronRight size={11} className="item-chevron-strip__arrow" aria-hidden="true" />
-                                ) : null}
-                                {renderItemChip(item, idx, `${hp.hero.display_name} · #${idx + 1}`)}
-                              </li>
-                            ))}
-                          </ol>
-                        )}
-                      </div>
-                      {isExpanded ? (
-                        <div className="mobile-hero-card__drawer">
-                          <HeroDetailContent
-                            hp={hp}
-                            prediction={prediction}
-                            vocab={vocab}
-                            sharePcts={getSharePcts(hp.slotIdx)}
-                            bindTip={bindTip}
-                          />
-                        </div>
-                      ) : null}
-                    </article>
-                  );
-                })}
-              </div>
-            ))}
-          </div>
-        )
+        <BuildsTimelineView
+          prediction={prediction}
+          vocab={vocab}
+          isMobile={isMobile}
+          teamSections={teamSections}
+          maxItemMinute={maxItemMinute}
+          timelineTicks={timelineTicks}
+          expandedSlotIdx={expandedSlotIdx}
+          getSharePcts={getSharePcts}
+          bindTip={bindTip}
+          onToggleRowExpand={toggleRowExpand}
+          onCloseInline={() => setExpandedSlotIdx(null)}
+        />
       ) : null}
 
       {primaryTab === "builds" && buildsSubTab === "abilities" ? (
-        !isMobile ? (
-          <div className="builds-table-wrap">
-            <table className="builds-table abilities-grid-table">
-              <thead>
-                <tr>
-                  <th scope="col">Hero</th>
-                  {LEVELS_1_TO_18.map((lvl) => (
-                    <th
-                      key={lvl}
-                      scope="col"
-                      className={`ab-grid__th measured ${STANDARD_ULT_LEVEL_CHECKPOINTS.has(lvl) ? "is-ult-col" : ""}`}
-                    >
-                      {lvl}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {teamSections.map((section, sIdx) => (
-                  <Fragment key={section.side}>
-                    {sIdx > 0 ? (
-                      <tr className="team-spacer-row" aria-hidden="true">
-                        <td colSpan={19} />
-                      </tr>
-                    ) : null}
-                    <tr className={`team-band-row team-band-row--${section.side}`}>
-                      <th scope="colgroup" colSpan={19}>
-                        <span className="team-band-row__inner">
-                          <FactionEmblem side={section.side} size={15} />
-                          <span className="team-band-row__label">{section.label}</span>
-                        </span>
-                      </th>
-                    </tr>
-                    {section.heroes.map((hp) => {
-                      const earlySummary = summarizeEarlySkillBuild(
-                        hp.hero,
-                        hp.skills,
-                        vocab.abilities.by_id,
-                      );
-                      return (
-                        <tr key={hp.slotIdx} className={`row-side--${hp.side}`}>
-                          <th scope="row" className="hero-cell">
-                            <button
-                              type="button"
-                              className="hero-row-trigger"
-                              onClick={() => {
-                                setSelectedSlotIdx(hp.slotIdx);
-                                setPrimaryTab("focus");
-                                hideTooltip();
-                              }}
-                              title={`Open ${hp.hero.display_name} in Focus`}
-                            >
-                              <span className="hero-cell__role-icon" aria-hidden="true">
-                                <RoleIcon position={hp.position} size={14} />
-                              </span>
-                              <span className="hero-cell__thumb">
-                                <HeroPortraitImg
-                                  src={hp.hero.img}
-                                  alt={hp.hero.display_name}
-                                  fallbackText={hp.hero.display_name.slice(0, 2)}
-                                  width={44}
-                                  height={25}
-                                  decorative
-                                />
-                              </span>
-                              <span className="hero-cell__meta">
-                                <span className="hero-cell__name">{hp.hero.display_name}</span>
-                                <span className="hero-cell__sub">
-                                  {earlySummary ? (
-                                    <span className="hero-cell__build-code measured">
-                                      {earlySummary}
-                                    </span>
-                                  ) : (
-                                    <span className="hero-cell__role">
-                                      {ROLE_NAMES[hp.position].short}
-                                    </span>
-                                  )}
-                                </span>
-                              </span>
-                            </button>
-                          </th>
-                          {renderAbilitiesLevelRow(hp)}
-                        </tr>
-                      );
-                    })}
-                  </Fragment>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <div className="mobile-forecast-cards">
-            {teamSections.map((section) => (
-              <div key={section.side} className="mobile-team-group">
-                <div className={`mobile-team-group__head mobile-team-group__head--${section.side}`}>
-                  <FactionEmblem side={section.side} size={14} />
-                  <span>{section.label}</span>
-                </div>
-                {section.heroes.map((hp) => {
-                  const earlySummary = summarizeEarlySkillBuild(
-                    hp.hero,
-                    hp.skills,
-                    vocab.abilities.by_id,
-                  );
-                  return (
-                    <article key={hp.slotIdx} className={`mobile-hero-card mobile-hero-card--${hp.side}`}>
-                      <button
-                        type="button"
-                        className="mobile-hero-card__head"
-                        onClick={() => {
-                          setSelectedSlotIdx(hp.slotIdx);
-                          setPrimaryTab("focus");
-                          hideTooltip();
-                        }}
-                      >
-                        <span className="mobile-hero-card__id">
-                          <RoleIcon position={hp.position} size={14} />
-                          <span className="hero-cell__thumb">
-                            <HeroPortraitImg
-                              src={hp.hero.img}
-                              alt={hp.hero.display_name}
-                              fallbackText={hp.hero.display_name.slice(0, 2)}
-                              width={40}
-                              height={22}
-                              decorative
-                            />
-                          </span>
-                          <span className="hero-cell__meta">
-                            <span className="hero-cell__name">{hp.hero.display_name}</span>
-                            {earlySummary ? (
-                              <span className="hero-cell__build-code measured">{earlySummary}</span>
-                            ) : null}
-                          </span>
-                        </span>
-                        <ChevronRight size={15} className="mobile-hero-card__chevron" aria-hidden="true" />
-                      </button>
-                      <div className="mobile-hero-card__body">
-                        <ol className="mobile-skill-sequence">
-                          {hp.skills.flatMap((step) => {
-                            const colorKey =
-                              step.kind === "ability"
-                                ? getAbilityColorKey(step.shortTag, step.isUltimate)
-                                : step.kind;
-                            const nodes = [
-                              <li
-                                key={step.level}
-                                className={`mobile-skill-chip mobile-skill-chip--${colorKey} measured`}
-                              >
-                                <span className="mobile-skill-chip__lvl">{step.level}</span>
-                                <span>{step.shortTag}</span>
-                              </li>,
-                            ];
-                            if (
-                              (step.level === 10 || step.level === 15) &&
-                              hp.talents.some((t) => t.tier === step.level)
-                            ) {
-                              nodes.push(
-                                <li
-                                  key={`${step.level}-talent`}
-                                  className="mobile-skill-chip mobile-skill-chip--talent measured"
-                                >
-                                  <span className="mobile-skill-chip__lvl">{step.level}</span>
-                                  <span>T</span>
-                                </li>,
-                              );
-                            }
-                            return nodes;
-                          })}
-                        </ol>
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-            ))}
-          </div>
-        )
+        <BuildsAbilitiesView
+          vocab={vocab}
+          isMobile={isMobile}
+          teamSections={teamSections}
+          bindTip={bindTip}
+          onSelectHeroFocus={(slotIdx) => {
+            setSelectedSlotIdx(slotIdx);
+            setPrimaryTab("focus");
+            hideTooltip();
+          }}
+        />
       ) : null}
 
       {primaryTab === "scoreboard" ? (

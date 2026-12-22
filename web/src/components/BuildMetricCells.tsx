@@ -5,7 +5,8 @@ import {
   type LevelableSkillEntry,
 } from "../data/abilityDisplay";
 import { isQuietHeal } from "../data/buildFormatting";
-import type { CombatShareStat, HeroPrediction, TeamSide } from "../types/oracle";
+import { formatTimingShort } from "../data/itemDisplay";
+import type { CombatShareStat, HeroPrediction, PredictedItem, TeamSide } from "../types/oracle";
 import { HeroPortraitImg } from "./HeroPortraitImg";
 import type { TooltipPayload } from "./FloatingTooltipOverlay";
 
@@ -96,6 +97,43 @@ export function CombatMeterRow({
         </div>
       ) : null}
     </div>
+  );
+}
+
+export function ItemTileChip({
+  item,
+  kicker,
+  bindTip,
+}: {
+  item: PredictedItem;
+  kicker: string;
+  bindTip: (data: TooltipPayload) => Record<string, unknown>;
+}) {
+  return (
+    <span
+      tabIndex={0}
+      className="item-tile"
+      aria-label={`${item.displayName}, ${item.cost.toLocaleString()} gold, ${item.expectedMinute.toFixed(1)} min`}
+      {...bindTip({
+        kicker,
+        title: item.displayName,
+        detail: `${item.cost.toLocaleString()} g · ${item.expectedMinute.toFixed(1)} min`,
+      })}
+    >
+      <span className="item-tile__icon">
+        <HeroPortraitImg
+          src={item.img}
+          alt={item.displayName}
+          fallbackText={item.displayName.slice(0, 2)}
+          width={46}
+          height={33}
+          decorative
+        />
+      </span>
+      <span className="item-tile__min measured">
+        {formatTimingShort(item.expectedMinute)}
+      </span>
+    </span>
   );
 }
 
