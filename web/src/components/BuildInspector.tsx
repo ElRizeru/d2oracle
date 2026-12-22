@@ -1,26 +1,16 @@
 import {
   Fragment,
-  forwardRef,
   useCallback,
   useEffect,
-  useImperativeHandle,
   useMemo,
   useRef,
   useState,
   type FocusEvent,
   type PointerEvent,
-  type ReactNode,
 } from "react";
 import { Check, ChevronDown, ChevronRight, ChevronUp, Copy, X } from "lucide-react";
 
-import {
-  getAbilityColorKey,
-  getAbilityPickedLevels,
-  getLevelableSkillEntries,
-  getMaxAbilityRanks,
-  type AbilitySlotColorKey,
-  type LevelableSkillEntry,
-} from "../data/abilityDisplay";
+import { getAbilityColorKey, getLevelableSkillEntries } from "../data/abilityDisplay";
 import {
   LEVELS_1_TO_18,
   STANDARD_ULT_LEVEL_CHECKPOINTS,
@@ -41,17 +31,26 @@ import {
   type RoundedCombatShares,
 } from "../ml/decoder";
 import type {
-  CombatShareStat,
   DraftPrediction,
   HeroPrediction,
   PredictedItem,
-  TalentChoice,
   TeamSide,
   VocabJson,
 } from "../types/oracle";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { FactionEmblem, RoleIcon, TalentTreeGlyph } from "./DotaIcons";
 import { HeroPortraitImg } from "./HeroPortraitImg";
+import {
+  AbilityPipSummary,
+  CombatCellContent,
+  CombatMeterRow,
+} from "./BuildMetricCells";
+import {
+  FloatingTooltipOverlay,
+  renderSlashBreakText,
+  type FloatingTooltipHandle,
+  type TooltipPayload,
+} from "./FloatingTooltipOverlay";
 
 interface BuildInspectorProps {
   prediction: DraftPrediction | null;
@@ -62,328 +61,7 @@ type TeamFilter = "all" | "radiant" | "dire";
 type PrimaryTab = "builds" | "scoreboard" | "focus";
 type BuildsSubTab = "summary" | "timeline" | "abilities";
 
-interface TooltipPayload {
-  kicker?: string;
-  title?: string;
-  detail?: string;
-  skillBadge?: string;
-  skillColorKey?: AbilitySlotColorKey;
-  skillLevels?: readonly number[];
-  talents?: readonly TalentChoice[];
-}
-
-interface TooltipData extends TooltipPayload {
-  x: number;
-  yTop: number;
-  yBottom: number;
-}
-
-interface FloatingTooltipHandle {
-  showFromElement: (el: HTMLElement, data: TooltipPayload) => void;
-  hide: () => void;
-}
-
 export { formatHeroBuildText, getUltCheckpointsForHero };
-
-function renderSlashBreakText(text: string): ReactNode {
-  if (!text.includes("/")) {
-    return text;
-  }
-  const parts = text.split("/");
-  return parts.map((part, idx) => (
-    <Fragment key={`${idx}-${part}`}>
-      {part}
-      {idx < parts.length - 1 ? (
-        <>
-          /<wbr />
-        </>
-      ) : null}
-    </Fragment>
-  ));
-}
-
-const FloatingTooltipOverlay = forwardRef<FloatingTooltipHandle>(
-  function FloatingTooltipOverlay(_props, ref) {
-    const [tooltip, setTooltip] = useState<TooltipData | null>(null);
-
-    useImperativeHandle(
-      ref,
-      () => ({
-        showFromElement(el: HTMLElement, data: TooltipPayload) {
-          const rect = el.getBoundingClientRect();
-          setTooltip({
-            ...data,
-            x: rect.left + rect.width / 2,
-            yTop: rect.top,
-            yBottom: rect.bottom,
-          });
-        },
-        hide() {
-          setTooltip(null);
-        },
-      }),
-      [],
-    );
-
-    useEffect(() => {
-      if (!tooltip) return;
-      const clear = () => setTooltip(null);
-      const onKeyDown = (e: KeyboardEvent) => {
-        if (e.key === "Escape") {
-          setTooltip(null);
-        }
-      };
-      window.addEventListener("scroll", clear, { passive: true, capture: true });
-      window.addEventListener("resize", clear, { passive: true });
-      window.addEventListener("keydown", onKeyDown);
-      return () => {
-        window.removeEventListener("scroll", clear, true);
-        window.removeEventListener("resize", clear);
-        window.removeEventListener("keydown", onKeyDown);
-      };
-    }, [tooltip]);
-
-    if (!tooltip || typeof window === "undefined") {
-      return null;
-    }
-
-    const hasTalents = Boolean(tooltip.talents && tooltip.talents.length > 0);
-    const placeBelow = tooltip.yTop < (hasTalents ? 150 : 90);
-    const desiredPad = hasTalents ? 260 : 135;
-    const halfPad = Math.min(desiredPad, window.innerWidth / 2);
-    const clampedX = Math.max(halfPad, Math.min(window.innerWidth - halfPad, tooltip.x));
-    const anchorY = placeBelow ? tooltip.yBottom + 8 : tooltip.yTop - 8;
-
-    return (
-      <div
-        className={`floating-tip ${placeBelow ? "is-below" : "is-above"} ${hasTalents ? "floating-tip--talents" : ""}`}
-        role="tooltip"
-        style={{ left: `${clampedX}px`, top: `${anchorY}px` }}
-      >
-        {tooltip.kicker ? (
-          <span className="floating-tip__kicker measured">{tooltip.kicker}</span>
-        ) : null}
-        {tooltip.title ? (
-          <div className="floating-tip__head">
-            {tooltip.skillBadge ? (
-              <span
-                className={`ability-matrix__key ability-matrix__key--${tooltip.skillColorKey ?? "q"} measured`}
-              >
-                {tooltip.skillBadge}
-              </span>
-            ) : null}
-            <span className="floating-tip__title">{tooltip.title}</span>
-          </div>
-        ) : null}
-        {tooltip.detail ? (
-          <span className="floating-tip__detail measured">{tooltip.detail}</span>
-        ) : null}
-        {tooltip.skillLevels !== undefined ? (
-          tooltip.skillLevels.length > 0 ? (
-            <div className="floating-skill-levels">
-              <span className="floating-skill-levels__label">Leveled at</span>
-              <div className="floating-skill-levels__pills">
-                {tooltip.skillLevels.map((lvl) => (
-                  <span
-                    key={lvl}
-                    className={`floating-lvl-pill measured ${lvl <= 6 ? "is-early" : ""}`}
-                  >
-                    {lvl}
-                  </span>
-                ))}
-              </div>
-            </div>
-          ) : (
-            <span className="floating-tip__muted">Not leveled</span>
-          )
-        ) : null}
-        {hasTalents && tooltip.talents ? (
-          <div className="floating-talent-grid">
-            {tooltip.talents.map((tal, idx) => {
-              const leftOpt = tal.options[0];
-              const rightOpt = tal.options[1];
-              const rowStyle = { gridRow: idx + 1 };
-              return (
-                <Fragment key={tal.tier}>
-                  <span
-                    style={{ ...rowStyle, gridColumn: 1 }}
-                    className={`floating-talent-text is-left ${leftOpt?.chosen ? "is-chosen" : "is-unchosen"}`}
-                  >
-                    {leftOpt ? renderSlashBreakText(leftOpt.displayName) : "—"}
-                  </span>
-                  <span
-                    style={{ ...rowStyle, gridColumn: 3 }}
-                    className={`floating-talent-text is-right ${rightOpt?.chosen ? "is-chosen" : "is-unchosen"}`}
-                  >
-                    {rightOpt ? renderSlashBreakText(rightOpt.displayName) : "—"}
-                  </span>
-                </Fragment>
-              );
-            })}
-            <div className="floating-talent-center">
-              <TalentTreeGlyph talents={tooltip.talents} size={74} />
-            </div>
-          </div>
-        ) : null}
-      </div>
-    );
-  },
-);
-
-function CombatCellContent({
-  stat,
-  sharePct,
-  side,
-  showShare,
-  unit = "DPM",
-}: {
-  stat: CombatShareStat;
-  sharePct: number;
-  side: TeamSide;
-  showShare: boolean;
-  unit?: "DPM" | "HPM";
-}) {
-  const rate = Math.round(stat.dpm);
-  const pct = Math.max(0, Math.min(100, sharePct));
-  const quietHeal = unit === "HPM" && isQuietHeal(stat, showShare);
-
-  if (quietHeal) {
-    return <span className="combat-cell__quiet">—</span>;
-  }
-
-  return (
-    <div className="combat-cell__wrap">
-      <div className="combat-cell__top">
-        <span className="combat-cell__rate">{rate}</span>
-        <span className="combat-cell__unit">{unit}</span>
-      </div>
-      {showShare ? (
-        <div className="combat-cell__share">
-          <div className="share-bar">
-            <span
-              className={`share-bar__fill share-bar__fill--${side}`}
-              style={{ width: `${pct}%` }}
-            />
-          </div>
-          <span className="combat-cell__pct">{pct}%</span>
-        </div>
-      ) : (
-        <span className="combat-cell__quiet">—</span>
-      )}
-    </div>
-  );
-}
-
-function CombatMeterRow({
-  label,
-  stat,
-  sharePct,
-  side,
-  unit,
-  showShare,
-}: {
-  label: string;
-  stat: CombatShareStat;
-  sharePct: number;
-  side: TeamSide;
-  unit: "DPM" | "HPM";
-  showShare: boolean;
-}) {
-  const rate = Math.round(stat.dpm);
-  const pct = Math.max(0, Math.min(100, sharePct));
-  const quietHeal = unit === "HPM" && isQuietHeal(stat, showShare);
-
-  return (
-    <div className="combat-meter">
-      <div className="combat-meter__head">
-        <span className="combat-meter__label">{label}</span>
-        {quietHeal ? (
-          <span className="combat-meter__quiet">Minimal healing</span>
-        ) : (
-          <span className="combat-meter__vals measured">
-            <strong>{rate}</strong> {unit}
-            {showShare ? (
-              <span className="combat-meter__share-tag"> · {pct}% of team</span>
-            ) : null}
-          </span>
-        )}
-      </div>
-      {!quietHeal && showShare ? (
-        <div className="share-bar share-bar--wide">
-          <span
-            className={`share-bar__fill share-bar__fill--${side}`}
-            style={{ width: `${pct}%` }}
-          />
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function AbilityPipSummary({
-  hp,
-  entries,
-  bindTip,
-  compact = false,
-  iconSize,
-}: {
-  hp: HeroPrediction;
-  entries: readonly LevelableSkillEntry[];
-  bindTip: (data: TooltipPayload) => Record<string, unknown>;
-  compact?: boolean;
-  iconSize?: number;
-}) {
-  const size = iconSize ?? (compact ? 28 : 34);
-  return (
-    <div className={`ability-pip-row ${compact ? "is-compact" : ""}`}>
-      {entries.map((entry) => {
-        const pickedLevels = getAbilityPickedLevels(entry, entries, hp.skills);
-        const earlyRanks = pickedLevels.filter((lvl) => lvl <= 6).length;
-        const totalRanks = getMaxAbilityRanks(hp.hero.id, entry, pickedLevels.length);
-        const abName =
-          entry.ability?.display_name || entry.ability?.name || `Ability ${entry.shortTag}`;
-        const colorKey = getAbilityColorKey(entry.shortTag, entry.isUltimate);
-        const levelList =
-          pickedLevels.length > 0 ? `Leveled at ${pickedLevels.join(", ")}` : "Not leveled";
-
-        return (
-          <div
-            key={entry.abilityId}
-            tabIndex={0}
-            className={`ability-pip-item ${entry.isUltimate ? "is-ult" : ""}`}
-            aria-label={`${abName} (${entry.shortTag}): ${levelList}`}
-            {...bindTip({
-              kicker: entry.isUltimate ? "Ultimate" : undefined,
-              title: abName,
-              skillBadge: entry.shortTag,
-              skillColorKey: colorKey,
-              skillLevels: pickedLevels,
-            })}
-          >
-            <span className="ability-pip-item__icon">
-              <HeroPortraitImg
-                src={entry.ability?.img}
-                alt={abName}
-                fallbackText={entry.shortTag}
-                width={size}
-                height={size}
-                decorative
-              />
-            </span>
-            <span className="ability-pip-item__dots" aria-hidden="true">
-              {Array.from({ length: totalRanks }, (_, idx) => (
-                <span
-                  key={idx}
-                  className={`pip-dot ${idx < earlyRanks ? "is-lit" : ""}`}
-                />
-              ))}
-            </span>
-          </div>
-        );
-      })}
-    </div>
-  );
-}
 
 function HeroDetailContent({
   hp,
