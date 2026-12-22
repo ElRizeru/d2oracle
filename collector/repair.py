@@ -138,8 +138,7 @@ def _merge_purchase_events_into_slot(
     orig_ids = list(row["purchase_item_ids"][slot_idx] or [])
     orig_times = list(row["purchase_times"][slot_idx] or [])
     combined = [
-        {"itemId": int(iid), "time": int(t)}
-        for iid, t in zip(orig_ids, orig_times, strict=True)
+        {"itemId": int(iid), "time": int(t)} for iid, t in zip(orig_ids, orig_times, strict=True)
     ]
     combined.extend(extra_events)
     combined.sort(key=lambda ev: int(ev.get("time") or 0))
@@ -172,9 +171,7 @@ def _apply_match_repair_to_row(
         return False
 
     by_slot = {
-        int(p[slot_key]): p
-        for p in players
-        if isinstance(p, dict) and p.get(slot_key) is not None
+        int(p[slot_key]): p for p in players if isinstance(p, dict) and p.get(slot_key) is not None
     }
     changed = False
     bex_fixed = False
@@ -367,14 +364,14 @@ class ShardRepairer:
 
                 already_done = self.db.get_repaired_match_ids(defect_match_ids)
                 pending_indices = [
-                    idx
-                    for idx in defects_by_idx
-                    if int(rows[idx]["match_id"]) not in already_done
+                    idx for idx in defects_by_idx if int(rows[idx]["match_id"]) not in already_done
                 ]
 
                 if not pending_indices:
                     self.db.mark_shard_repaired(path_in_repo)
-                    logger.info("Shard %s has no remaining unattempted defects; marked clean", path_in_repo)
+                    logger.info(
+                        "Shard %s has no remaining unattempted defects; marked clean", path_in_repo
+                    )
                     continue
 
                 shards_attempted += 1
@@ -410,7 +407,9 @@ class ShardRepairer:
                                 "HTTP 401" in str(exc) or "HTTP 403" in str(exc)
                             ):
                                 raise
-                            logger.info("Repair STRATZ batch skipped (%s); falling back to OpenDota", exc)
+                            logger.info(
+                                "Repair STRATZ batch skipped (%s); falling back to OpenDota", exc
+                            )
                             need_opendota_indices.extend(target_indices[start_i:])
                             break
 
@@ -462,7 +461,10 @@ class ShardRepairer:
                         stopped_early_on_quota = True
                         break
                     except (OpenDotaTransientError, httpx.HTTPError) as exc:
-                        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
+                        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (
+                            401,
+                            403,
+                        ):
                             raise
                         logger.warning("Repair OpenDota error on match %d: %s", mid, exc)
                         stopped_early_on_quota = True

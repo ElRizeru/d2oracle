@@ -330,8 +330,7 @@ def _align_steam_ability_upgrades(
         steam_t = int(sev.get("time") or 0)
         canon_aid = ab_aliases.get(aid, aid)
         is_tal = aid != ATTRIBUTE_BONUS_ABILITY_ID and (
-            aid in talent_id_set
-            or bool((ab_by_id.get(str(aid)) or {}).get("is_talent"))
+            aid in talent_id_set or bool((ab_by_id.get(str(aid)) or {}).get("is_talent"))
         )
 
         matched_j: int | None = None
@@ -443,7 +442,7 @@ def find_missing_key_items_from_finals(
             for ev in (purchases or [])
             if ev.get("itemId") is not None
         }
-        missing |= (final_key_ids - bought_canon)
+        missing |= final_key_ids - bought_canon
     return missing
 
 
@@ -527,14 +526,18 @@ def validate_and_transform_match(
             return ValidationResult(valid=False, retryable=False, reason="steam_stratz_mismatch")
         for sp in steam_players:
             if not isinstance(sp, dict) or sp.get("player_slot") is None:
-                return ValidationResult(valid=False, retryable=False, reason="steam_stratz_mismatch")
+                return ValidationResult(
+                    valid=False, retryable=False, reason="steam_stratz_mismatch"
+                )
             steam_by_slot[int(sp["player_slot"])] = sp
 
         for p in players:
             slot = int(p.get("playerSlot") if p.get("playerSlot") is not None else -1)
             sp = steam_by_slot.get(slot)
             if sp is None or int(sp.get("hero_id") or 0) != int(p["heroId"]):
-                return ValidationResult(valid=False, retryable=False, reason="steam_stratz_mismatch")
+                return ValidationResult(
+                    valid=False, retryable=False, reason="steam_stratz_mismatch"
+                )
             if sp.get("leaver_status") not in (None, *STEAM_ALLOWED_LEAVER_STATUSES):
                 return ValidationResult(valid=False, retryable=False, reason="leaver_detected")
             upgrades = sp.get("ability_upgrades")
@@ -548,13 +551,9 @@ def validate_and_transform_match(
         if steam_match.get("radiant_win") is not None:
             did_radiant_win = bool(steam_match["radiant_win"])
         if steam_match.get("game_mode") is not None:
-            game_mode = STEAM_GAME_MODE_TO_NAME.get(
-                int(steam_match["game_mode"]), game_mode
-            )
+            game_mode = STEAM_GAME_MODE_TO_NAME.get(int(steam_match["game_mode"]), game_mode)
         if steam_match.get("lobby_type") is not None:
-            lobby_type = STEAM_LOBBY_TYPE_TO_NAME.get(
-                int(steam_match["lobby_type"]), lobby_type
-            )
+            lobby_type = STEAM_LOBBY_TYPE_TO_NAME.get(int(steam_match["lobby_type"]), lobby_type)
         steam_league = _parse_league_id(steam_match.get("leagueid"))
         if steam_league is not None:
             league_id = steam_league
@@ -635,7 +634,9 @@ def validate_and_transform_match(
             pslot = _clamp(sp.get("player_slot"), 0, 255)
             rad_flag = pslot < 128
             hero_id_int = _clamp(sp.get("hero_id"), 1, 32767)
-            raw_var = sp.get("hero_variant") if sp.get("hero_variant") is not None else p.get("variant")
+            raw_var = (
+                sp.get("hero_variant") if sp.get("hero_variant") is not None else p.get("variant")
+            )
             player_slots.append(pslot)
             is_radiant.append(rad_flag)
             hero_ids.append(hero_id_int)
@@ -701,12 +702,8 @@ def validate_and_transform_match(
             p, require_abilities=(sp is None)
         )
         assert raw_purchases_src is not None
-        merged_purchases = _merge_opendota_missing_key_purchases(
-            raw_purchases_src, sp, od_p, vocab
-        )
-        raw_purchases = sorted(
-            merged_purchases, key=lambda ev: int(ev.get("time") or 0)
-        )
+        merged_purchases = _merge_opendota_missing_key_purchases(raw_purchases_src, sp, od_p, vocab)
+        raw_purchases = sorted(merged_purchases, key=lambda ev: int(ev.get("time") or 0))
         p_ids: list[int] = []
         p_times: list[int] = []
         for ev in raw_purchases:
@@ -733,9 +730,7 @@ def validate_and_transform_match(
             assert raw_abilities_src is not None
             if infer_levels:
                 # Python's Timsort is stable and preserves STRATZ order when two skills share the same second.
-                raw_abilities = sorted(
-                    raw_abilities_src, key=lambda ev: int(ev.get("time") or 0)
-                )
+                raw_abilities = sorted(raw_abilities_src, key=lambda ev: int(ev.get("time") or 0))
             else:
                 raw_abilities = sorted(
                     raw_abilities_src,
@@ -811,9 +806,7 @@ def validate_and_transform_match(
         "average_rank": (
             int(match["averageRank"]) if match.get("averageRank") is not None else None
         ),
-        "actual_rank": (
-            int(match["actualRank"]) if match.get("actualRank") is not None else None
-        ),
+        "actual_rank": (int(match["actualRank"]) if match.get("actualRank") is not None else None),
         "league_id": int(league_id) if league_id is not None else None,
         "is_pro": bool(is_pro),
         "source": str(source),
@@ -959,10 +952,7 @@ def infer_opendota_team_positions(team_players: list[dict[str, Any]]) -> dict[in
             best_score = total
             best_perm = perm
 
-    return {
-        int(team_players[i]["player_slot"]): best_perm[i]
-        for i in range(5)
-    }
+    return {int(team_players[i]["player_slot"]): best_perm[i] for i in range(5)}
 
 
 def compute_opendota_lane_outcomes(
@@ -1113,8 +1103,12 @@ def prevalidate_opendota_match(
     if not isinstance(players, list) or len(players) != 10:
         return ValidationResult(valid=False, retryable=False, reason="invalid_player_count")
 
-    rad_players = [p for p in players if isinstance(p, dict) and int(p.get("player_slot") or 0) < 128]
-    dire_players = [p for p in players if isinstance(p, dict) and int(p.get("player_slot") or 0) >= 128]
+    rad_players = [
+        p for p in players if isinstance(p, dict) and int(p.get("player_slot") or 0) < 128
+    ]
+    dire_players = [
+        p for p in players if isinstance(p, dict) and int(p.get("player_slot") or 0) >= 128
+    ]
     if len(rad_players) != 5 or len(dire_players) != 5:
         return ValidationResult(valid=False, retryable=False, reason="invalid_team_split")
 
@@ -1176,13 +1170,17 @@ def validate_and_transform_opendota_match(
             return ValidationResult(valid=False, retryable=False, reason="steam_opendota_mismatch")
         for sp in steam_players:
             if not isinstance(sp, dict) or sp.get("player_slot") is None:
-                return ValidationResult(valid=False, retryable=False, reason="steam_opendota_mismatch")
+                return ValidationResult(
+                    valid=False, retryable=False, reason="steam_opendota_mismatch"
+                )
             steam_by_slot[int(sp["player_slot"])] = sp
         for p in players:
             slot = int(p["player_slot"])
             sp = steam_by_slot.get(slot)
             if sp is None or int(sp.get("hero_id") or 0) != int(p["hero_id"]):
-                return ValidationResult(valid=False, retryable=False, reason="steam_opendota_mismatch")
+                return ValidationResult(
+                    valid=False, retryable=False, reason="steam_opendota_mismatch"
+                )
             if sp.get("leaver_status") not in (None, *STEAM_ALLOWED_LEAVER_STATUSES):
                 return ValidationResult(valid=False, retryable=False, reason="leaver_detected")
         if steam_match.get("duration") is not None:
@@ -1273,7 +1271,11 @@ def validate_and_transform_opendota_match(
         is_radiant.append(pslot < 128)
         hero_ids.append(hero_id_int)
         positions.append(pos_by_slot[pslot])
-        raw_var = src.get("hero_variant") if src.get("hero_variant") is not None else p.get("hero_variant")
+        raw_var = (
+            src.get("hero_variant")
+            if src.get("hero_variant") is not None
+            else p.get("hero_variant")
+        )
         variant.append(_clamp(raw_var, -128, 127, default=0))
         kills.append(_clamp(src.get("kills"), 0, 32767))
         deaths.append(_clamp(src.get("deaths"), 0, 32767))
@@ -1346,8 +1348,7 @@ def validate_and_transform_opendota_match(
                     continue
                 canon_aid = ab_aliases.get(aid, aid)
                 is_tal = aid != ATTRIBUTE_BONUS_ABILITY_ID and (
-                    aid in talent_id_set
-                    or bool((ab_by_id.get(str(aid)) or {}).get("is_talent"))
+                    aid in talent_id_set or bool((ab_by_id.get(str(aid)) or {}).get("is_talent"))
                 )
                 rank, lvl, skill_idx, talent_idx, last_skill_lvl = _resolve_upgrade_rank_and_level(
                     hero_id=hero_id_int,
@@ -1395,7 +1396,9 @@ def validate_and_transform_opendota_match(
         "game_version_name": str(active_gv_name),
         "game_mode": game_mode,
         "lobby_type": lobby_type,
-        "bracket": IMMORTAL_BRACKET if not is_pro else (IMMORTAL_BRACKET if (avg_rank or 0) >= IMMORTAL_BRACKET * 10 else 0),
+        "bracket": IMMORTAL_BRACKET
+        if not is_pro
+        else (IMMORTAL_BRACKET if (avg_rank or 0) >= IMMORTAL_BRACKET * 10 else 0),
         "rank": avg_rank,
         "average_rank": avg_rank,
         "actual_rank": avg_rank,

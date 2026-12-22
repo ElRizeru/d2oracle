@@ -44,9 +44,7 @@ def load_model_from_checkpoint(
     if vocab is None:
         vocab_file = checkpoint_path.parent / "vocab.json"
         if not vocab_file.exists():
-            raise FileNotFoundError(
-                f"vocab.json not found next to checkpoint at {vocab_file}"
-            )
+            raise FileNotFoundError(f"vocab.json not found next to checkpoint at {vocab_file}")
         vocab = json.loads(vocab_file.read_text(encoding="utf-8"))
 
     vidx = VocabIndex(vocab)
@@ -89,11 +87,7 @@ def export_to_onnx(
     quantize_int8: bool = False,
 ) -> dict[str, Path]:
     """Export d2oracle_encoder.onnx, d2oracle_item_decoder.onnx, model_config.json, and vocab.json."""
-    vocab = (
-        json.loads(vocab_path.read_text(encoding="utf-8"))
-        if vocab_path is not None
-        else None
-    )
+    vocab = json.loads(vocab_path.read_text(encoding="utf-8")) if vocab_path is not None else None
     model, spec, vocab = load_model_from_checkpoint(checkpoint_path, vocab=vocab)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -164,13 +158,9 @@ def export_to_onnx(
 
     out_spec = replace(spec, quantized_int8=bool(quantize_int8))
     config_path.write_text(json.dumps(out_spec.to_dict(), indent=2), encoding="utf-8")
-    out_vocab_path.write_text(
-        json.dumps(vocab, ensure_ascii=False), encoding="utf-8"
-    )
+    out_vocab_path.write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
 
-    logger.info(
-        "Exported ONNX bundle to %s (quantize_int8=%s)", output_dir, bool(quantize_int8)
-    )
+    logger.info("Exported ONNX bundle to %s (quantize_int8=%s)", output_dir, bool(quantize_int8))
     return {
         "encoder": encoder_path,
         "decoder": decoder_path,

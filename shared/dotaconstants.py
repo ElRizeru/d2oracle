@@ -60,9 +60,7 @@ async def fetch_dotaconstants(
                 )
         except Exception as exc:
             if cache_dir is not None and (cache_dir / filename).exists():
-                logger.warning(
-                    "Failed to fetch %s (%s); falling back to cached file", url, exc
-                )
+                logger.warning("Failed to fetch %s (%s); falling back to cached file", url, exc)
                 result[key] = json.loads((cache_dir / filename).read_text(encoding="utf-8"))
             else:
                 raise

@@ -39,25 +39,70 @@ async def test_public_seeds_filters_ranked_delay_and_patch_cutoff(tmp_path: Path
         if lt is None:
             return httpx.Response(
                 200,
-                json=[{"match_id": 9088800000, "start_time": now_ts, "duration": 2000, "lobby_type": 7}],
-                headers={"X-Rate-Limit-Remaining-Minute": "58", "X-Rate-Limit-Remaining-Day": "2900"},
+                json=[
+                    {
+                        "match_id": 9088800000,
+                        "start_time": now_ts,
+                        "duration": 2000,
+                        "lobby_type": 7,
+                    }
+                ],
+                headers={
+                    "X-Rate-Limit-Remaining-Minute": "58",
+                    "X-Rate-Limit-Remaining-Day": "2900",
+                },
             )
         assert lt == "9088580000"
         return httpx.Response(
             200,
             json=[
                 # Valid ranked Immortal match (avg_rank_tier >= 80) 2h ago
-                {"match_id": 9088570000, "start_time": now_ts - 7200, "duration": 1800, "lobby_type": 7, "avg_rank_tier": 80},
+                {
+                    "match_id": 9088570000,
+                    "start_time": now_ts - 7200,
+                    "duration": 1800,
+                    "lobby_type": 7,
+                    "avg_rank_tier": 80,
+                },
                 # avg_rank_tier < 80 -> excluded before match_queue
-                {"match_id": 9088569996, "start_time": now_ts - 7250, "duration": 1800, "lobby_type": 7, "avg_rank_tier": 75},
+                {
+                    "match_id": 9088569996,
+                    "start_time": now_ts - 7250,
+                    "duration": 1800,
+                    "lobby_type": 7,
+                    "avg_rank_tier": 75,
+                },
                 # Missing avg_rank_tier -> excluded before match_queue
-                {"match_id": 9088569995, "start_time": now_ts - 7260, "duration": 1800, "lobby_type": 7},
+                {
+                    "match_id": 9088569995,
+                    "start_time": now_ts - 7260,
+                    "duration": 1800,
+                    "lobby_type": 7,
+                },
                 # Non-ranked lobby_type == 0 -> excluded
-                {"match_id": 9088569999, "start_time": now_ts - 7300, "duration": 1800, "lobby_type": 0, "avg_rank_tier": 80},
+                {
+                    "match_id": 9088569999,
+                    "start_time": now_ts - 7300,
+                    "duration": 1800,
+                    "lobby_type": 0,
+                    "avg_rank_tier": 80,
+                },
                 # Too short -> excluded
-                {"match_id": 9088569998, "start_time": now_ts - 7400, "duration": 600, "lobby_type": 7, "avg_rank_tier": 80},
+                {
+                    "match_id": 9088569998,
+                    "start_time": now_ts - 7400,
+                    "duration": 600,
+                    "lobby_type": 7,
+                    "avg_rank_tier": 80,
+                },
                 # Before patch -> excluded
-                {"match_id": 9088569997, "start_time": patch_as_of - 10, "duration": 2200, "lobby_type": 7, "avg_rank_tier": 80},
+                {
+                    "match_id": 9088569997,
+                    "start_time": patch_as_of - 10,
+                    "duration": 2200,
+                    "lobby_type": 7,
+                    "avg_rank_tier": 80,
+                },
             ],
             headers={"X-Rate-Limit-Remaining-Minute": "57", "X-Rate-Limit-Remaining-Day": "2899"},
         )
@@ -87,11 +132,21 @@ async def test_pro_matches_does_not_skip_too_fresh_match_on_watermark(tmp_path: 
                 200,
                 json=[
                     # Ended only 1200s ago (< 1800s delay after match END): must NOT enqueue or advance watermark
-                    {"match_id": 900010, "start_time": now_ts - 3600, "duration": 2400, "leagueid": 123},
+                    {
+                        "match_id": 900010,
+                        "start_time": now_ts - 3600,
+                        "duration": 2400,
+                        "leagueid": 123,
+                    },
                     # Missing duration -> fallback +2400s -> ended 1200s ago (< 1800s): must NOT enqueue
                     {"match_id": 900008, "start_time": now_ts - 3600, "leagueid": 123},
                     # Ready pro match: started 5400s ago, duration 2400s -> ended 3000s ago (>= 1800s)
-                    {"match_id": 900005, "start_time": now_ts - 5400, "duration": 2400, "leagueid": 123},
+                    {
+                        "match_id": 900005,
+                        "start_time": now_ts - 5400,
+                        "duration": 2400,
+                        "leagueid": 123,
+                    },
                 ],
             )
         )
@@ -131,15 +186,30 @@ async def test_pro_watermark_overlap_catches_concurrent_long_match_and_guards_ma
             return httpx.Response(
                 200,
                 json=[
-                    {"match_id": 900250, "start_time": now_ts - 6000, "duration": 1800, "leagueid": 55},
-                    {"match_id": 900200, "start_time": now_ts - 6600, "duration": 1500, "leagueid": 55},
+                    {
+                        "match_id": 900250,
+                        "start_time": now_ts - 6000,
+                        "duration": 1800,
+                        "leagueid": 55,
+                    },
+                    {
+                        "match_id": 900200,
+                        "start_time": now_ts - 6600,
+                        "duration": 1500,
+                        "leagueid": 55,
+                    },
                 ],
             )
         if lt == "900200":
             return httpx.Response(
                 200,
                 json=[
-                    {"match_id": 900150, "start_time": now_ts - 8000, "duration": 5400, "leagueid": 55},
+                    {
+                        "match_id": 900150,
+                        "start_time": now_ts - 8000,
+                        "duration": 5400,
+                        "leagueid": 55,
+                    },
                 ],
             )
         return httpx.Response(200, json=[])
@@ -168,11 +238,20 @@ async def test_pro_watermark_overlap_catches_concurrent_long_match_and_guards_ma
         if lt is None:
             return httpx.Response(
                 200,
-                json=[{"match_id": 900900, "start_time": now_ts - 5000, "duration": 1800, "leagueid": 55}],
+                json=[
+                    {
+                        "match_id": 900900,
+                        "start_time": now_ts - 5000,
+                        "duration": 1800,
+                        "leagueid": 55,
+                    }
+                ],
             )
         return httpx.Response(
             200,
-            json=[{"match_id": 900800, "start_time": now_ts - 5200, "duration": 1800, "leagueid": 55}],
+            json=[
+                {"match_id": 900800, "start_time": now_ts - 5200, "duration": 1800, "leagueid": 55}
+            ],
         )
 
     with respx.mock:
@@ -323,7 +402,12 @@ async def test_leaderboard_tail_cycles_divisions_and_adapts_skip(tmp_path: Path)
     with respx.mock:
         route = respx.post(STRATZ_GRAPHQL_URL).mock(
             side_effect=[
-                httpx.Response(200, json={"data": {"leaderboard": {"season": {"players": [{"steamAccountId": 5001}]}}}}),
+                httpx.Response(
+                    200,
+                    json={
+                        "data": {"leaderboard": {"season": {"players": [{"steamAccountId": 5001}]}}}
+                    },
+                ),
                 httpx.Response(200, json={"data": {"leaderboard": {"season": {"players": []}}}}),
             ]
         )
@@ -347,7 +431,9 @@ async def test_leaderboard_tail_cycles_divisions_and_adapts_skip(tmp_path: Path)
     db.close()
 
 
-async def test_public_seeds_uses_min_rank_80_and_bfs_skips_prepatch_or_unparsed(tmp_path: Path) -> None:
+async def test_public_seeds_uses_min_rank_80_and_bfs_skips_prepatch_or_unparsed(
+    tmp_path: Path,
+) -> None:
     db = CollectorDB(tmp_path / "disc_filters.sqlite3")
     now_ts = 1794860000
     patch_as_of = now_ts - 30 * 86400
@@ -367,11 +453,35 @@ async def test_public_seeds_uses_min_rank_80_and_bfs_skips_prepatch_or_unparsed(
                 "data": {
                     "p0": {
                         "matches": [
-                            {"id": 8001, "durationSeconds": 2000, "gameMode": "ALL_PICK_RANKED", "startDateTime": now_ts - 3600, "parsedDateTime": now_ts - 1200},
-                            {"id": 8002, "durationSeconds": 2000, "gameMode": "ALL_PICK_RANKED", "startDateTime": now_ts - 3600, "parsedDateTime": None},
-                            {"id": 8003, "durationSeconds": 2000, "gameMode": "ALL_PICK_RANKED", "startDateTime": patch_as_of - 500, "parsedDateTime": patch_as_of - 100},
+                            {
+                                "id": 8001,
+                                "durationSeconds": 2000,
+                                "gameMode": "ALL_PICK_RANKED",
+                                "startDateTime": now_ts - 3600,
+                                "parsedDateTime": now_ts - 1200,
+                            },
+                            {
+                                "id": 8002,
+                                "durationSeconds": 2000,
+                                "gameMode": "ALL_PICK_RANKED",
+                                "startDateTime": now_ts - 3600,
+                                "parsedDateTime": None,
+                            },
+                            {
+                                "id": 8003,
+                                "durationSeconds": 2000,
+                                "gameMode": "ALL_PICK_RANKED",
+                                "startDateTime": patch_as_of - 500,
+                                "parsedDateTime": patch_as_of - 100,
+                            },
                             # Within patch and older than 14 days -> kept when bfs_max_age_seconds=0
-                            {"id": 8004, "durationSeconds": 2000, "gameMode": "ALL_PICK_RANKED", "startDateTime": now_ts - 15 * 86400, "parsedDateTime": now_ts - 15 * 86400 + 500},
+                            {
+                                "id": 8004,
+                                "durationSeconds": 2000,
+                                "gameMode": "ALL_PICK_RANKED",
+                                "startDateTime": now_ts - 15 * 86400,
+                                "parsedDateTime": now_ts - 15 * 86400 + 500,
+                            },
                         ]
                     }
                 }
@@ -464,19 +574,43 @@ async def test_pro_matches_backfills_historical_to_patch_start(tmp_path: Path) -
         if lt is None:
             return httpx.Response(
                 200,
-                json=[{"match_id": 900500, "start_time": now_ts - 3600, "duration": 2200, "leagueid": 10}],
+                json=[
+                    {
+                        "match_id": 900500,
+                        "start_time": now_ts - 3600,
+                        "duration": 2200,
+                        "leagueid": 10,
+                    }
+                ],
             )
         if lt == "900500":
             return httpx.Response(
                 200,
-                json=[{"match_id": 900400, "start_time": now_ts - 5000, "duration": 2100, "leagueid": 10}],
+                json=[
+                    {
+                        "match_id": 900400,
+                        "start_time": now_ts - 5000,
+                        "duration": 2100,
+                        "leagueid": 10,
+                    }
+                ],
             )
         if lt == "900400":
             return httpx.Response(
                 200,
                 json=[
-                    {"match_id": 900300, "start_time": now_ts - 9000, "duration": 2000, "leagueid": 10},
-                    {"match_id": 900100, "start_time": patch_as_of - 1000, "duration": 2300, "leagueid": 10},
+                    {
+                        "match_id": 900300,
+                        "start_time": now_ts - 9000,
+                        "duration": 2000,
+                        "leagueid": 10,
+                    },
+                    {
+                        "match_id": 900100,
+                        "start_time": patch_as_of - 1000,
+                        "duration": 2300,
+                        "leagueid": 10,
+                    },
                 ],
             )
         return httpx.Response(200, json=[])
@@ -518,7 +652,13 @@ async def test_steam_live_seeds_multi_gv_bfs_and_steam_history_fallback(tmp_path
                 "data": {
                     "p0": {
                         "matches": [
-                            {"id": 9096010, "durationSeconds": 2000, "gameMode": "ALL_PICK_RANKED", "startDateTime": now_ts - 2000, "parsedDateTime": now_ts - 100}
+                            {
+                                "id": 9096010,
+                                "durationSeconds": 2000,
+                                "gameMode": "ALL_PICK_RANKED",
+                                "startDateTime": now_ts - 2000,
+                                "parsedDateTime": now_ts - 100,
+                            }
                         ]
                     }
                 }
@@ -576,8 +716,16 @@ async def test_steam_live_seeds_multi_gv_bfs_and_steam_history_fallback(tmp_path
                         "status": 1,
                         "matches": [
                             {"match_id": 9096011, "start_time": now_ts - 6000, "lobby_type": 7},
-                            {"match_id": 9096012, "start_time": now_ts - 600, "lobby_type": 7},  # too fresh (<5400s)
-                            {"match_id": 9096013, "start_time": now_ts - 6000, "lobby_type": 0},  # unranked
+                            {
+                                "match_id": 9096012,
+                                "start_time": now_ts - 600,
+                                "lobby_type": 7,
+                            },  # too fresh (<5400s)
+                            {
+                                "match_id": 9096013,
+                                "start_time": now_ts - 6000,
+                                "lobby_type": 0,
+                            },  # unranked
                         ],
                     }
                 },
@@ -603,7 +751,8 @@ async def test_steam_live_seeds_multi_gv_bfs_and_steam_history_fallback(tmp_path
             live_enqueued = await eng.discover_steam_live_seeds()
             assert live_enqueued == 2
             queued_players = sorted(
-                r[0] for r in db._conn.execute("SELECT steam_account_id FROM players_queue").fetchall()
+                r[0]
+                for r in db._conn.execute("SELECT steam_account_id FROM players_queue").fetchall()
             )
             assert queued_players == [111001, 222002]
 
@@ -806,8 +955,18 @@ async def test_discovery_propagates_quota_and_auth_errors(tmp_path: Path) -> Non
             call_count["n"] += 1
             if call_count["n"] == 1:
                 return [
-                    {"match_id": 900150, "start_time": now_ts - 6000, "duration": 1800, "leagueid": 1},
-                    {"match_id": 900100, "start_time": now_ts - 7000, "duration": 1800, "leagueid": 1},
+                    {
+                        "match_id": 900150,
+                        "start_time": now_ts - 6000,
+                        "duration": 1800,
+                        "leagueid": 1,
+                    },
+                    {
+                        "match_id": 900100,
+                        "start_time": now_ts - 7000,
+                        "duration": 1800,
+                        "leagueid": 1,
+                    },
                 ]
             raise QuotaExhaustedError("opendota", "day", 1200.0)
 

@@ -188,9 +188,7 @@ class SteamClient:
             end_seq = cluster[-1][0]
             count = min(100, max(1, (end_seq - start_seq) + 1))
             async with sem:
-                matches = await self.get_matches_by_seq_num(
-                    start_seq, matches_requested=count
-                )
+                matches = await self.get_matches_by_seq_num(start_seq, matches_requested=count)
             by_mid: dict[int, dict[str, Any]] = {}
             for m in matches:
                 raw_mid = m.get("match_id")
@@ -210,6 +208,7 @@ class SteamClient:
         _handle_gather_exceptions(cluster_results, "Steam sequence cluster fetch")
 
         if missed_pairs:
+
             async def _fetch_single(seq: int, expected_mid: int) -> None:
                 async with sem:
                     matches = await self.get_matches_by_seq_num(seq, matches_requested=1)
@@ -235,9 +234,7 @@ class SteamClient:
         matches_requested: int = 100,
     ) -> list[dict[str, Any]]:
         """Query Steam GetMatchHistory for a player or league; returns [] on private profiles."""
-        params: dict[str, Any] = {
-            "matches_requested": max(1, min(100, int(matches_requested)))
-        }
+        params: dict[str, Any] = {"matches_requested": max(1, min(100, int(matches_requested)))}
         if account_id is not None:
             params["account_id"] = int(account_id)
         if league_id is not None:

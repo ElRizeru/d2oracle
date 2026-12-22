@@ -238,7 +238,9 @@ def _derive_skill_rank_caps_from_mask(
         m_c = mask_b[:, :, c]  # [H+1, 18]
         is_basic = m_c[:, 0]
         is_meepo_ult = (~m_c[:, 0]) & m_c[:, 1]
-        is_std_ult = (~m_c[:, :5].any(dim=1)) & m_c[:, 5] if n_lvls > 5 else torch.zeros_like(is_basic)
+        is_std_ult = (
+            (~m_c[:, :5].any(dim=1)) & m_c[:, 5] if n_lvls > 5 else torch.zeros_like(is_basic)
+        )
 
         caps[is_basic, :, c] = basic_caps
         caps[is_meepo_ult, :, c] = meepo_ult_caps
@@ -258,7 +260,9 @@ def _derive_skill_rank_caps_from_mask(
 class D2OracleEncoder(nn.Module):
     """Two-stage draft encoder: side-equivariant Stage 1 + BilinearFM, side-equivariant Stage 2."""
 
-    SCENARIO_DIM = 16  # own_win(1) + dur_norm(1) + own_lanes(9) + own_lead10_norm(2) + own_slot_lane(3)
+    SCENARIO_DIM = (
+        16  # own_win(1) + dur_norm(1) + own_lanes(9) + own_lead10_norm(2) + own_slot_lane(3)
+    )
 
     def __init__(
         self,
@@ -291,9 +295,7 @@ class D2OracleEncoder(nn.Module):
         self.emb_drop = nn.Dropout(stage1_drop)
         self.layers = nn.ModuleList(
             [
-                TransformerEncoderBlock(
-                    d, spec.nhead, spec.dim_feedforward, dropout=stage1_drop
-                )
+                TransformerEncoderBlock(d, spec.nhead, spec.dim_feedforward, dropout=stage1_drop)
                 for _ in range(spec.num_encoder_layers)
             ]
         )
@@ -432,9 +434,7 @@ class D2OracleEncoder(nn.Module):
         n_s2_layers = int(spec.stage2_num_layers) if spec.use_stage2_block else 0
         self.stage2_layers = nn.ModuleList(
             [
-                TransformerEncoderBlock(
-                    d, spec.nhead, spec.dim_feedforward, dropout=spec.dropout
-                )
+                TransformerEncoderBlock(d, spec.nhead, spec.dim_feedforward, dropout=spec.dropout)
                 for _ in range(n_s2_layers)
             ]
         )
@@ -575,7 +575,7 @@ class D2OracleEncoder(nn.Module):
                 u = self.fm_syn(hero_idx).float()
                 ca = self.fm_cnt_a(hero_idx).float()
                 cb = self.fm_cnt_b(hero_idx).float()
-                pair_sq = (u.pow(2).sum(dim=-1) + ca.pow(2).sum(dim=-1) + cb.pow(2).sum(dim=-1))
+                pair_sq = u.pow(2).sum(dim=-1) + ca.pow(2).sum(dim=-1) + cb.pow(2).sum(dim=-1)
                 reg = reg + p_scale * (pair_sq * active).sum() / denom
             return reg
 
@@ -631,7 +631,9 @@ class D2OracleEncoder(nn.Module):
         linear = ((h_b + hp_b) * team_sign).sum(dim=1, keepdim=True)
 
         if self.fm_syn is not None:
-            assert self.fm_cnt_a is not None and self.fm_cnt_b is not None and self.fm_drop is not None
+            assert (
+                self.fm_cnt_a is not None and self.fm_cnt_b is not None and self.fm_drop is not None
+            )
             act_3d = active.unsqueeze(-1)
             rw_3d = rad_w.unsqueeze(-1)
             dw_3d = dire_w.unsqueeze(-1)
@@ -657,8 +659,7 @@ class D2OracleEncoder(nn.Module):
             ca_d = (ca * dw_3d).sum(dim=1)
             cb_d = (cb * dw_3d).sum(dim=1)
             cnt = (
-                (ca_r * cb_d).sum(dim=1, keepdim=True)
-                - (cb_r * ca_d).sum(dim=1, keepdim=True)
+                (ca_r * cb_d).sum(dim=1, keepdim=True) - (cb_r * ca_d).sum(dim=1, keepdim=True)
             ) * self.fm_scale
         else:
             syn = torch.zeros_like(linear)
@@ -716,9 +717,9 @@ class D2OracleEncoder(nn.Module):
 
         rad_pos_w = pos_onehot * rad_mask
         dire_pos_w = pos_onehot * dire_mask
-        rad_by_pos = torch.bmm(rad_pos_w.transpose(1, 2), slot_proj) / rad_pos_w.sum(
-            dim=1
-        ).clamp(min=1.0).unsqueeze(-1)  # [B, 5, d_s1]
+        rad_by_pos = torch.bmm(rad_pos_w.transpose(1, 2), slot_proj) / rad_pos_w.sum(dim=1).clamp(
+            min=1.0
+        ).unsqueeze(-1)  # [B, 5, d_s1]
         dire_by_pos = torch.bmm(dire_pos_w.transpose(1, 2), slot_proj) / dire_pos_w.sum(
             dim=1
         ).clamp(min=1.0).unsqueeze(-1)  # [B, 5, d_s1]
@@ -800,7 +801,11 @@ class D2OracleEncoder(nn.Module):
             dim=-1,
         )
         lanes_dire_view = torch.cat(
-            [lanes_dire_cls[:, :, 2:3, :], lanes_dire_cls[:, :, 1:2, :], lanes_dire_cls[:, :, 0:1, :]],
+            [
+                lanes_dire_cls[:, :, 2:3, :],
+                lanes_dire_cls[:, :, 1:2, :],
+                lanes_dire_cls[:, :, 0:1, :],
+            ],
             dim=2,
         )
         own_lanes = torch.where(rad_f.unsqueeze(-1) > 0.5, lanes_rad_view, lanes_dire_view)
@@ -956,9 +961,7 @@ class D2OracleEncoder(nn.Module):
         duration_quantiles = torch.cat([p25, p50, p75], dim=-1)  # [B, 3]
 
         # 5-class ordinal mirror lanes collapsed cleanly to 3-class [Rad, Even, Dire]
-        lane_logits5 = self._compute_lane_logits5(
-            cls_p, slot_p, is_radiant, pos_idx, active_w
-        )
+        lane_logits5 = self._compute_lane_logits5(cls_p, slot_p, is_radiant, pos_idx, active_w)
         lane_probs5 = torch.softmax(lane_logits5.float(), dim=-1)
         lane_probs = torch.stack(
             [
@@ -1159,9 +1162,7 @@ class D2OracleItemDecoder(nn.Module):
 
         self.layers = nn.ModuleList(
             [
-                TransformerDecoderBlock(
-                    d, spec.nhead, spec.dim_feedforward, dropout=spec.dropout
-                )
+                TransformerDecoderBlock(d, spec.nhead, spec.dim_feedforward, dropout=spec.dropout)
                 for _ in range(spec.num_decoder_layers)
             ]
         )
@@ -1269,9 +1270,7 @@ class D2OracleModel(nn.Module):
         seq_len = item_input_ids.shape[2]
 
         # Expand scenario-conditioned slot_memory across all 10 slots -> [B * 10, 10, d]
-        expanded_memory = (
-            slot_memory.unsqueeze(1).expand(bsz, 10, 10, d).reshape(bsz * 10, 10, d)
-        )
+        expanded_memory = slot_memory.unsqueeze(1).expand(bsz, 10, 10, d).reshape(bsz * 10, 10, d)
         target_slots = (
             torch.arange(10, device=slot_memory.device, dtype=torch.long)
             .unsqueeze(0)
@@ -1316,9 +1315,7 @@ class D2OracleModel(nn.Module):
         eff_max_min = float(max_minute) if (max_minute is not None and max_minute > 0.0) else None
         device = slot_memory.device
 
-        expanded_memory = (
-            slot_memory.unsqueeze(1).expand(bsz, 10, 10, d).reshape(bsz * 10, 10, d)
-        )
+        expanded_memory = slot_memory.unsqueeze(1).expand(bsz, 10, 10, d).reshape(bsz * 10, 10, d)
         target_slots = (
             torch.arange(10, device=device, dtype=torch.long)
             .unsqueeze(0)
@@ -1330,9 +1327,13 @@ class D2OracleModel(nn.Module):
         if isinstance(raw_stop, Sequence) and not isinstance(raw_stop, (str, bytes)):
             if len(raw_stop) != 5:
                 raise ValueError(f"eos_stop_prob_by_pos must have 5 entries, got {len(raw_stop)}")
-            stop_table = torch.tensor([float(x) for x in raw_stop], device=device, dtype=torch.float32)
+            stop_table = torch.tensor(
+                [float(x) for x in raw_stop], device=device, dtype=torch.float32
+            )
             if pos_idx is not None:
-                flat_pos = pos_idx.to(device=device, dtype=torch.long).reshape(n_streams).clamp(0, 4)
+                flat_pos = (
+                    pos_idx.to(device=device, dtype=torch.long).reshape(n_streams).clamp(0, 4)
+                )
             else:
                 flat_pos = target_slots % 5
             stop_thresh = stop_table[flat_pos]  # [n_streams]

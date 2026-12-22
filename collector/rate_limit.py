@@ -173,7 +173,9 @@ class MultiWindowRateLimiter:
                     last_activity = (
                         bucket.last_request_at
                         if bucket.last_request_at is not None
-                        else (bucket.timestamps[-1] if bucket.timestamps else bucket.remote_updated_at)
+                        else (
+                            bucket.timestamps[-1] if bucket.timestamps else bucket.remote_updated_at
+                        )
                     )
                     since_last = now - last_activity
                     if bucket.name == "second":
@@ -231,9 +233,17 @@ class MultiWindowRateLimiter:
 
         header_map = {
             "second": ("x-ratelimit-remaining-second", "x-ratelimit-limit-second"),
-            "minute": ("x-ratelimit-remaining-minute", "x-ratelimit-limit-minute", "x-rate-limit-remaining-minute"),
+            "minute": (
+                "x-ratelimit-remaining-minute",
+                "x-ratelimit-limit-minute",
+                "x-rate-limit-remaining-minute",
+            ),
             "hour": ("x-ratelimit-remaining-hour", "x-ratelimit-limit-hour"),
-            "day": ("x-ratelimit-remaining-day", "x-ratelimit-limit-day", "x-rate-limit-remaining-day"),
+            "day": (
+                "x-ratelimit-remaining-day",
+                "x-ratelimit-limit-day",
+                "x-rate-limit-remaining-day",
+            ),
         }
 
         for wname, keys in header_map.items():
@@ -325,8 +335,22 @@ def build_stratz_rate_limiter(
         name="stratz",
         buckets=[
             WindowBucket("second", 1.0, rps, 8, soft_reserve=max(1, 8 - rps), hard_stop_reserve=0),
-            WindowBucket("minute", 60.0, rpm, 150, soft_reserve=min(25, max(5, 150 - rpm)), hard_stop_reserve=2),
-            WindowBucket("hour", 3600.0, rph, 1500, soft_reserve=min(30, max(10, 1500 - rph)), hard_stop_reserve=10),
+            WindowBucket(
+                "minute",
+                60.0,
+                rpm,
+                150,
+                soft_reserve=min(25, max(5, 150 - rpm)),
+                hard_stop_reserve=2,
+            ),
+            WindowBucket(
+                "hour",
+                3600.0,
+                rph,
+                1500,
+                soft_reserve=min(30, max(10, 1500 - rph)),
+                hard_stop_reserve=10,
+            ),
             WindowBucket(
                 "day",
                 86400.0,
@@ -392,8 +416,17 @@ def build_steam_rate_limiter(
     return MultiWindowRateLimiter(
         name="steam",
         buckets=[
-            WindowBucket("second", 1.0, rps, 20, soft_reserve=max(1, 20 - rps), hard_stop_reserve=0),
-            WindowBucket("minute", 60.0, rpm, 600, soft_reserve=min(30, max(10, 600 - rpm)), hard_stop_reserve=5),
+            WindowBucket(
+                "second", 1.0, rps, 20, soft_reserve=max(1, 20 - rps), hard_stop_reserve=0
+            ),
+            WindowBucket(
+                "minute",
+                60.0,
+                rpm,
+                600,
+                soft_reserve=min(30, max(10, 600 - rpm)),
+                hard_stop_reserve=5,
+            ),
             WindowBucket(
                 "day",
                 86400.0,

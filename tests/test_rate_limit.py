@@ -120,9 +120,7 @@ async def test_stratz_compact_day_soft_reserve_does_not_throttle_early_when_rpd_
 
 async def test_stratz_day_exhaustion_bounds_probe_ttl_and_clears_stale_remote() -> None:
     clock = FakeClock(initial=10_000.0)
-    limiter = build_stratz_rate_limiter(
-        clock=clock, utc_clock=lambda: 1000.0, sleeper=clock.sleep
-    )
+    limiter = build_stratz_rate_limiter(clock=clock, utc_clock=lambda: 1000.0, sleeper=clock.sleep)
     await limiter.update_from_headers(
         {
             "x-ratelimit-remaining-second": "7",

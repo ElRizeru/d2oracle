@@ -61,9 +61,7 @@ def decode_items_onnx_greedy(
     n_streams = bsz * 10
     if isinstance(eos_stop_prob, Sequence) and not isinstance(eos_stop_prob, (str, bytes)):
         if len(eos_stop_prob) != 5:
-            raise ValueError(
-                f"eos_stop_prob_by_pos must have 5 entries, got {len(eos_stop_prob)}"
-            )
+            raise ValueError(f"eos_stop_prob_by_pos must have 5 entries, got {len(eos_stop_prob)}")
         stop_table = np.array([float(x) for x in eos_stop_prob], dtype=np.float32)
         if pos_idx is not None:
             flat_pos = np.clip(pos_idx.reshape(n_streams).astype(np.int64), 0, 4)
@@ -155,11 +153,7 @@ def verify_onnx_parity(
     quantized: bool | None = None,
 ) -> dict[str, Any]:
     """Verify ONNX outputs match PyTorch across auto, duration-override, side-swap, and partial drafts."""
-    vocab = (
-        json.loads(vocab_path.read_text(encoding="utf-8"))
-        if vocab_path is not None
-        else None
-    )
+    vocab = json.loads(vocab_path.read_text(encoding="utf-8")) if vocab_path is not None else None
     model, spec, vocab = load_model_from_checkpoint(checkpoint_path, vocab=vocab)
 
     export_mc_path = export_dir / "model_config.json"
@@ -404,7 +398,13 @@ def verify_onnx_parity(
         finally:
             model.encoder.rad_win_bias.fill_(orig_rad_bias)
 
-    for s2_key in ("combat_rates", "econ_kda_quantiles", "skill_logits", "talent_logits", "slot_memory"):
+    for s2_key in (
+        "combat_rates",
+        "econ_kda_quantiles",
+        "skill_logits",
+        "talent_logits",
+        "slot_memory",
+    ):
         swapped_a = torch.cat([pt_a[s2_key][:, 5:], pt_a[s2_key][:, :5]], dim=1)
         scale = _output_scale_array(s2_key)
         sym_diff = float(np.max(np.abs(pt_b[s2_key].numpy() - swapped_a.numpy()) / scale))
@@ -412,10 +412,10 @@ def verify_onnx_parity(
             raise AssertionError(
                 f"Stage-2 side-symmetry violated on '{s2_key}': max_norm_diff={sym_diff:.6e}"
             )
-    share_swapped_a = torch.cat([pt_a["combat_shares"][:, 1:2], pt_a["combat_shares"][:, 0:1]], dim=1)
-    share_sym_diff = float(
-        np.max(np.abs(pt_b["combat_shares"].numpy() - share_swapped_a.numpy()))
+    share_swapped_a = torch.cat(
+        [pt_a["combat_shares"][:, 1:2], pt_a["combat_shares"][:, 0:1]], dim=1
     )
+    share_sym_diff = float(np.max(np.abs(pt_b["combat_shares"].numpy() - share_swapped_a.numpy())))
     if share_sym_diff > 1e-4:
         raise AssertionError(
             f"Stage-2 side-symmetry violated on 'combat_shares': max_diff={share_sym_diff:.6e}"
@@ -452,7 +452,13 @@ def verify_onnx_parity(
                 strict=True,
             )
         )
-        for s2_key in ("combat_rates", "econ_kda_quantiles", "skill_logits", "talent_logits", "slot_memory"):
+        for s2_key in (
+            "combat_rates",
+            "econ_kda_quantiles",
+            "skill_logits",
+            "talent_logits",
+            "slot_memory",
+        ):
             swapped_a = np.concatenate([ort_sym_a[s2_key][:, 5:], ort_sym_a[s2_key][:, :5]], axis=1)
             scale = _output_scale_array(s2_key)
             sym_diff = float(np.max(np.abs(ort_sym_b[s2_key] - swapped_a) / scale))
@@ -463,9 +469,7 @@ def verify_onnx_parity(
         ort_share_swapped_a = np.concatenate(
             [ort_sym_a["combat_shares"][:, 1:2], ort_sym_a["combat_shares"][:, 0:1]], axis=1
         )
-        ort_share_sym_diff = float(
-            np.max(np.abs(ort_sym_b["combat_shares"] - ort_share_swapped_a))
-        )
+        ort_share_sym_diff = float(np.max(np.abs(ort_sym_b["combat_shares"] - ort_share_swapped_a)))
         if ort_share_sym_diff > max(eff_atol, 1e-4):
             raise AssertionError(
                 f"ONNX Stage-2 side-symmetry violated on 'combat_shares': "
@@ -537,9 +541,7 @@ def verify_onnx_parity(
     if not (np.all(np.isfinite(part_dec_logits)) and np.all(np.isfinite(part_dec_mins))):
         raise AssertionError("Non-finite decoder output on partial-draft slot_memory")
 
-    logger.info(
-        "ONNX parity PASSED (quantized=%s, max_norm_diffs=%s)", is_quantized, max_diffs
-    )
+    logger.info("ONNX parity PASSED (quantized=%s, max_norm_diffs=%s)", is_quantized, max_diffs)
     return {"passed": True, "quantized_int8": is_quantized, "max_diffs": max_diffs}
 
 

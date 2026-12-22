@@ -279,7 +279,12 @@ def test_validates_abilities_and_item_purchases_without_playback_data(sample_voc
         if p["position"] == "POSITION_1":
             p["heroId"] = 1
             events = [
-                {"abilityId": 5003 if i % 2 == 0 else 5004, "time": 120 if i in (1, 2) else i * 100, "level": 1, "isTalent": i in (9, 14, 17, 18)}
+                {
+                    "abilityId": 5003 if i % 2 == 0 else 5004,
+                    "time": 120 if i in (1, 2) else i * 100,
+                    "level": 1,
+                    "isTalent": i in (9, 14, 17, 18),
+                }
                 for i in range(26)
             ]
             # Swap tie event ids (distinct non-ultimate skills) to verify order preservation at equal time=120
@@ -289,13 +294,23 @@ def test_validates_abilities_and_item_purchases_without_playback_data(sample_voc
         elif p["position"] == "POSITION_2":
             p["heroId"] = 74
             p["abilities"] = [
-                {"abilityId": 5376 + (i % 3), "time": i * 80, "level": i // 3, "isTalent": i in (9, 14, 19, 24)}
+                {
+                    "abilityId": 5376 + (i % 3),
+                    "time": i * 80,
+                    "level": i // 3,
+                    "isTalent": i in (9, 14, 19, 24),
+                }
                 for i in range(25)
             ]
         elif p["position"] == "POSITION_3":
             p["heroId"] = 82
             p["abilities"] = [
-                {"abilityId": 5426 + (i % 4), "time": i * 90, "level": i // 4, "isTalent": i in (9, 14, 17, 18)}
+                {
+                    "abilityId": 5426 + (i % 4),
+                    "time": i * 90,
+                    "level": i // 4,
+                    "isTalent": i in (9, 14, 17, 18),
+                }
                 for i in range(22)
             ]
 
@@ -315,27 +330,88 @@ def test_validates_abilities_and_item_purchases_without_playback_data(sample_voc
     # Under 7.40+ rules, talents use decoupled points (10, 15, 20, 25) and skills advance 1..22 continuously,
     # keeping same-second tie order intact across indices 1..2.
     assert rec["ability_learn_levels"][0] == [
-        1, 2, 3, 4, 5, 6, 7, 8, 9,
-        10, 10, 11, 12, 13,
-        15, 14, 15, 20, 25,
-        16, 17, 18, 19, 20, 21, 22,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        10,
+        11,
+        12,
+        13,
+        15,
+        14,
+        15,
+        20,
+        25,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
     ]
     assert rec["ability_learn_ids"][0][1:3] == [7314, 5004]
 
     # Invoker (74): 21 non-talent orbs across 1..21 + 4 separate talents at 10, 15, 20, 25
     assert rec["ability_learn_levels"][1] == [
-        1, 2, 3, 4, 5, 6, 7, 8, 9,
-        10, 10, 11, 12, 13,
-        15, 14, 15, 16, 17, 20,
-        18, 19, 20, 21, 25,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        10,
+        11,
+        12,
+        13,
+        15,
+        14,
+        15,
+        16,
+        17,
+        20,
+        18,
+        19,
+        20,
+        21,
+        25,
     ]
 
     # Meepo (82): 18 non-talent skills across 1..18 + 4 separate talents at 10, 15, 20, 25
     assert rec["ability_learn_levels"][2] == [
-        1, 2, 3, 4, 5, 6, 7, 8, 9,
-        10, 10, 11, 12, 13,
-        15, 14, 15, 20, 25,
-        16, 17, 18,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        10,
+        11,
+        12,
+        13,
+        15,
+        14,
+        15,
+        20,
+        25,
+        16,
+        17,
+        18,
     ]
 
 
@@ -578,9 +654,7 @@ def test_opendota_purchase_log_recovers_missing_new_patch_key_item_and_prevalida
         raw, active_gv_id=191, allowed_gv_ids=(190, 191), min_start_datetime=1795050000
     )
     assert not pre_before.valid and pre_before.reason == "before_patch_start"
-    pre_after = prevalidate_stratz_match(
-        raw, active_gv_id=190, max_start_datetime=1795035000
-    )
+    pre_after = prevalidate_stratz_match(raw, active_gv_id=190, max_start_datetime=1795035000)
     assert not pre_after.valid and pre_after.reason == "after_patch_end"
 
 

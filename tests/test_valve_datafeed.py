@@ -20,12 +20,21 @@ async def test_valve_datafeed_fetch_and_cache_fallback(tmp_path: Path) -> None:
         if path == "patchnoteslist":
             return httpx.Response(
                 200,
-                json={"patches": [{"patch_number": "7.42", "patch_timestamp": 1794988800}], "success": True},
+                json={
+                    "patches": [{"patch_number": "7.42", "patch_timestamp": 1794988800}],
+                    "success": True,
+                },
             )
         if path == "herolist":
             return httpx.Response(
                 200,
-                json={"result": {"data": {"heroes": [{"id": 145, "name": "npc_dota_hero_kez", "name_loc": "Kez"}]}}},
+                json={
+                    "result": {
+                        "data": {
+                            "heroes": [{"id": 145, "name": "npc_dota_hero_kez", "name_loc": "Kez"}]
+                        }
+                    }
+                },
             )
         if path == "herodata":
             return httpx.Response(
@@ -55,9 +64,24 @@ async def test_valve_datafeed_fetch_and_cache_fallback(tmp_path: Path) -> None:
                     "result": {
                         "data": {
                             "itemabilities": [
-                                {"id": 1953, "name": "item_berserkers_sabatons", "neutral_item_tier": -1, "recipes": []},
-                                {"id": 1952, "name": "item_recipe_berserkers_sabatons", "neutral_item_tier": -1, "recipes": [{"items": [50, 151]}]},
-                                {"id": 1859, "name": "item_spellslinger", "neutral_item_tier": 1, "recipes": []},
+                                {
+                                    "id": 1953,
+                                    "name": "item_berserkers_sabatons",
+                                    "neutral_item_tier": -1,
+                                    "recipes": [],
+                                },
+                                {
+                                    "id": 1952,
+                                    "name": "item_recipe_berserkers_sabatons",
+                                    "neutral_item_tier": -1,
+                                    "recipes": [{"items": [50, 151]}],
+                                },
+                                {
+                                    "id": 1859,
+                                    "name": "item_spellslinger",
+                                    "neutral_item_tier": 1,
+                                    "recipes": [],
+                                },
                             ]
                         }
                     }
@@ -87,7 +111,15 @@ async def test_valve_datafeed_fetch_and_cache_fallback(tmp_path: Path) -> None:
         if path == "abilitylist":
             return httpx.Response(
                 200,
-                json={"result": {"data": {"itemabilities": [{"id": 1498, "name": "kez_echo_slash", "name_loc": "Echo Slash"}]}}},
+                json={
+                    "result": {
+                        "data": {
+                            "itemabilities": [
+                                {"id": 1498, "name": "kez_echo_slash", "name_loc": "Echo Slash"}
+                            ]
+                        }
+                    }
+                },
             )
         if path == "patchnotes":
             return httpx.Response(200, json={"items": [{"ability_id": 1953}]})
@@ -111,7 +143,9 @@ async def test_valve_datafeed_fetch_and_cache_fallback(tmp_path: Path) -> None:
         )
         async with httpx.AsyncClient() as client:
             cached_patches = await fetch_valve_patchnotes_list(client, cache_dir=tmp_path)
-            cached_consts = await fetch_valve_constants(client, patch_name="7.42", cache_dir=tmp_path)
+            cached_consts = await fetch_valve_constants(
+                client, patch_name="7.42", cache_dir=tmp_path
+            )
 
     assert cached_patches == patches
     assert cached_consts["heroes"][0]["id"] == 145
@@ -127,7 +161,10 @@ def test_valve_talent_placeholder_formatting_and_valve_first_vocab() -> None:
                 {
                     "name": "armor_per_attack",
                     "bonuses": [
-                        {"name": "special_bonus_unique_invoker_forged_spirit_armor_reduction", "value": 50}
+                        {
+                            "name": "special_bonus_unique_invoker_forged_spirit_armor_reduction",
+                            "value": 50,
+                        }
                     ],
                 },
                 {
@@ -182,7 +219,12 @@ def test_valve_talent_placeholder_formatting_and_valve_first_vocab() -> None:
     # - Removed item (911 Revenant's Brooch cost=0) and legacy unpurchasable item (106 Necronomicon) excluded
     stratz = copy.deepcopy(make_stratz_constants_payload())
     stratz["abilities"].append(
-        {"id": ATTRIBUTE_BONUS_ABILITY_ID, "name": "special_bonus_attributes", "isTalent": True, "language": {"displayName": "+2 All Attributes"}}
+        {
+            "id": ATTRIBUTE_BONUS_ABILITY_ID,
+            "name": "special_bonus_attributes",
+            "isTalent": True,
+            "language": {"displayName": "+2 All Attributes"},
+        }
     )
     stratz["items"].append(
         {
@@ -190,7 +232,13 @@ def test_valve_talent_placeholder_formatting_and_valve_first_vocab() -> None:
             "shortName": "necronomicon",
             "displayName": "Necronomicon",
             "isSupportFullItem": None,
-            "stat": {"cost": 2050, "isRecipe": False, "isPurchasable": False, "isStackable": False, "neutralItemTier": None},
+            "stat": {
+                "cost": 2050,
+                "isRecipe": False,
+                "isPurchasable": False,
+                "isStackable": False,
+                "neutralItemTier": None,
+            },
         }
     )
     dota = copy.deepcopy(make_dotaconstants_payload())
@@ -209,14 +257,59 @@ def test_valve_talent_placeholder_formatting_and_valve_first_vocab() -> None:
                 "primary_attr": 1,
                 "attack_capability": 1,
                 "abilities": [
-                    {"id": 5003, "name": "antimage_mana_break", "name_loc": "Mana Break", "max_level": 4, "ability_is_innate": False, "ability_is_granted_by_scepter": False, "ability_is_granted_by_shard": False, "behavior": "2"},
-                    {"id": 5004, "name": "antimage_blink", "name_loc": "Blink", "max_level": 4, "ability_is_innate": False, "ability_is_granted_by_scepter": False, "ability_is_granted_by_shard": False, "behavior": "16"},
-                    {"id": 7314, "name": "antimage_counterspell", "name_loc": "Counterspell", "max_level": 4, "ability_is_innate": False, "ability_is_granted_by_scepter": False, "ability_is_granted_by_shard": False, "behavior": "4"},
-                    {"id": 5006, "name": "antimage_mana_void", "name_loc": "Mana Void", "max_level": 3, "ability_is_innate": False, "ability_is_granted_by_scepter": False, "ability_is_granted_by_shard": False, "behavior": "8"},
+                    {
+                        "id": 5003,
+                        "name": "antimage_mana_break",
+                        "name_loc": "Mana Break",
+                        "max_level": 4,
+                        "ability_is_innate": False,
+                        "ability_is_granted_by_scepter": False,
+                        "ability_is_granted_by_shard": False,
+                        "behavior": "2",
+                    },
+                    {
+                        "id": 5004,
+                        "name": "antimage_blink",
+                        "name_loc": "Blink",
+                        "max_level": 4,
+                        "ability_is_innate": False,
+                        "ability_is_granted_by_scepter": False,
+                        "ability_is_granted_by_shard": False,
+                        "behavior": "16",
+                    },
+                    {
+                        "id": 7314,
+                        "name": "antimage_counterspell",
+                        "name_loc": "Counterspell",
+                        "max_level": 4,
+                        "ability_is_innate": False,
+                        "ability_is_granted_by_scepter": False,
+                        "ability_is_granted_by_shard": False,
+                        "behavior": "4",
+                    },
+                    {
+                        "id": 5006,
+                        "name": "antimage_mana_void",
+                        "name_loc": "Mana Void",
+                        "max_level": 3,
+                        "ability_is_innate": False,
+                        "ability_is_granted_by_scepter": False,
+                        "ability_is_granted_by_shard": False,
+                        "behavior": "8",
+                    },
                 ],
                 "talents": [
-                    {"id": 1495, "name": "special_bonus_hp_regen_3", "name_loc": "+{s:value} Health Regen", "special_values": [{"name": "value", "values_float": [3]}]},
-                    {"id": 966, "name": "special_bonus_unique_antimage_1", "name_loc": "+200 Mana Void Radius"},
+                    {
+                        "id": 1495,
+                        "name": "special_bonus_hp_regen_3",
+                        "name_loc": "+{s:value} Health Regen",
+                        "special_values": [{"name": "value", "values_float": [3]}],
+                    },
+                    {
+                        "id": 966,
+                        "name": "special_bonus_unique_antimage_1",
+                        "name_loc": "+200 Mana Void Radius",
+                    },
                 ],
             },
             {
@@ -226,14 +319,71 @@ def test_valve_talent_placeholder_formatting_and_valve_first_vocab() -> None:
                 "primary_attr": 0,
                 "attack_capability": 1,
                 "abilities": [
-                    {"id": 1659, "name": "largo_catchy_lick", "name_loc": "Catchy Lick", "max_level": 4, "ability_is_innate": False, "ability_is_granted_by_scepter": False, "ability_is_granted_by_shard": False, "behavior": "8"},
-                    {"id": 1660, "name": "largo_frogstomp", "name_loc": "Frogstomp", "max_level": 4, "ability_is_innate": False, "ability_is_granted_by_scepter": False, "ability_is_granted_by_shard": False, "behavior": "48", "special_values": [{"name": "damage_per_stomp", "bonuses": [{"name": "special_bonus_unique_largo_1", "value": 15}]}]},
-                    {"id": 1661, "name": "largo_croak_of_genius", "name_loc": "Croak of Genius", "max_level": 4, "ability_is_innate": False, "ability_is_granted_by_scepter": False, "ability_is_granted_by_shard": False, "behavior": "8"},
-                    {"id": 1666, "name": "largo_encore", "name_loc": "Encore", "max_level": 1, "ability_is_innate": True, "ability_is_granted_by_scepter": False, "ability_is_granted_by_shard": False, "behavior": "3"},
-                    {"id": 1662, "name": "largo_amphibian_rhapsody", "name_loc": "Amphibian Rhapsody", "max_level": 3, "ability_is_innate": False, "ability_is_granted_by_scepter": False, "ability_is_granted_by_shard": False, "behavior": "4"},
+                    {
+                        "id": 1659,
+                        "name": "largo_catchy_lick",
+                        "name_loc": "Catchy Lick",
+                        "max_level": 4,
+                        "ability_is_innate": False,
+                        "ability_is_granted_by_scepter": False,
+                        "ability_is_granted_by_shard": False,
+                        "behavior": "8",
+                    },
+                    {
+                        "id": 1660,
+                        "name": "largo_frogstomp",
+                        "name_loc": "Frogstomp",
+                        "max_level": 4,
+                        "ability_is_innate": False,
+                        "ability_is_granted_by_scepter": False,
+                        "ability_is_granted_by_shard": False,
+                        "behavior": "48",
+                        "special_values": [
+                            {
+                                "name": "damage_per_stomp",
+                                "bonuses": [{"name": "special_bonus_unique_largo_1", "value": 15}],
+                            }
+                        ],
+                    },
+                    {
+                        "id": 1661,
+                        "name": "largo_croak_of_genius",
+                        "name_loc": "Croak of Genius",
+                        "max_level": 4,
+                        "ability_is_innate": False,
+                        "ability_is_granted_by_scepter": False,
+                        "ability_is_granted_by_shard": False,
+                        "behavior": "8",
+                    },
+                    {
+                        "id": 1666,
+                        "name": "largo_encore",
+                        "name_loc": "Encore",
+                        "max_level": 1,
+                        "ability_is_innate": True,
+                        "ability_is_granted_by_scepter": False,
+                        "ability_is_granted_by_shard": False,
+                        "behavior": "3",
+                    },
+                    {
+                        "id": 1662,
+                        "name": "largo_amphibian_rhapsody",
+                        "name_loc": "Amphibian Rhapsody",
+                        "max_level": 3,
+                        "ability_is_innate": False,
+                        "ability_is_granted_by_scepter": False,
+                        "ability_is_granted_by_shard": False,
+                        "behavior": "4",
+                    },
                 ],
                 "talents": [
-                    {"id": 1667 + i, "name": f"special_bonus_unique_largo_{i + 1}", "name_loc": "+{s:bonus_damage_per_stomp} Frogstomp Damage" if i == 0 else f"Largo Talent {i + 1}"}
+                    {
+                        "id": 1667 + i,
+                        "name": f"special_bonus_unique_largo_{i + 1}",
+                        "name_loc": "+{s:bonus_damage_per_stomp} Frogstomp Damage"
+                        if i == 0
+                        else f"Largo Talent {i + 1}",
+                    }
                     for i in range(8)
                 ],
             },
@@ -242,23 +392,92 @@ def test_valve_talent_placeholder_formatting_and_valve_first_vocab() -> None:
             {"id": 1, "name": "item_blink", "neutral_item_tier": -1, "recipes": []},
             {"id": 37, "name": "item_ghost", "neutral_item_tier": -1, "recipes": []},
             {"id": 50, "name": "item_phase_boots", "neutral_item_tier": -1, "recipes": []},
-            {"id": 550, "name": "item_recipe_phase_boots", "neutral_item_tier": -1, "recipes": [{"items": [29, 4]}]},
+            {
+                "id": 550,
+                "name": "item_recipe_phase_boots",
+                "neutral_item_tier": -1,
+                "recipes": [{"items": [29, 4]}],
+            },
             {"id": 609, "name": "item_aghanims_shard", "neutral_item_tier": -1, "recipes": []},
-            {"id": 1953, "name": "item_berserkers_sabatons", "neutral_item_tier": -1, "recipes": []},
-            {"id": 1952, "name": "item_recipe_berserkers_sabatons", "neutral_item_tier": -1, "recipes": [{"items": [50, 151]}]},
+            {
+                "id": 1953,
+                "name": "item_berserkers_sabatons",
+                "neutral_item_tier": -1,
+                "recipes": [],
+            },
+            {
+                "id": 1952,
+                "name": "item_recipe_berserkers_sabatons",
+                "neutral_item_tier": -1,
+                "recipes": [{"items": [50, 151]}],
+            },
             {"id": 106, "name": "item_necronomicon", "neutral_item_tier": -1, "recipes": []},
-            {"id": 1060, "name": "item_recipe_necronomicon", "neutral_item_tier": -1, "recipes": [{"items": [23, 27]}]},
+            {
+                "id": 1060,
+                "name": "item_recipe_necronomicon",
+                "neutral_item_tier": -1,
+                "recipes": [{"items": [23, 27]}],
+            },
             {"id": 911, "name": "item_revenants_brooch", "neutral_item_tier": -1, "recipes": []},
             {"id": 1720, "name": "item_tier1_neutral", "neutral_item_tier": 1, "recipes": []},
         ],
         "itemdata": {
-            1: {"id": 1, "name": "item_blink", "name_loc": "Blink Dagger", "item_cost": 2250, "item_quality": 1, "item_neutral_tier": 4294967295},
-            37: {"id": 37, "name": "item_ghost", "name_loc": "Ghost Scepter", "item_cost": 1500, "item_quality": 1, "item_neutral_tier": 4294967295},
-            50: {"id": 50, "name": "item_phase_boots", "name_loc": "Phase Boots", "item_cost": 1450, "item_quality": 2, "item_neutral_tier": 4294967295},
-            609: {"id": 609, "name": "item_aghanims_shard", "name_loc": "Aghanim's Shard", "item_cost": 1400, "item_quality": 3, "item_neutral_tier": 4294967295},
-            1953: {"id": 1953, "name": "item_berserkers_sabatons", "name_loc": "Sabatons of Mordiggian", "item_cost": 5950, "item_quality": 1, "item_neutral_tier": 4294967295},
-            106: {"id": 106, "name": "item_necronomicon", "name_loc": "Necronomicon", "item_cost": 2700, "item_quality": 3, "item_neutral_tier": 4294967295},
-            911: {"id": 911, "name": "item_revenants_brooch", "name_loc": "Revenant's Brooch", "item_cost": 0, "item_quality": 1, "item_neutral_tier": 4294967295},
+            1: {
+                "id": 1,
+                "name": "item_blink",
+                "name_loc": "Blink Dagger",
+                "item_cost": 2250,
+                "item_quality": 1,
+                "item_neutral_tier": 4294967295,
+            },
+            37: {
+                "id": 37,
+                "name": "item_ghost",
+                "name_loc": "Ghost Scepter",
+                "item_cost": 1500,
+                "item_quality": 1,
+                "item_neutral_tier": 4294967295,
+            },
+            50: {
+                "id": 50,
+                "name": "item_phase_boots",
+                "name_loc": "Phase Boots",
+                "item_cost": 1450,
+                "item_quality": 2,
+                "item_neutral_tier": 4294967295,
+            },
+            609: {
+                "id": 609,
+                "name": "item_aghanims_shard",
+                "name_loc": "Aghanim's Shard",
+                "item_cost": 1400,
+                "item_quality": 3,
+                "item_neutral_tier": 4294967295,
+            },
+            1953: {
+                "id": 1953,
+                "name": "item_berserkers_sabatons",
+                "name_loc": "Sabatons of Mordiggian",
+                "item_cost": 5950,
+                "item_quality": 1,
+                "item_neutral_tier": 4294967295,
+            },
+            106: {
+                "id": 106,
+                "name": "item_necronomicon",
+                "name_loc": "Necronomicon",
+                "item_cost": 2700,
+                "item_quality": 3,
+                "item_neutral_tier": 4294967295,
+            },
+            911: {
+                "id": 911,
+                "name": "item_revenants_brooch",
+                "name_loc": "Revenant's Brooch",
+                "item_cost": 0,
+                "item_quality": 1,
+                "item_neutral_tier": 4294967295,
+            },
         },
         "abilitylist": [],
         "patch_item_ids": [1953],
@@ -339,7 +558,12 @@ async def test_valve_datafeed_partial_hero_and_item_failures_do_not_abort_fetch(
                     "result": {
                         "data": {
                             "heroes": [
-                                {"id": hid, "name": f"npc_dota_hero_{hid}", "abilities": [], "talents": []}
+                                {
+                                    "id": hid,
+                                    "name": f"npc_dota_hero_{hid}",
+                                    "abilities": [],
+                                    "talents": [],
+                                }
                             ]
                         }
                     }
@@ -352,8 +576,18 @@ async def test_valve_datafeed_partial_hero_and_item_failures_do_not_abort_fetch(
                     "result": {
                         "data": {
                             "itemabilities": [
-                                {"id": 1, "name": "item_blink", "neutral_item_tier": -1, "recipes": []},
-                                {"id": 999, "name": "item_broken", "neutral_item_tier": -1, "recipes": []},
+                                {
+                                    "id": 1,
+                                    "name": "item_blink",
+                                    "neutral_item_tier": -1,
+                                    "recipes": [],
+                                },
+                                {
+                                    "id": 999,
+                                    "name": "item_broken",
+                                    "neutral_item_tier": -1,
+                                    "recipes": [],
+                                },
                             ]
                         }
                     }
