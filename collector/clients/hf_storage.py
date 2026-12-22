@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 from huggingface_hub import CommitOperationAdd, HfApi
 from huggingface_hub.errors import (
     EntryNotFoundError,
@@ -25,30 +26,56 @@ from shared.constants import PARQUET_SCHEMA_VERSION, VOCAB_SCHEMA_VERSION
 logger = logging.getLogger(__name__)
 
 
+class HFStorageError(RuntimeError):
+    """Recognized Hugging Face Hub storage or remote manifest failure."""
+
+
+def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return chain
+
+
+def _unwrap_hf_runtime_error(exc: RuntimeError) -> BaseException | None:
+    """Extract a recognized transport/Hub error wrapped by huggingface_hub LFS RuntimeError."""
+    for cause in _iter_exception_chain(exc)[1:]:
+        if isinstance(cause, (HfHubHTTPError, httpx.HTTPError, OSError)):
+            return cause
+    return None
+
+
 def is_hf_auth_error(exc: BaseException) -> bool:
     """Return True for non-retryable Hugging Face HTTP 401/403 authentication errors."""
-    if isinstance(exc, HfHubHTTPError):
-        resp = getattr(exc, "response", None)
-        if getattr(resp, "status_code", None) in (401, 403):
+    for cur in _iter_exception_chain(exc):
+        if isinstance(cur, HfHubHTTPError):
+            resp = getattr(cur, "response", None)
+            if getattr(resp, "status_code", None) in (401, 403):
+                return True
+        msg = str(cur)
+        if any(
+            tok in msg
+            for tok in (
+                "401 Client Error",
+                "403 Client Error",
+                "HTTP 401",
+                "HTTP 403",
+                "401 Unauthorized",
+                "403 Forbidden",
+            )
+        ):
             return True
-    msg = str(exc)
-    return any(
-        tok in msg
-        for tok in (
-            "401 Client Error",
-            "403 Client Error",
-            "HTTP 401",
-            "HTTP 403",
-            "401 Unauthorized",
-            "403 Forbidden",
-        )
-    )
+    return False
 
 
 def _is_retryable_hf_error(exc: BaseException) -> bool:
     if is_hf_auth_error(exc):
         return False
-    return not isinstance(exc, (ValueError, TypeError))
+    return not isinstance(exc, (ValueError, TypeError, HFStorageError))
 
 
 def sanitize_patch_name(name: str) -> str:
@@ -85,13 +112,19 @@ class HFDatasetStorage:
         reraise=True,
     )
     def _upload_file_sync(self, local_path: Path, path_in_repo: str, commit_message: str) -> str:
-        return self._api.upload_file(
-            path_or_fileobj=str(local_path),
-            path_in_repo=path_in_repo,
-            repo_id=self.repo_id,
-            repo_type="dataset",
-            commit_message=commit_message,
-        )
+        try:
+            return self._api.upload_file(
+                path_or_fileobj=str(local_path),
+                path_in_repo=path_in_repo,
+                repo_id=self.repo_id,
+                repo_type="dataset",
+                commit_message=commit_message,
+            )
+        except RuntimeError as exc:
+            cause = _unwrap_hf_runtime_error(exc)
+            if cause is not None:
+                raise cause from exc
+            raise
 
     @retry(
         retry=retry_if_exception(_is_retryable_hf_error),
@@ -100,12 +133,18 @@ class HFDatasetStorage:
         reraise=True,
     )
     def _create_commit_sync(self, operations: list[CommitOperationAdd], commit_message: str) -> Any:
-        return self._api.create_commit(
-            repo_id=self.repo_id,
-            repo_type="dataset",
-            operations=operations,
-            commit_message=commit_message,
-        )
+        try:
+            return self._api.create_commit(
+                repo_id=self.repo_id,
+                repo_type="dataset",
+                operations=operations,
+                commit_message=commit_message,
+            )
+        except RuntimeError as exc:
+            cause = _unwrap_hf_runtime_error(exc)
+            if cause is not None:
+                raise cause from exc
+            raise
 
     @retry(
         retry=retry_if_exception(_is_retryable_hf_error),
@@ -123,9 +162,18 @@ class HFDatasetStorage:
                     local_dir=tmpdir,
                     force_download=True,
                 )
-                return json.loads(Path(downloaded).read_text(encoding="utf-8"))
+                raw = Path(downloaded).read_text(encoding="utf-8")
         except (EntryNotFoundError, RemoteEntryNotFoundError, RepositoryNotFoundError):
             return None
+        try:
+            parsed = json.loads(raw)
+        except ValueError as exc:
+            raise HFStorageError(f"Invalid JSON in remote latest.json: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise HFStorageError(
+                f"Expected JSON object in remote latest.json, got {type(parsed).__name__}"
+            )
+        return parsed
 
     async def read_latest_manifest(self) -> dict[str, Any] | None:
         return await asyncio.to_thread(self._read_latest_manifest_sync)

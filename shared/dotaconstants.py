@@ -58,7 +58,7 @@ async def fetch_dotaconstants(
                 (cache_dir / filename).write_text(
                     json.dumps(payload, ensure_ascii=False), encoding="utf-8"
                 )
-        except Exception as exc:
+        except (httpx.HTTPError, ValueError, OSError) as exc:
             if cache_dir is not None and (cache_dir / filename).exists():
                 logger.warning("Failed to fetch %s (%s); falling back to cached file", url, exc)
                 result[key] = json.loads((cache_dir / filename).read_text(encoding="utf-8"))

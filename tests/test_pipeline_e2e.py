@@ -11,6 +11,7 @@ import polars as pl
 import pyarrow.parquet as pq
 import pytest
 import respx
+from huggingface_hub.errors import HfHubHTTPError
 
 from collector.clients.opendota import OpenDotaClient
 from collector.clients.steam import SteamClient
@@ -185,6 +186,7 @@ async def test_collector_dry_run_e2e_produces_valid_parquet_and_hf_manifest(
                 http_client=client,
                 constants_cache_dir=settings.constants_cache_dir,
                 parquet_dir=settings.parquet_dir,
+                use_valve_datafeed=False,
             )
             discovery = DiscoveryEngine(
                 db=db,
@@ -358,6 +360,7 @@ async def test_periodic_pro_discovery_runs_while_public_skips_when_bfs_queue_suf
                 http_client=client,
                 constants_cache_dir=settings.constants_cache_dir,
                 parquet_dir=settings.parquet_dir,
+                use_valve_datafeed=False,
             )
             discovery = DiscoveryEngine(
                 db=db,
@@ -458,6 +461,7 @@ async def test_collector_recovers_from_transient_httpx_and_stratz_errors(tmp_pat
                 http_client=client,
                 constants_cache_dir=settings.constants_cache_dir,
                 parquet_dir=settings.parquet_dir,
+                use_valve_datafeed=False,
             )
             discovery = DiscoveryEngine(
                 db=db,
@@ -560,6 +564,7 @@ async def test_collector_marks_single_match_graphql_error_for_retry_and_continue
                 http_client=client,
                 constants_cache_dir=settings.constants_cache_dir,
                 parquet_dir=settings.parquet_dir,
+                use_valve_datafeed=False,
             )
             discovery = DiscoveryEngine(
                 db=db,
@@ -669,6 +674,7 @@ async def test_opendota_public_unparsed_rejects_after_one_attempt_while_pro_retr
                 http_client=client,
                 constants_cache_dir=settings.constants_cache_dir,
                 parquet_dir=settings.parquet_dir,
+                use_valve_datafeed=False,
             )
             discovery = DiscoveryEngine(
                 db=db,
@@ -798,6 +804,7 @@ async def test_get_matches_batch_handles_partial_outcomes_and_rebuilt_fallback(
                 http_client=client,
                 constants_cache_dir=settings.constants_cache_dir,
                 parquet_dir=settings.parquet_dir,
+                use_valve_datafeed=False,
             )
             discovery = DiscoveryEngine(
                 db=db,
@@ -852,7 +859,8 @@ async def test_hf_flush_error_isolated_with_backoff_preserves_buffer(tmp_path: P
         async def upload_shard_and_update_manifest(self, *args, **kwargs):
             self.shard_upload_attempts += 1
             if self.shard_upload_attempts <= self.fail_attempts:
-                raise RuntimeError("HF 503 Service Unavailable")
+                resp = httpx.Response(503, request=httpx.Request("POST", "https://huggingface.co"))
+                raise HfHubHTTPError("HF 503 Service Unavailable", response=resp)
             return await super().upload_shard_and_update_manifest(*args, **kwargs)
 
     hf = FlakyHFStorage(fail_attempts=1)
@@ -946,6 +954,7 @@ async def test_hf_flush_error_isolated_with_backoff_preserves_buffer(tmp_path: P
                 http_client=client,
                 constants_cache_dir=settings.constants_cache_dir,
                 parquet_dir=settings.parquet_dir,
+                use_valve_datafeed=False,
             )
             discovery = DiscoveryEngine(
                 db=db,
@@ -994,7 +1003,7 @@ async def test_hf_flush_error_isolated_with_backoff_preserves_buffer(tmp_path: P
             )
             assert (flushed, streak) == (0, 2)
             assert sleeps == [2.0, 4.0]
-            with pytest.raises(RuntimeError, match="HF 503"):
+            with pytest.raises(HfHubHTTPError, match="HF 503"):
                 await runner._flush_buffer_if_ready(
                     ctx,
                     dry_run=False,
@@ -1667,6 +1676,7 @@ async def test_ensure_queue_has_matches_respects_discovery_intervals_when_queue_
                 http_client=client,
                 constants_cache_dir=settings.constants_cache_dir,
                 parquet_dir=settings.parquet_dir,
+                use_valve_datafeed=False,
             )
             discovery = DiscoveryEngine(
                 db=db,
@@ -1834,10 +1844,26 @@ async def test_runner_auth_fail_fast_stratz_json_redaction_and_opendota_transien
         db.mark_match_collected(95001, 190, {"match_id": 95001, "start_datetime": 1794000000})
 
         async def _raise_hf_401(**kwargs):
-            raise RuntimeError("401 Client Error: Unauthorized for url")
+            resp = httpx.Response(401, request=httpx.Request("POST", "https://huggingface.co"))
+            raise HfHubHTTPError("401 Client Error: Unauthorized for url", response=resp)
 
         pm.flush_buffer_for_patch = _raise_hf_401  # type: ignore[method-assign]
-        with pytest.raises(RuntimeError, match="401 Client Error"):
+        with pytest.raises(HfHubHTTPError, match="401 Client Error"):
+            await runner._flush_buffer_if_ready(
+                ctx,
+                dry_run=False,
+                once=False,
+                no_upload=False,
+                hf_error_streak=0,
+                error_backoff_seconds=0.01,
+            )
+
+        # Non-storage bugs (e.g. ValueError from schema mismatch) propagate instead of backing off
+        async def _raise_schema_bug(**kwargs):
+            raise ValueError("unexpected schema mismatch")
+
+        pm.flush_buffer_for_patch = _raise_schema_bug  # type: ignore[method-assign]
+        with pytest.raises(ValueError, match="unexpected schema mismatch"):
             await runner._flush_buffer_if_ready(
                 ctx,
                 dry_run=False,

@@ -6,6 +6,7 @@ import copy
 from pathlib import Path
 
 import httpx
+import pytest
 import respx
 
 from shared.constants import ATTRIBUTE_BONUS_ABILITY_ID, DOTA2_DATAFEED_BASE_URL
@@ -708,3 +709,23 @@ def test_vocab_preserves_valve_facets_metadata_compatibly() -> None:
     ]
     # Hero without Valve facets keeps clean backward-compatible dict without empty facets noise
     assert "facets" not in vocab["heroes"]["by_id"]["155"]
+
+
+async def test_malformed_nested_valve_responses_raise_value_error_not_attribute_error(
+    tmp_path: Path,
+) -> None:
+    """Malformed nested shapes like {'result': [1]} must raise ValueError (covered by fallback)."""
+    from shared.valve_datafeed import fetch_valve_hero_list
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get(f"{DOTA2_DATAFEED_BASE_URL}/patchnoteslist").mock(
+            return_value=httpx.Response(200, json={"result": [1]})
+        )
+        router.get(f"{DOTA2_DATAFEED_BASE_URL}/herolist").mock(
+            return_value=httpx.Response(200, json={"result": {"data": "not-a-dict"}})
+        )
+        async with httpx.AsyncClient() as client:
+            with pytest.raises(ValueError, match="'result' must be a dict"):
+                await fetch_valve_patchnotes_list(client, cache_dir=tmp_path)
+            with pytest.raises(ValueError, match=r"'result\.data' must be a dict"):
+                await fetch_valve_hero_list(client, cache_dir=tmp_path)

@@ -20,6 +20,7 @@ from collector.parquet_writer import write_parquet_shard
 from shared.constants import PARQUET_SCHEMA_VERSION, VOCAB_SCHEMA_VERSION
 from shared.dotaconstants import fetch_dotaconstants
 from shared.valve_datafeed import (
+    DATAFEED_FETCH_ERRORS,
     fetch_valve_constants,
     fetch_valve_hero_list,
     fetch_valve_patchnotes_list,
@@ -390,7 +391,7 @@ class PatchManager:
                     patch_name=gv_name,
                     cache_dir=self.constants_cache_dir,
                 )
-            except Exception as exc:
+            except DATAFEED_FETCH_ERRORS as exc:
                 if self.stratz is None:
                     raise
                 logger.warning(
@@ -402,7 +403,7 @@ class PatchManager:
             odota_consts = await fetch_dotaconstants(
                 self.http_client, cache_dir=self.constants_cache_dir
             )
-        except Exception as exc:
+        except (httpx.HTTPError, ValueError, OSError) as exc:
             if valve_consts is None:
                 raise
             logger.warning(
@@ -437,7 +438,7 @@ class PatchManager:
                 valve_patches = await fetch_valve_patchnotes_list(
                     self.http_client, cache_dir=self.constants_cache_dir
                 )
-            except Exception as exc:
+            except DATAFEED_FETCH_ERRORS as exc:
                 if self.stratz is None:
                     raise
                 logger.warning(
@@ -544,7 +545,7 @@ class PatchManager:
                         missing_heroes,
                     )
                     catalog_drift = True
-            except Exception as exc:
+            except DATAFEED_FETCH_ERRORS as exc:
                 logger.warning("Valve herolist drift check failed (%s); keeping cached vocab", exc)
 
         hf_needs_update = False
