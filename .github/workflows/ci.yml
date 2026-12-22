@@ -75,6 +75,10 @@ jobs:
         working-directory: web
         run: npm run typecheck
 
+      - name: Fetch ONNX weights
+        working-directory: web
+        run: npm run fetch-models
+
       - name: Unit tests
         working-directory: web
         run: npm test
