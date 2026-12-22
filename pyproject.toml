@@ -22,7 +22,7 @@ dependencies = [
 [project.optional-dependencies]
 train = [
   # PyTorch 2.16 removes TorchScript, which training/export_onnx.py still uses (dynamo=False).
-  "torch>=2.3.0,<2.16.0",
+  "torch>=2.3.0,<2.17.0",
   "onnx>=1.16.0,<2.0.0",
   "onnxruntime>=1.18.0,<2.0.0",
   "numpy>=1.26.0,<3.0.0",
