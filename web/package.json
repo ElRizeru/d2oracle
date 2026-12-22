@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "postinstall": "node scripts/sync-ort.mjs",
+    "fetch-models": "node scripts/fetch-models.mjs",
     "dev": "node scripts/sync-ort.mjs && vite",
     "build": "node scripts/sync-ort.mjs && tsc --noEmit && vite build",
     "preview": "vite preview",
