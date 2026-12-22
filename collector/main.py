@@ -884,6 +884,7 @@ class CollectorRunner:
         no_upload: bool,
         max_opendota_calls: int,
         min_opendota_day_reserve: int,
+        min_stratz_day_reserve: int = 1500,
         respect_interval: bool = True,
     ) -> None:
         if (
@@ -902,9 +903,13 @@ class CollectorRunner:
             and (now - self._last_repair_at) < REPAIR_BACKGROUND_INTERVAL_SECONDS
         ):
             return
-        if not self.opendota.rate_limiter.has_spare_capacity(
+        has_stratz = self.stratz is not None and self.stratz.rate_limiter.has_spare_capacity(
+            min_day_remaining=min_stratz_day_reserve, min_minute_remaining=10
+        )
+        has_od = self.opendota.rate_limiter.has_spare_capacity(
             min_day_remaining=min_opendota_day_reserve, min_minute_remaining=8
-        ):
+        )
+        if not has_stratz and not has_od:
             return
         self._last_repair_at = now
         try:
@@ -913,6 +918,7 @@ class CollectorRunner:
                 max_opendota_calls=max_opendota_calls,
                 max_shards=1,
                 min_opendota_day_reserve=min_opendota_day_reserve,
+                min_stratz_day_reserve=min_stratz_day_reserve,
             )
         except (
             QuotaExhaustedError,

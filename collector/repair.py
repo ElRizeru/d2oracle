@@ -445,7 +445,6 @@ class ShardRepairer:
                 else:
                     need_opendota_indices = list(target_indices)
 
-                stopped_early_on_quota = False
                 for row_idx in need_opendota_indices:
                     if od_budget <= 0 or not self.opendota.rate_limiter.has_spare_capacity(
                         min_day_remaining=min_opendota_day_reserve, min_minute_remaining=5

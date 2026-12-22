@@ -1,0 +1,39 @@
+name: Bug report
+description: Report a bug in the collector, training pipeline, or web app
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Web UI / predictions
+        - Collector / dataset
+        - Training / ONNX export
+        - Docs / CI
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: Describe the bug and what you expected instead. Do not paste API tokens or .env contents.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Include the draft URL (if web) or command / match ID (if collector).
+    validations:
+      required: false
+
+  - type: input
+    id: patch
+    attributes:
+      label: Patch shown in UI / logs
+      placeholder: e.g. 7.42a
+    validations:
+      required: false

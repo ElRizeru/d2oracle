@@ -196,7 +196,6 @@ export function App() {
 
   useEffect(() => {
     void initBundle(targetModelUrl);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const draftSearchQuery = useMemo(
