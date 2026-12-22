@@ -484,9 +484,7 @@ def _build_batch_loader(
     )
 
 
-def resolve_adaptive_training_schedule(
-    num_train: int, cfg: TrainingConfig
-) -> TrainingConfig:
+def resolve_adaptive_training_schedule(num_train: int, cfg: TrainingConfig) -> TrainingConfig:
     """Scale batch size, Phase-1/2 epoch budgets, and FM L2 regularization cleanly to dataset size."""
     if num_train <= 0:
         return cfg
@@ -611,9 +609,7 @@ def fit_win_temperature(
 
     nll_before = float(F.binary_cross_entropy_with_logits(logits, targets).item())
     grid = torch.linspace(t_min, t_max, 251, device=logits.device, dtype=torch.float32)
-    nlls = torch.stack(
-        [F.binary_cross_entropy_with_logits(logits / t, targets) for t in grid]
-    )
+    nlls = torch.stack([F.binary_cross_entropy_with_logits(logits / t, targets) for t in grid])
     best_idx = int(torch.argmin(nlls).item())
     best_t = float(grid[best_idx].item())
     lo = max(t_min, best_t - 0.05)
@@ -1059,7 +1055,13 @@ def train_from_datasets(
                 )
                 val_stats = (
                     _run_epoch(
-                        model, val_loader, cfg, device, stage_mode="all", scenario_mix=0.0, duration_mix=0.0
+                        model,
+                        val_loader,
+                        cfg,
+                        device,
+                        stage_mode="all",
+                        scenario_mix=0.0,
+                        duration_mix=0.0,
                     )
                     if val_loader is not None
                     else dict(train_stats)
@@ -1368,7 +1370,9 @@ def train_from_datasets(
                 for epoch in range(s2_start, cfg.epochs + 1):
                     t_ep = time.monotonic()
                     phase2_ep = epoch - s2_origin_epoch + 1
-                    mix_p = _scheduled_scenario_mix(cfg, phase2_ep, total_phase_epochs=s2_total_epochs)
+                    mix_p = _scheduled_scenario_mix(
+                        cfg, phase2_ep, total_phase_epochs=s2_total_epochs
+                    )
                     train_stats = _run_epoch(
                         model,
                         s2_train_loader,
@@ -1646,9 +1650,7 @@ def train_from_shards(
 
 def train_from_hf(cfg: TrainingConfig, *, token: str | None = None) -> dict[str, Any]:
     """Download active-patch dataset from Hugging Face Datasets and train via streaming shards."""
-    manifest, vocab, shard_paths = download_hf_dataset(
-        cfg.hf_repo_id, cfg.data_dir, token=token
-    )
+    manifest, vocab, shard_paths = download_hf_dataset(cfg.hf_repo_id, cfg.data_dir, token=token)
     if not shard_paths:
         raise RuntimeError(
             f"No Parquet shards listed in {cfg.hf_repo_id}/latest.json "

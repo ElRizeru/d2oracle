@@ -79,7 +79,9 @@ class PatchManager:
         self.current: ActivePatchContext | None = None
 
     def _select_target_version(self, versions: list[dict[str, Any]]) -> dict[str, Any]:
-        valid = [v for v in versions if v.get("id") is not None and v.get("asOfDateTime") is not None]
+        valid = [
+            v for v in versions if v.get("id") is not None and v.get("asOfDateTime") is not None
+        ]
         if not valid:
             raise RuntimeError("STRATZ returned no valid gameVersions")
 
@@ -133,11 +135,7 @@ class PatchManager:
             if matched_idx is not None and matched_idx + 1 < len(clean_valve):
                 max_start = int(clean_valve[matched_idx + 1]["patch_timestamp"])
             elif clean_valve:
-                later = [
-                    p
-                    for p in clean_valve
-                    if int(p["patch_timestamp"]) > stratz_as_of + 86400
-                ]
+                later = [p for p in clean_valve if int(p["patch_timestamp"]) > stratz_as_of + 86400]
                 if later:
                     max_start = int(later[0]["patch_timestamp"])
             return stratz_target, stratz_id, (stratz_id,), 0, max_start, False
@@ -148,14 +146,9 @@ class PatchManager:
         valve_latest = clean_valve[-1]
         valve_latest_name = str(valve_latest["patch_number"]).strip()
         valve_latest_ts = int(valve_latest["patch_timestamp"])
-        stratz_names_lower = {
-            str(v.get("name") or "").strip().lower() for v in stratz_versions
-        }
+        stratz_names_lower = {str(v.get("name") or "").strip().lower() for v in stratz_versions}
 
-        if (
-            valve_latest_name.lower() not in stratz_names_lower
-            and valve_latest_ts > stratz_as_of
-        ):
+        if valve_latest_name.lower() not in stratz_names_lower and valve_latest_ts > stratz_as_of:
             stratz_norm = stratz_name.strip().lower()
             matched_idx = next(
                 (
@@ -177,8 +170,7 @@ class PatchManager:
             now_ts = int(self._wall_clock())
             prev_same_name = (
                 prev_active is not None
-                and str(prev_active.get("name") or "").strip().lower()
-                == valve_latest_name.lower()
+                and str(prev_active.get("name") or "").strip().lower() == valve_latest_name.lower()
             )
             deploy_floor = valve_latest_ts + _VALVE_AHEAD_DEPLOY_OFFSET_SEC
             if prev_same_name and prev_active is not None and prev_active.get("minStartDateTime"):
@@ -252,7 +244,9 @@ class PatchManager:
                     ),
                     None,
                 )
-                offset = max(1, len(clean_valve) - 1 - matched_idx) if matched_idx is not None else 1
+                offset = (
+                    max(1, len(clean_valve) - 1 - matched_idx) if matched_idx is not None else 1
+                )
                 gv_id = anchor_id + offset
         else:
             gv_id = len(clean_valve)
@@ -482,12 +476,8 @@ class PatchManager:
             prev is not None
             and str(prev.get("name") or "").strip().lower() == new_name.strip().lower()
         )
-        same_name_id_mismatch = (
-            prev is not None and int(prev["id"]) != new_id and prev_same_name
-        )
-        valve_ahead_resolved = (
-            prev is not None and bool(prev.get("valveAhead")) and not valve_ahead
-        )
+        same_name_id_mismatch = prev is not None and int(prev["id"]) != new_id and prev_same_name
+        valve_ahead_resolved = prev is not None and bool(prev.get("valveAhead")) and not valve_ahead
         switched = prev is not None and int(prev["id"]) != new_id and not prev_same_name
 
         if same_name_id_mismatch and prev is not None:

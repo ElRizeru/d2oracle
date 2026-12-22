@@ -13,7 +13,9 @@ def test_db_wal_mode_and_dedup_enqueue(tmp_path: Path) -> None:
         mode = db._conn.execute("PRAGMA journal_mode;").fetchone()[0]
         assert str(mode).lower() == "wal"
 
-        inserted_1 = db.enqueue_matches([(101, "bfs"), (102, "opendota_pro"), (101, "opendota_public")])
+        inserted_1 = db.enqueue_matches(
+            [(101, "bfs"), (102, "opendota_pro"), (101, "opendota_public")]
+        )
         assert inserted_1 == 2
 
         inserted_2 = db.enqueue_matches([(102, "bfs"), (103, "bfs")])
@@ -82,11 +84,15 @@ def test_db_players_queue_priority_and_patch_reset(tmp_path: Path) -> None:
         assert [p[0] for p in popped_new_patch] == [40, 30]
 
         # min_priority=10 filters strictly to confirmed active-patch Immortal players (excludes demoted 30)
-        assert [p[0] for p in db.pop_players_for_bfs(limit=10, cooldown_seconds=1800, min_priority=10)] == [40]
+        assert [
+            p[0] for p in db.pop_players_for_bfs(limit=10, cooldown_seconds=1800, min_priority=10)
+        ] == [40]
 
         # Cooldown-ready active-patch players (priority >= 10) also pop ahead of unfetched low-priority seeds (< 10)
         db.mark_player_fetched(40, 9010)
-        db._conn.execute("UPDATE players_queue SET last_fetched_at = last_fetched_at - 3600 WHERE steam_account_id = 40")
+        db._conn.execute(
+            "UPDATE players_queue SET last_fetched_at = last_fetched_at - 3600 WHERE steam_account_id = 40"
+        )
         db._conn.commit()
         popped_cooldown_active = db.pop_players_for_bfs(limit=10, cooldown_seconds=1800)
         assert [p[0] for p in popped_cooldown_active] == [40, 30]
@@ -103,13 +109,20 @@ def test_pending_match_retry_cooldown_and_count(tmp_path: Path) -> None:
         assert db.mark_match_retry(301, "missing_playback_data", max_attempts=5) == "pending"
         # 301 is now in cooldown so only fresh 302 is returned/counted
         assert db.count_pending_matches(retry_cooldown_seconds=1800) == 1
-        assert [m[0] for m in db.pop_pending_matches(limit=10, retry_cooldown_seconds=1800)] == [302]
+        assert [m[0] for m in db.pop_pending_matches(limit=10, retry_cooldown_seconds=1800)] == [
+            302
+        ]
 
         # Once cooldown elapses, 301 becomes eligible again
-        db._conn.execute("UPDATE match_queue SET updated_at = updated_at - 1900 WHERE match_id = 301")
+        db._conn.execute(
+            "UPDATE match_queue SET updated_at = updated_at - 1900 WHERE match_id = 301"
+        )
         db._conn.commit()
         assert db.count_pending_matches(retry_cooldown_seconds=1800) == 2
-        assert [m[0] for m in db.pop_pending_matches(limit=10, retry_cooldown_seconds=1800)] == [302, 301]
+        assert [m[0] for m in db.pop_pending_matches(limit=10, retry_cooldown_seconds=1800)] == [
+            302,
+            301,
+        ]
     finally:
         db.close()
 
@@ -165,7 +178,9 @@ def test_db_partial_indexes_batch_operations_and_wal_cap(tmp_path: Path) -> None
         popped = db.pop_players_for_bfs(limit=5, cooldown_seconds=14400)
         assert popped == [(103, None)]
 
-        db._conn.execute("UPDATE players_queue SET last_fetched_at = last_fetched_at - 15000 WHERE steam_account_id = 101")
+        db._conn.execute(
+            "UPDATE players_queue SET last_fetched_at = last_fetched_at - 15000 WHERE steam_account_id = 101"
+        )
         db._conn.commit()
         assert db.pop_players_for_bfs(limit=5, cooldown_seconds=14400) == [(103, None), (101, 5000)]
 
@@ -179,9 +194,16 @@ def test_db_partial_indexes_batch_operations_and_wal_cap(tmp_path: Path) -> None
         )
         assert outcomes == {203: "pending", 204: "rejected"}
         queue_statuses = dict(
-            db._conn.execute("SELECT match_id, status FROM match_queue WHERE match_id IN (201, 202, 203, 204)").fetchall()
+            db._conn.execute(
+                "SELECT match_id, status FROM match_queue WHERE match_id IN (201, 202, 203, 204)"
+            ).fetchall()
         )
-        assert queue_statuses == {201: "collected", 202: "rejected", 203: "pending", 204: "rejected"}
+        assert queue_statuses == {
+            201: "collected",
+            202: "rejected",
+            203: "pending",
+            204: "rejected",
+        }
         enqueued_bfs = {
             r[0]
             for r in db._conn.execute(

@@ -150,7 +150,11 @@ def _skill_legality_stats(
     active = skill_targets != IGNORE_INDEX
     total_active = int(active.sum().item())
     if total_active == 0:
-        return {"total_checked_steps": 0, "masked_violation_rate": 0.0, "rank_rule_violation_rate": 0.0}
+        return {
+            "total_checked_steps": 0,
+            "masked_violation_rate": 0.0,
+            "rank_rule_violation_rate": 0.0,
+        }
 
     dev = skill_logits.device
     h_grid = hero_idx.to(device=dev, dtype=torch.long).unsqueeze(-1).expand(-1, -1, num_lvls)
@@ -163,7 +167,9 @@ def _skill_legality_stats(
     cum_counts = pred_oh.cumsum(dim=2)  # [N, 10, 18, C]
     rank_at_step = torch.gather(cum_counts, dim=-1, index=pred.unsqueeze(-1)).squeeze(-1)
     cap_at_step = vidx.build_skill_rank_caps().to(device=dev)[h_grid, l_grid, pred]
-    rank_violations = int((active & (rank_at_step.to(cap_at_step.dtype) > cap_at_step)).sum().item())
+    rank_violations = int(
+        (active & (rank_at_step.to(cap_at_step.dtype) > cap_at_step)).sum().item()
+    )
 
     return {
         "total_checked_steps": total_active,
@@ -352,7 +358,9 @@ def collect_validation_diagnostics(
         hhpm_pred_l.append(out["combat_rates"][:, :, 3].float().cpu())
         hhpm_true_l.append(b["combat_rates"][:, :, 3].float().cpu())
         hhpm_mask_l.append((b["combat_rate_mask"][:, :, 3] > 0).cpu())
-        cshare_abs_l.append(torch.abs(out["combat_shares"].float() - b["combat_shares"].float()).cpu())
+        cshare_abs_l.append(
+            torch.abs(out["combat_shares"].float() - b["combat_shares"].float()).cpu()
+        )
         cshare_mask_l.append((b["combat_share_mask"] > 0).cpu())
 
         item_pred_l.append(out["item_logits"].argmax(dim=-1).cpu())
@@ -410,16 +418,26 @@ def collect_validation_diagnostics(
             "true_class_share": lane_true_share,
         },
         "lead10": {
-            "gold_mae": round(float(np.abs(lead_pred[lead_mask[:, 0], 0] - lead_true[lead_mask[:, 0], 0]).mean()), 1)
+            "gold_mae": round(
+                float(np.abs(lead_pred[lead_mask[:, 0], 0] - lead_true[lead_mask[:, 0], 0]).mean()),
+                1,
+            )
             if lead_mask[:, 0].any()
             else None,
-            "gold_bias": round(float((lead_pred[lead_mask[:, 0], 0] - lead_true[lead_mask[:, 0], 0]).mean()), 1)
+            "gold_bias": round(
+                float((lead_pred[lead_mask[:, 0], 0] - lead_true[lead_mask[:, 0], 0]).mean()), 1
+            )
             if lead_mask[:, 0].any()
             else None,
-            "xp_mae": round(float(np.abs(lead_pred[lead_mask[:, 1], 1] - lead_true[lead_mask[:, 1], 1]).mean()), 1)
+            "xp_mae": round(
+                float(np.abs(lead_pred[lead_mask[:, 1], 1] - lead_true[lead_mask[:, 1], 1]).mean()),
+                1,
+            )
             if lead_mask[:, 1].any()
             else None,
-            "xp_bias": round(float((lead_pred[lead_mask[:, 1], 1] - lead_true[lead_mask[:, 1], 1]).mean()), 1)
+            "xp_bias": round(
+                float((lead_pred[lead_mask[:, 1], 1] - lead_true[lead_mask[:, 1], 1]).mean()), 1
+            )
             if lead_mask[:, 1].any()
             else None,
         },
@@ -462,20 +480,30 @@ def collect_validation_diagnostics(
         sm = p_mask.unsqueeze(-1) & (skill_true_all != IGNORE_INDEX)
         tm = p_mask.unsqueeze(-1) & (talent_true_all != IGNORE_INDEX)
         per_position[f"P{p_idx + 1}"] = {
-            "gpm_p50_mae": round(float(torch.abs(gpm_pred_all[gm] - gpm_true_all[gm]).mean().item()), 1)
+            "gpm_p50_mae": round(
+                float(torch.abs(gpm_pred_all[gm] - gpm_true_all[gm]).mean().item()), 1
+            )
             if gm.any()
             else None,
             "gpm_p50_bias": round(float((gpm_pred_all[gm] - gpm_true_all[gm]).mean().item()), 1)
             if gm.any()
             else None,
-            "hero_dpm_mae": round(float(torch.abs(hdpm_pred_all[hm] - hdpm_true_all[hm]).mean().item()), 1)
+            "hero_dpm_mae": round(
+                float(torch.abs(hdpm_pred_all[hm] - hdpm_true_all[hm]).mean().item()), 1
+            )
             if hm.any()
             else None,
-            "hero_hpm_mae": round(float(torch.abs(hhpm_pred_all[hlm] - hhpm_true_all[hlm]).mean().item()), 1)
+            "hero_hpm_mae": round(
+                float(torch.abs(hhpm_pred_all[hlm] - hhpm_true_all[hlm]).mean().item()), 1
+            )
             if hlm.any()
             else None,
-            "combat_share_mae": round(float(cshare_abs_all[csm].mean().item()), 4) if csm.any() else None,
-            "item_acc": round(float((item_pred_all[im] == item_true_all[im]).float().mean().item()), 4)
+            "combat_share_mae": round(float(cshare_abs_all[csm].mean().item()), 4)
+            if csm.any()
+            else None,
+            "item_acc": round(
+                float((item_pred_all[im] == item_true_all[im]).float().mean().item()), 4
+            )
             if im.any()
             else None,
             "item_min_mae": round(
@@ -483,7 +511,9 @@ def collect_validation_diagnostics(
             )
             if imm.any()
             else None,
-            "skill_acc": round(float((skill_pred_all[sm] == skill_true_all[sm]).float().mean().item()), 4)
+            "skill_acc": round(
+                float((skill_pred_all[sm] == skill_true_all[sm]).float().mean().item()), 4
+            )
             if sm.any()
             else None,
             "talent_acc": round(
@@ -502,10 +532,14 @@ def collect_validation_diagnostics(
         sm = slot_m.unsqueeze(-1) & (skill_true_all != IGNORE_INDEX)
         tm = slot_m.unsqueeze(-1) & (talent_true_all != IGNORE_INDEX)
         winner_vs_loser[lbl] = {
-            "item_acc": round(float((item_pred_all[im] == item_true_all[im]).float().mean().item()), 4)
+            "item_acc": round(
+                float((item_pred_all[im] == item_true_all[im]).float().mean().item()), 4
+            )
             if im.any()
             else None,
-            "skill_acc": round(float((skill_pred_all[sm] == skill_true_all[sm]).float().mean().item()), 4)
+            "skill_acc": round(
+                float((skill_pred_all[sm] == skill_true_all[sm]).float().mean().item()), 4
+            )
             if sm.any()
             else None,
             "talent_acc": round(
@@ -521,9 +555,11 @@ def collect_validation_diagnostics(
 
     # Greedy decode + duration_override sensitivity on compact slice
     n_dec = min(len(eval_indices), max_decode_matches)
-    dec_slice = eval_indices[:n_dec] if n_dec == len(eval_indices) else eval_indices[
-        np.linspace(0, len(eval_indices) - 1, n_dec, dtype=np.int64)
-    ]
+    dec_slice = (
+        eval_indices[:n_dec]
+        if n_dec == len(eval_indices)
+        else eval_indices[np.linspace(0, len(eval_indices) - 1, n_dec, dtype=np.int64)]
+    )
     item_decode_stats: dict[str, Any] = {}
     duration_override_check: dict[str, Any] = {}
 
@@ -604,7 +640,9 @@ def collect_validation_diagnostics(
             )
             max_dur_diff_50 = max(
                 max_dur_diff_50,
-                float((enc_50["duration_quantiles"] - enc_0["duration_quantiles"]).abs().max().item()),
+                float(
+                    (enc_50["duration_quantiles"] - enc_0["duration_quantiles"]).abs().max().item()
+                ),
             )
 
             gpm_means["auto"].append(float(enc_0["econ_kda_quantiles"][:, :, 0, 1].mean().item()))
@@ -765,7 +803,9 @@ def format_sample_comparison(
     eff_max_steps = int(export_mc.get("max_item_len", cfg.max_item_len)) - 1
     eff_eos_penalty = float(export_mc.get("eos_logit_penalty", cfg.eos_logit_penalty))
 
-    def _run_mode(dur_override: float, max_min: float | None) -> tuple[list[np.ndarray], np.ndarray, np.ndarray]:
+    def _run_mode(
+        dur_override: float, max_min: float | None
+    ) -> tuple[list[np.ndarray], np.ndarray, np.ndarray]:
         outs = enc_sess.run(
             None,
             {
@@ -803,12 +843,20 @@ def format_sample_comparison(
         for i, nm in enumerate(("Top", "Mid", "Bot"))
     )
     act_lanes = []
-    for nm, col in (("Top", "top_lane_outcome"), ("Mid", "mid_lane_outcome"), ("Bot", "bottom_lane_outcome")):
+    for nm, col in (
+        ("Top", "top_lane_outcome"),
+        ("Mid", "mid_lane_outcome"),
+        ("Bot", "bottom_lane_outcome"),
+    ):
         raw_v = sample_match.get(col)
         if raw_v is None:
             continue
         lane_id = LANE_OUTCOME_TO_ID.get(str(raw_v))
-        if lane_id is None and isinstance(raw_v, (int, np.integer)) and 0 <= int(raw_v) < len(LANE_OUTCOME_LABELS):
+        if (
+            lane_id is None
+            and isinstance(raw_v, (int, np.integer))
+            and 0 <= int(raw_v) < len(LANE_OUTCOME_LABELS)
+        ):
             lane_id = int(raw_v)
         if lane_id is not None:
             act_lanes.append(f"{nm}={LANE_OUTCOME_LABELS[lane_id]}")
@@ -852,7 +900,7 @@ def format_sample_comparison(
         for iid_raw, t_sec in zip(raw_item_lists[s], raw_item_times[s], strict=False):
             iid = vidx.item_aliases.get(int(iid_raw), int(iid_raw))
             iname = item_by_id.get(str(iid), {}).get("display_name", str(iid))
-            true_items_fmt.append(f"{iname} ({float(t_sec)/60.0:.0f}m)")
+            true_items_fmt.append(f"{iname} ({float(t_sec) / 60.0:.0f}m)")
 
         true_gpm_str = f"{raw_gpm[s]}" if raw_gpm[s] is not None and raw_gpm[s] >= 0 else "n/a"
         true_hdpm_str = (
@@ -984,11 +1032,11 @@ def _format_summary_markdown(summary: dict[str, Any]) -> str:
                 f"fm_syn_std={wld.get('fm_syn_std')}, fm_cnt_std={wld.get('fm_cnt_std')}, "
                 f"win_res_std={wld.get('win_res_std')}, corr_linear={wld.get('corr_linear')}"
             )
-        lines.extend(["", "| Prob Bin | Count | Avg Pred | Actual Winrate |", "|---|---:|---:|---:|"])
+        lines.extend(
+            ["", "| Prob Bin | Count | Avg Pred | Actual Winrate |", "|---|---:|---:|---:|"]
+        )
         for b in win_cal.get("bins") or []:
-            lines.append(
-                f"| {b['bin']} | {b['count']} | {b['avg_pred']} | {b['actual_winrate']} |"
-            )
+            lines.append(f"| {b['bin']} | {b['count']} | {b['avg_pred']} | {b['actual_winrate']} |")
 
     s1_bd = diag.get("stage1_breakdown") or {}
     if s1_bd:
@@ -1047,9 +1095,15 @@ def _format_summary_markdown(summary: dict[str, Any]) -> str:
                 f"- Duration override check: {diag.get('duration_override_check')}",
                 "",
                 "Top predicted items: "
-                + ", ".join(f"{it['name']} ({it['share']:.1%})" for it in idec.get("top_predicted_items", [])[:10]),
+                + ", ".join(
+                    f"{it['name']} ({it['share']:.1%})"
+                    for it in idec.get("top_predicted_items", [])[:10]
+                ),
                 "Top true items: "
-                + ", ".join(f"{it['name']} ({it['share']:.1%})" for it in idec.get("top_true_items", [])[:10]),
+                + ", ".join(
+                    f"{it['name']} ({it['share']:.1%})"
+                    for it in idec.get("top_true_items", [])[:10]
+                ),
             ]
         )
 

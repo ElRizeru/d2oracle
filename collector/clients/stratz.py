@@ -215,7 +215,9 @@ class StratzClient:
             payload["variables"] = variables
 
         async for attempt in AsyncRetrying(
-            retry=retry_if_exception_type((StratzTransientError, httpx.TransportError, httpx.TimeoutException)),
+            retry=retry_if_exception_type(
+                (StratzTransientError, httpx.TransportError, httpx.TimeoutException)
+            ),
             stop=stop_after_attempt(4),
             wait=wait_exponential_jitter(initial=1.0, max=20.0),
             reraise=True,
@@ -238,9 +240,7 @@ class StratzClient:
                     raise StratzTransientError(f"STRATZ HTTP {resp.status_code}")
                 if resp.status_code >= 400:
                     raise StratzGraphQLError(
-                        self._redact_secrets(
-                            f"STRATZ HTTP {resp.status_code}: {resp.text[:300]}"
-                        )
+                        self._redact_secrets(f"STRATZ HTTP {resp.status_code}: {resp.text[:300]}")
                     )
 
                 try:
@@ -260,9 +260,7 @@ class StratzClient:
                     msg = "; ".join(
                         str(e.get("message", e)) if isinstance(e, dict) else str(e) for e in errors
                     )
-                    raise StratzGraphQLError(
-                        self._redact_secrets(f"STRATZ GraphQL error: {msg}")
-                    )
+                    raise StratzGraphQLError(self._redact_secrets(f"STRATZ GraphQL error: {msg}"))
                 if errors and allow_partial_data:
                     logger.warning("STRATZ partial GraphQL errors: %s", errors[0])
                 if not isinstance(data, dict):
@@ -383,9 +381,7 @@ class StratzClient:
             query = f"query GetPlayersMatches({gv_decl}) {{ {' '.join(aliases)} }}"
             variables = {"gvs": gv_ids} if multi_gv else {"gv": gv_ids[0]}
 
-        data = await self.execute(
-            query, variables=variables, allow_partial_data=True
-        )
+        data = await self.execute(query, variables=variables, allow_partial_data=True)
 
         results: dict[int, list[dict[str, Any]]] = {}
         for idx, sid in enumerate(steam_account_ids):

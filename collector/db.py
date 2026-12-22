@@ -118,7 +118,9 @@ class CollectorDB:
             )
             idx_cols = [
                 row["name"]
-                for row in self._conn.execute("PRAGMA index_info(idx_match_queue_status)").fetchall()
+                for row in self._conn.execute(
+                    "PRAGMA index_info(idx_match_queue_status)"
+                ).fetchall()
             ]
             if idx_cols != ["status", "priority", "attempts", "match_id"]:
                 self._conn.execute("DROP INDEX IF EXISTS idx_match_queue_status;")
@@ -177,9 +179,7 @@ class CollectorDB:
     def _priority_for_source(source: str) -> int:
         return 10 if source in PRO_MATCH_SOURCES else 0
 
-    def enqueue_matches(
-        self, matches: list[tuple[int, str]], *, delay_seconds: int = 0
-    ) -> int:
+    def enqueue_matches(self, matches: list[tuple[int, str]], *, delay_seconds: int = 0) -> int:
         """Insert newly discovered match IDs ignoring duplicates. Returns count inserted."""
         if not matches:
             return 0
@@ -361,9 +361,7 @@ class CollectorDB:
                 )
 
             if rejected:
-                rej_rows = [
-                    (str(reason), now, int(mid)) for mid, reason in rejected
-                ]
+                rej_rows = [(str(reason), now, int(mid)) for mid, reason in rejected]
                 self._conn.executemany(
                     "UPDATE match_queue SET status = 'rejected', reject_reason = ?, "
                     "attempts = attempts + 1, updated_at = ? WHERE match_id = ?",
@@ -377,9 +375,7 @@ class CollectorDB:
                     f"SELECT match_id, attempts FROM match_queue WHERE match_id IN ({placeholders})",
                     retry_ids,
                 ).fetchall()
-                attempts_map = {
-                    int(r["match_id"]): int(r["attempts"]) for r in existing_rows
-                }
+                attempts_map = {int(r["match_id"]): int(r["attempts"]) for r in existing_rows}
                 retry_updates: list[tuple[str, str, int, int, int]] = []
                 for mid, reason, max_attempts in retries:
                     mid_int = int(mid)
@@ -400,9 +396,7 @@ class CollectorDB:
         row = self._conn.execute("SELECT 1 FROM players_queue LIMIT 1").fetchone()
         return row is not None
 
-    def enqueue_players(
-        self, steam_account_ids: list[int], source: str, priority: int = 0
-    ) -> int:
+    def enqueue_players(self, steam_account_ids: list[int], source: str, priority: int = 0) -> int:
         """Insert Immortal player seeds for BFS without overwriting fetch cursors."""
         clean_ids = sorted(
             {
@@ -514,7 +508,10 @@ class CollectorDB:
                 ).fetchall()
             )
         return [
-            (int(r["steam_account_id"]), int(r["last_match_id"]) if r["last_match_id"] is not None else None)
+            (
+                int(r["steam_account_id"]),
+                int(r["last_match_id"]) if r["last_match_id"] is not None else None,
+            )
             for r in rows
         ]
 
@@ -525,7 +522,11 @@ class CollectorDB:
                 "UPDATE players_queue SET last_fetched_at = ?, "
                 "last_match_id = COALESCE(?, last_match_id) "
                 "WHERE steam_account_id = ?",
-                (now, int(last_match_id) if last_match_id is not None else None, int(steam_account_id)),
+                (
+                    now,
+                    int(last_match_id) if last_match_id is not None else None,
+                    int(steam_account_id),
+                ),
             )
 
     def mark_players_fetched_batch(

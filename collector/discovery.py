@@ -33,7 +33,9 @@ PRO_FALLBACK_DURATION_SECONDS: int = 2400
 STEAM_HISTORY_MIN_PLAYER_PRIORITY: int = 10
 STEAM_HISTORY_BATCH_SIZE: int = 5
 STEAM_HISTORY_MIN_DELAY_SECONDS: int = 5400
-LIVE_LEAGUE_DELAY_SECONDS: int = 3300  # ~55m: let live pro match finish & STRATZ parse before 1st fetch
+LIVE_LEAGUE_DELAY_SECONDS: int = (
+    3300  # ~55m: let live pro match finish & STRATZ parse before 1st fetch
+)
 LIVE_RANKED_DELAY_SECONDS: int = 4500  # ~75m: let top live ranked match finish & STRATZ parse
 
 
@@ -95,7 +97,9 @@ class DiscoveryEngine:
                     if 0 < aid != STEAM_ANONYMOUS_ACCOUNT_ID:
                         player_ids.add(aid)
         except (QuotaExhaustedError, SteamTransientError, SteamAPIError, httpx.HTTPError) as exc:
-            if isinstance(exc, SteamAPIError) and ("HTTP 401" in str(exc) or "HTTP 403" in str(exc)):
+            if isinstance(exc, SteamAPIError) and (
+                "HTTP 401" in str(exc) or "HTTP 403" in str(exc)
+            ):
                 raise
             logger.warning("Steam GetTopLiveGame failed: %s", exc)
 
@@ -115,13 +119,13 @@ class DiscoveryEngine:
                     if 0 < aid != STEAM_ANONYMOUS_ACCOUNT_ID:
                         player_ids.add(aid)
         except (QuotaExhaustedError, SteamTransientError, SteamAPIError, httpx.HTTPError) as exc:
-            if isinstance(exc, SteamAPIError) and ("HTTP 401" in str(exc) or "HTTP 403" in str(exc)):
+            if isinstance(exc, SteamAPIError) and (
+                "HTTP 401" in str(exc) or "HTTP 403" in str(exc)
+            ):
                 raise
             logger.warning("Steam GetLiveLeagueGames failed: %s", exc)
 
-        inserted = self.db.enqueue_players(
-            sorted(player_ids), source="steam_live", priority=15
-        )
+        inserted = self.db.enqueue_players(sorted(player_ids), source="steam_live", priority=15)
         league_inserted = 0
         if league_match_ids:
             league_inserted = self.db.enqueue_matches(
@@ -199,7 +203,10 @@ class DiscoveryEngine:
         )
         ranked_inserted = (
             self.db.enqueue_matches(
-                [(mid, "opendota_live_ranked") for mid in sorted(ranked_match_ids - league_match_ids)],
+                [
+                    (mid, "opendota_live_ranked")
+                    for mid in sorted(ranked_match_ids - league_match_ids)
+                ],
                 delay_seconds=LIVE_RANKED_DELAY_SECONDS,
             )
             if ranked_match_ids
@@ -250,7 +257,9 @@ class DiscoveryEngine:
 
         inserted = self.db.enqueue_matches(candidates)
         if inserted:
-            logger.info("OpenDota explorer pro discovery: scanned=%d enqueued=%d", len(rows), inserted)
+            logger.info(
+                "OpenDota explorer pro discovery: scanned=%d enqueued=%d", len(rows), inserted
+            )
         return inserted
 
     async def discover_public_seeds(self, active_gv_as_of: int) -> int:
@@ -281,7 +290,10 @@ class DiscoveryEngine:
                     min_rank=MIN_PUBLIC_AVG_RANK_TIER, less_than_match_id=cursor
                 )
             except (QuotaExhaustedError, OpenDotaTransientError, httpx.HTTPError) as exc:
-                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (
+                    401,
+                    403,
+                ):
                     raise
                 logger.warning("OpenDota paused during publicMatches offset: %s", exc)
                 return 0
@@ -347,9 +359,7 @@ class DiscoveryEngine:
         )
         return inserted
 
-    async def discover_pro_matches(
-        self, active_gv_as_of: int, *, max_pages: int = 2
-    ) -> int:
+    async def discover_pro_matches(self, active_gv_as_of: int, *, max_pages: int = 2) -> int:
         """Discover tournament pro matches >= active_gv_as_of from OpenDota proMatches."""
         raw_newest = self.db.get_meta("opendota_pro_newest_id")
         known_newest = int(raw_newest) if raw_newest else 0
@@ -372,7 +382,10 @@ class DiscoveryEngine:
                     self.db.enqueue_matches(candidates)
                 raise
             except (OpenDotaTransientError, httpx.HTTPError) as exc:
-                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (
+                    401,
+                    403,
+                ):
                     raise
                 logger.warning("Skipping OpenDota proMatches: %s", exc)
                 aborted_early = True
@@ -391,7 +404,9 @@ class DiscoveryEngine:
 
                 if st > 0:
                     newest_seen_start_time = max(newest_seen_start_time, st)
-                    page_min_start_ts = st if page_min_start_ts is None else min(page_min_start_ts, st)
+                    page_min_start_ts = (
+                        st if page_min_start_ts is None else min(page_min_start_ts, st)
+                    )
 
                 if known_newest and 0 < mid <= known_newest:
                     reached_watermark = True
@@ -444,7 +459,10 @@ class DiscoveryEngine:
         if hit_patch_start:
             self.db.set_meta("opendota_pro_backfill_done", "1")
         elif not aborted_early:
-            if self.db.get_meta("opendota_pro_backfill_cursor") is None and less_than_id is not None:
+            if (
+                self.db.get_meta("opendota_pro_backfill_cursor") is None
+                and less_than_id is not None
+            ):
                 self.db.set_meta("opendota_pro_backfill_cursor", str(less_than_id))
 
             if self.db.get_meta("opendota_pro_backfill_done") != "1" and known_newest > 0:
@@ -453,13 +471,18 @@ class DiscoveryEngine:
                 backfill_cursor = int(raw_backfill) if raw_backfill else less_than_id
                 for _ in range(max_pages):
                     try:
-                        page = await self.opendota.get_pro_matches(less_than_match_id=backfill_cursor)
+                        page = await self.opendota.get_pro_matches(
+                            less_than_match_id=backfill_cursor
+                        )
                     except QuotaExhaustedError:
                         if candidates:
                             self.db.enqueue_matches(candidates)
                         raise
                     except (OpenDotaTransientError, httpx.HTTPError) as exc:
-                        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
+                        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (
+                            401,
+                            403,
+                        ):
                             raise
                         logger.warning("OpenDota paused during proMatches backfill: %s", exc)
                         break
@@ -569,9 +592,7 @@ class DiscoveryEngine:
                     to_enqueue.append((mid_int, "bfs"))
             fetched_updates.append((sid, max_id))
 
-        self.db.mark_players_fetched_batch(
-            fetched_updates, empty_demote_ids=empty_demote_ids
-        )
+        self.db.mark_players_fetched_batch(fetched_updates, empty_demote_ids=empty_demote_ids)
 
         inserted = self.db.enqueue_matches(to_enqueue)
         logger.info(
@@ -624,9 +645,7 @@ class DiscoveryEngine:
 
         async def _fetch_one(sid: int) -> tuple[int, list[dict[str, Any]]]:
             async with sem:
-                matches = await self.steam.get_match_history(
-                    account_id=sid, matches_requested=25
-                )
+                matches = await self.steam.get_match_history(account_id=sid, matches_requested=25)
                 return sid, matches
 
         to_enqueue: list[tuple[int, str]] = []
@@ -670,9 +689,7 @@ class DiscoveryEngine:
             fetched_updates.append((sid, max_id))
 
         if mark_fetched and fetched_updates:
-            self.db.mark_players_fetched_batch(
-                fetched_updates, empty_demote_ids=empty_demote_ids
-            )
+            self.db.mark_players_fetched_batch(fetched_updates, empty_demote_ids=empty_demote_ids)
 
         inserted = self.db.enqueue_matches(to_enqueue)
         if to_enqueue:
@@ -689,18 +706,20 @@ class DiscoveryEngine:
         if self.stratz is None:
             return 0
         raw = self.db.get_meta("leaderboard_cursors")
-        state: dict[str, Any] = json.loads(raw) if raw else {
-            "div_idx": 0,
-            "skips": dict.fromkeys(LEADERBOARD_DIVISIONS, 4500),
-        }
+        state: dict[str, Any] = (
+            json.loads(raw)
+            if raw
+            else {
+                "div_idx": 0,
+                "skips": dict.fromkeys(LEADERBOARD_DIVISIONS, 4500),
+            }
+        )
         div_idx = int(state.get("div_idx") or 0) % len(LEADERBOARD_DIVISIONS)
         division = LEADERBOARD_DIVISIONS[div_idx]
         skips: dict[str, int] = dict(state.get("skips") or {})
         skip = int(skips.get(division, 4500))
 
-        players = await self.stratz.get_leaderboard_players(
-            division, skip=skip, take=100
-        )
+        players = await self.stratz.get_leaderboard_players(division, skip=skip, take=100)
         if not players and skip > 500:
             skips[division] = max(0, skip - 1000)
         elif players:

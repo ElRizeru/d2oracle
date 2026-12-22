@@ -174,14 +174,10 @@ def _make_training_row(
             for hid in hero_ids
         ],
         "ability_learn_levels": [
-            [1, 2, 3, 4, 5, 6, 10, 15, 20, 25, 16, 18]
-            if hid == 1
-            else [1, 2, 3, 4, 5, 6, 10]
+            [1, 2, 3, 4, 5, 6, 10, 15, 20, 25, 16, 18] if hid == 1 else [1, 2, 3, 4, 5, 6, 10]
             for hid in hero_ids
         ],
-        "ability_learn_ranks": [
-            [1] * 12 if hid == 1 else [1] * 7 for hid in hero_ids
-        ],
+        "ability_learn_ranks": [[1] * 12 if hid == 1 else [1] * 7 for hid in hero_ids],
         "ability_learn_is_talent": [
             [False, False, False, False, False, False, True, True, True, True, False, False]
             if hid == 1
@@ -361,7 +357,14 @@ def test_encoder_twostage_invariants_and_gradient_isolation(
     sample_vocab: dict[str, Any],
 ) -> None:
     vidx = VocabIndex(sample_vocab)
-    cfg = TrainingConfig(d_model=32, nhead=4, num_encoder_layers=2, num_decoder_layers=1, dim_feedforward=64, dropout=0.0)
+    cfg = TrainingConfig(
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=2,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        dropout=0.0,
+    )
     spec = build_model_spec(vidx, cfg)
     enc = D2OracleEncoder(spec, vidx.build_skill_mask())
     enc.eval()
@@ -387,13 +390,21 @@ def test_encoder_twostage_invariants_and_gradient_isolation(
     ) = out_auto
 
     assert win_prob.shape == (1, 1) and 0.0 <= win_prob.item() <= 1.0
-    assert dur_q.shape == (1, 3) and dur_q[0, 0] >= 15.0 and dur_q[0, 0] <= dur_q[0, 1] <= dur_q[0, 2]
-    assert lane_probs.shape == (1, 3, 3) and torch.allclose(lane_probs.sum(dim=-1), torch.ones(1, 3), atol=1e-5)
+    assert (
+        dur_q.shape == (1, 3) and dur_q[0, 0] >= 15.0 and dur_q[0, 0] <= dur_q[0, 1] <= dur_q[0, 2]
+    )
+    assert lane_probs.shape == (1, 3, 3) and torch.allclose(
+        lane_probs.sum(dim=-1), torch.ones(1, 3), atol=1e-5
+    )
     assert lead10.shape == (1, 2)
     assert combat_rates.shape == (1, 10, 4) and torch.all(combat_rates >= 0.0)
-    assert combat_shares.shape == (1, 2, 5, 4) and torch.allclose(combat_shares.sum(dim=2), torch.ones(1, 2, 4), atol=1e-5)
+    assert combat_shares.shape == (1, 2, 5, 4) and torch.allclose(
+        combat_shares.sum(dim=2), torch.ones(1, 2, 4), atol=1e-5
+    )
     assert econ_q.shape == (1, 10, 6, 3) and torch.all(econ_q >= 0.0)
-    assert torch.all(econ_q[..., 0] <= econ_q[..., 1]) and torch.all(econ_q[..., 1] <= econ_q[..., 2])
+    assert torch.all(econ_q[..., 0] <= econ_q[..., 1]) and torch.all(
+        econ_q[..., 1] <= econ_q[..., 2]
+    )
     assert talent_logits.shape == (1, 10, 4, 2)
     assert slot_mem.shape == (1, 10, 32)
     assert torch.all(skill_logits[0, :, :9, vidx.slot_talent] < -5000.0)
@@ -422,7 +433,12 @@ def test_encoder_twostage_invariants_and_gradient_isolation(
 def test_multitask_loss_all_masked_targets_no_nan(sample_vocab: dict[str, Any]) -> None:
     vidx = VocabIndex(sample_vocab)
     cfg = TrainingConfig(
-        d_model=32, nhead=4, num_encoder_layers=1, num_decoder_layers=1, dim_feedforward=64, max_item_len=6
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        max_item_len=6,
     )
     spec = build_model_spec(vidx, cfg)
     model = D2OracleModel(spec, vidx.build_skill_mask())
@@ -533,7 +549,9 @@ def test_real_patch_vocab_export_parity_and_payload_budget_if_present(tmp_path: 
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = ckpt_dir / "best.pt"
     (ckpt_dir / "vocab.json").write_text(json.dumps(vocab), encoding="utf-8")
-    torch.save({"epoch": 1, "spec": spec.to_dict(), "model_state_dict": model.state_dict()}, ckpt_path)
+    torch.save(
+        {"epoch": 1, "spec": spec.to_dict(), "model_state_dict": model.state_dict()}, ckpt_path
+    )
 
     export_dir = tmp_path / "exports"
     exported = export_to_onnx(ckpt_path, export_dir)
@@ -615,7 +633,9 @@ def test_v2_vocab_aliases_preult_mask_and_ptensor_dataset(
 
     # Verify column pruning + pre-tensorized dataset
     shard = tmp_path / "matches_test.parquet"
-    rows = [_make_training_row(match_id=2000 + i, start_datetime=1794580000 + i * 60) for i in range(4)]
+    rows = [
+        _make_training_row(match_id=2000 + i, start_datetime=1794580000 + i * 60) for i in range(4)
+    ]
     table = pa.Table.from_pylist(rows, schema=PARQUET_ARROW_SCHEMA)
     pq.write_table(table, shard, compression="zstd")
 
@@ -703,7 +723,11 @@ def test_per_token_item_minutes_monotonic_and_resume_last_checkpoint(
         assert tokens.shape[:2] == (1, 10)
         n_steps = tokens.shape[2]
         for s in range(10):
-            active = [float(pred_mins[0, s, t]) for t in range(n_steps) if int(tokens[0, s, t]) > EOS_ITEM_ID]
+            active = [
+                float(pred_mins[0, s, t])
+                for t in range(n_steps)
+                if int(tokens[0, s, t]) > EOS_ITEM_ID
+            ]
             assert active == sorted(active)
             assert all(
                 float(pred_mins[0, s, t]) == 0.0
@@ -723,7 +747,14 @@ def test_attribute_bonus_with_is_talent_maps_to_slot_attr_and_aid_zero_handling(
     # aid=730 even with is_talent=True encodes as slot_attr;
     # aid=0 stays out of skill_targets; unmapped positive aid stays IGNORE_INDEX;
     # lvl=17 is now an active skill point level on standard heroes; talents remain decoupled.
-    row["ability_learn_ids"][0] = [5003, 0, 999999, ATTRIBUTE_BONUS_ABILITY_ID, ATTRIBUTE_BONUS_ABILITY_ID, 0]
+    row["ability_learn_ids"][0] = [
+        5003,
+        0,
+        999999,
+        ATTRIBUTE_BONUS_ABILITY_ID,
+        ATTRIBUTE_BONUS_ABILITY_ID,
+        0,
+    ]
     row["ability_learn_is_talent"][0] = [False, False, False, True, False, False]
 
     sample = DotaDraftDataset([row], vidx)[0]
@@ -741,9 +772,21 @@ def test_attribute_bonus_with_is_talent_maps_to_slot_attr_and_aid_zero_handling(
     vidx_ult = VocabIndex(vocab_with_ult)
     shifted = _make_training_row(match_id=9002, start_datetime=1794600100)
     shifted["ability_learn_ids"][0] = [
-        5003, 5004, 5003, 5004, 5003, 5006, 5003, 5004, 5004, 7314,
+        5003,
+        5004,
+        5003,
+        5004,
+        5003,
+        5006,
+        5003,
+        5004,
+        5004,
+        7314,
         1495,
-        7314, 5006, 7314, 7314,
+        7314,
+        5006,
+        7314,
+        7314,
         6800,
         5006,
     ]
@@ -752,7 +795,7 @@ def test_attribute_bonus_with_is_talent_maps_to_slot_attr_and_aid_zero_handling(
     shifted["ability_learn_ranks"][0] = [1] * 17
     shifted["ability_learn_is_talent"][0] = [i in (10, 15) for i in range(17)]
     unshifted_sample = DotaDraftDataset([shifted], vidx_ult)[0]
-    assert unshifted_sample["skill_targets"][0, 9].item() == 2   # Lv 10 = 10th skill (7314)
+    assert unshifted_sample["skill_targets"][0, 9].item() == 2  # Lv 10 = 10th skill (7314)
     assert unshifted_sample["skill_targets"][0, 10].item() == 2  # Lv 11 = 11th skill (7314)
     assert unshifted_sample["skill_targets"][0, 11].item() == 3  # Lv 12 = Ult rank 2 (5006)
     assert unshifted_sample["skill_targets"][0, 17].item() == 3  # Lv 18 = Ult rank 3 (5006)
@@ -809,7 +852,12 @@ def test_meepo_level2_ult_encodes_and_trains_with_finite_skill_loss(
     assert sample["skill_targets"][0, 1].item() == 3  # Divided We Stand learned at level 2
 
     cfg = TrainingConfig(
-        d_model=32, nhead=4, num_encoder_layers=1, num_decoder_layers=1, dim_feedforward=64, max_item_len=12
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        max_item_len=12,
     )
     spec = build_model_spec(vidx, cfg)
     model = D2OracleModel(spec, vidx.build_skill_mask())
@@ -885,7 +933,12 @@ def test_io_wisp_tether_break_aliases_to_tether_and_never_hits_masked_slot(
     assert sample["skill_targets"][0, 4].item() == -100
 
     cfg = TrainingConfig(
-        d_model=32, nhead=4, num_encoder_layers=1, num_decoder_layers=1, dim_feedforward=64, max_item_len=12
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        max_item_len=12,
     )
     spec = build_model_spec(vidx, cfg)
     model = D2OracleModel(spec, vidx.build_skill_mask())
@@ -987,12 +1040,36 @@ def test_talent_overwrite_protection_and_skill_mask_clamping(
     # - picks T10=0 (1495) at lvl 10, then leftover T10=1 (966) at lvl 27 (must NOT overwrite 0)
     # - picks T15=1 (665) at lvl 15, then leftover T15=0 (6800) at lvl 28 (must NOT overwrite 1)
     row["levels"][0] = 30
-    row["ability_learn_ids"][0] = [5003, 5004, 7314, 5003, 5006, 5004, 1495, 665, 6606, 6012, 966, 6800]
+    row["ability_learn_ids"][0] = [
+        5003,
+        5004,
+        7314,
+        5003,
+        5006,
+        5004,
+        1495,
+        665,
+        6606,
+        6012,
+        966,
+        6800,
+    ]
     row["ability_learn_levels"][0] = [1, 2, 3, 4, 5, 6, 10, 15, 20, 25, 27, 28]
     row["ability_learn_times"][0] = list(range(60, 12 * 60 + 1, 60))
     row["ability_learn_ranks"][0] = [1] * 12
     row["ability_learn_is_talent"][0] = [
-        False, False, False, False, False, False, True, True, True, True, True, True
+        False,
+        False,
+        False,
+        False,
+        False,
+        False,
+        True,
+        True,
+        True,
+        True,
+        True,
+        True,
     ]
 
     ds = DotaDraftDataset([row], vidx)
@@ -1006,11 +1083,18 @@ def test_talent_overwrite_protection_and_skill_mask_clamping(
     assert sample["skill_targets"][0, 5].item() == 1
 
     cfg = TrainingConfig(
-        d_model=32, nhead=4, num_encoder_layers=1, num_decoder_layers=1, dim_feedforward=64, max_item_len=12
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        max_item_len=12,
     )
     model = D2OracleModel(build_model_spec(vidx, cfg), vidx.build_skill_mask())
     batch = {k: v.unsqueeze(0) for k, v in sample.items()}
-    outputs = model(batch["hero_idx"], batch["is_radiant"], batch["pos_idx"], batch["item_input_ids"])
+    outputs = model(
+        batch["hero_idx"], batch["is_radiant"], batch["pos_idx"], batch["item_input_ids"]
+    )
     loss, scalars = compute_multitask_loss(outputs, batch, cfg)
     assert torch.isfinite(loss)
     assert scalars["loss_skill"] < 20.0
@@ -1216,7 +1300,9 @@ def test_io_wisp_spirits_subabilities_fallback_when_missing_from_vocab_by_id(
 def test_train_from_rows_uses_train_only_zero_talent_tiers_finite_losses(
     tmp_path: Path, sample_vocab: dict[str, Any]
 ) -> None:
-    rows = [_make_training_row(match_id=9400 + i, start_datetime=1794604000 + i * 60) for i in range(18)]
+    rows = [
+        _make_training_row(match_id=9400 + i, start_datetime=1794604000 + i * 60) for i in range(18)
+    ]
     # Mark held lvl-5 ult + aid=0 talent in training rows to ensure finite losses end-to-end
     rows[0]["ability_learn_ids"][0][4] = 5006
     train_rows, val_rows = split_rows_train_val(rows, val_split=0.1, seed=42)
@@ -1499,7 +1585,8 @@ def test_streaming_datasets_bit_equivalent_to_classic_and_train_from_shards(
     for i in range(25):
         row = _make_training_row(
             match_id=9600 + i,
-            start_datetime=1794620000 - i * 120,  # Intentionally descending to test chronological sort
+            start_datetime=1794620000
+            - i * 120,  # Intentionally descending to test chronological sort
             is_pro=(i % 4 == 0),
         )
         # Replace tier-0 talent (index 6 at level 10) with aid=0 for hero 1 on every row so
@@ -1547,8 +1634,12 @@ def test_streaming_datasets_bit_equivalent_to_classic_and_train_from_shards(
     assert len(bundle.val_ds) == len(classic_val)
 
     for key in classic_train._tensors:
-        assert torch.equal(bundle.train_ds._tensors[key], classic_train._tensors[key]), f"train mismatch {key}"
-        assert torch.equal(bundle.val_ds._tensors[key], classic_val._tensors[key]), f"val mismatch {key}"
+        assert torch.equal(bundle.train_ds._tensors[key], classic_train._tensors[key]), (
+            f"train mismatch {key}"
+        )
+        assert torch.equal(bundle.val_ds._tensors[key], classic_val._tensors[key]), (
+            f"val mismatch {key}"
+        )
 
     cfg = TrainingConfig(
         checkpoint_dir=tmp_path / "ckpt",
@@ -1610,7 +1701,9 @@ def test_resume_rejects_stale_encoder_arch_version_and_selection_score(
     with pytest.raises(ValueError, match="encoder_arch_version"):
         ModelSpec.from_dict(stale_arch)
 
-    rows = [_make_training_row(match_id=9700 + i, start_datetime=1794630000 + i * 60) for i in range(12)]
+    rows = [
+        _make_training_row(match_id=9700 + i, start_datetime=1794630000 + i * 60) for i in range(12)
+    ]
     train_rows, val_rows = split_rows_train_val(rows, val_split=0.2, seed=42)
     train_from_rows(train_rows, val_rows, sample_vocab, cfg)
 
@@ -1704,7 +1797,12 @@ def test_causal_skill_head_zeros_skipped_level_phantom_ranks_and_zero_talent_tie
         "attack_type": "Melee",
         "roles": ["Carry"],
         "skill_ability_ids": [5003, 5004, 5005, 5006],
-        "talent_tiers": {"10": [9101, 9102], "15": [9103, 9104], "20": [9105, 9106], "25": [9107, 9108]},
+        "talent_tiers": {
+            "10": [9101, 9102],
+            "15": [9103, 9104],
+            "20": [9105, 9106],
+            "25": [9107, 9108],
+        },
         "img": None,
         "icon": None,
     }
@@ -1757,9 +1855,7 @@ def test_tensor_batch_loader_and_pro_val_min_count_zero_leakage(
         )
         for i in range(250)
     ]
-    train_rows, val_rows = split_rows_train_val(
-        rows, val_split=0.1, seed=42, pro_val_min_count=10
-    )
+    train_rows, val_rows = split_rows_train_val(rows, val_split=0.1, seed=42, pro_val_min_count=10)
     train_ids = {int(r["match_id"]) for r in train_rows}
     val_ids = {int(r["match_id"]) for r in val_rows}
     assert train_ids.isdisjoint(val_ids)
@@ -1832,9 +1928,15 @@ def test_stage1_pairwise_symmetry_freeze_isolation_and_two_phase_resume(
         assert torch.allclose(s1_a["duration_quantiles"], s1_b["duration_quantiles"], atol=1e-5)
         assert torch.allclose(s1_a["lead10"], -s1_b["lead10"], atol=1e-4)
         # Swapping teams mirrors Top<->Bot lanes and flips Rad<->Dire classes [2, 1, 0]
-        assert torch.allclose(s1_b["lane_probs"][:, 0], s1_a["lane_probs"][:, 2, [2, 1, 0]], atol=1e-5)
-        assert torch.allclose(s1_b["lane_probs"][:, 1], s1_a["lane_probs"][:, 1, [2, 1, 0]], atol=1e-5)
-        assert torch.allclose(s1_b["lane_probs"][:, 2], s1_a["lane_probs"][:, 0, [2, 1, 0]], atol=1e-5)
+        assert torch.allclose(
+            s1_b["lane_probs"][:, 0], s1_a["lane_probs"][:, 2, [2, 1, 0]], atol=1e-5
+        )
+        assert torch.allclose(
+            s1_b["lane_probs"][:, 1], s1_a["lane_probs"][:, 1, [2, 1, 0]], atol=1e-5
+        )
+        assert torch.allclose(
+            s1_b["lane_probs"][:, 2], s1_a["lane_probs"][:, 0, [2, 1, 0]], atol=1e-5
+        )
 
     # Check Stage-1 freeze isolation during a Phase-2 optimizer step
     model.set_stage1_frozen(True)
@@ -1847,8 +1949,7 @@ def test_stage1_pairwise_symmetry_freeze_isolation_and_two_phase_resume(
 
     with torch.no_grad():
         s1_before = {
-            k: v.clone()
-            for k, v in model.forward_stage1(hero_a[:, :10], rad_a, pos_a).items()
+            k: v.clone() for k, v in model.forward_stage1(hero_a[:, :10], rad_a, pos_a).items()
         }
 
     model.train(True)
@@ -2077,7 +2178,11 @@ def test_v4_ordinal_lane5_targets_and_skill_rank_penalty(
         r["bottom_lane_outcome"] = outcomes[(i + 2) % 5]
         # Give all 10 heroes 10 skill upgrades across levels 1..10 so cumulative slot-0 spam violates the rank-4 cap strongly.
         r["ability_learn_ids"] = [
-            ([5003, 5004, 5003, 5004, 5003, 5006, 5003, 5004, 5004, 7314] if hid == 1 else [1659, 1660, 1659, 1660, 1659, 1662, 1659, 1660, 1660, 1661])
+            (
+                [5003, 5004, 5003, 5004, 5003, 5006, 5003, 5004, 5004, 7314]
+                if hid == 1
+                else [1659, 1660, 1659, 1660, 1659, 1662, 1659, 1660, 1660, 1661]
+            )
             for hid in r["hero_ids"]
         ]
         r["ability_learn_levels"] = [list(range(1, 11)) for _ in r["hero_ids"]]
@@ -2178,7 +2283,9 @@ def test_v4_stage1_early_stop_temperature_cal_and_loader_keys(
     cfg.checkpoint_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = cfg.checkpoint_dir / "cal_ckpt.pt"
     (cfg.checkpoint_dir / "vocab.json").write_text(json.dumps(sample_vocab), encoding="utf-8")
-    torch.save({"epoch": 1, "spec": spec.to_dict(), "model_state_dict": model.state_dict()}, ckpt_path)
+    torch.save(
+        {"epoch": 1, "spec": spec.to_dict(), "model_state_dict": model.state_dict()}, ckpt_path
+    )
     export_to_onnx(ckpt_path, cfg.export_dir)
     parity = verify_onnx_parity(ckpt_path, cfg.export_dir, atol=1e-4)
     assert parity["passed"] is True
@@ -2265,7 +2372,17 @@ def test_adaptive_schedule_and_improved_loss_terms(
     ]
     ds = DotaDraftDataset(rows, vidx, max_item_len=8)
     batch = {k: torch.stack([ds[0][k], ds[1][k]], dim=0) for k in ds[0]}
-    spec = build_model_spec(vidx, TrainingConfig(d_model=32, nhead=4, num_encoder_layers=1, num_decoder_layers=1, dim_feedforward=64, max_item_len=8))
+    spec = build_model_spec(
+        vidx,
+        TrainingConfig(
+            d_model=32,
+            nhead=4,
+            num_encoder_layers=1,
+            num_decoder_layers=1,
+            dim_feedforward=64,
+            max_item_len=8,
+        ),
+    )
     model = D2OracleModel(spec, vidx.build_skill_mask())
     model.eval()
     with torch.no_grad():
@@ -2318,9 +2435,7 @@ def test_adaptive_schedule_and_improved_loss_terms(
     batch_item["item_time_mask"].zero_()
     batch_item["item_time_mask"][:, :, :2] = 1.0
 
-    cfg_item = TrainingConfig(
-        max_item_len=8, item_time_mono_weight=0.20, item_label_smoothing=0.05
-    )
+    cfg_item = TrainingConfig(max_item_len=8, item_time_mono_weight=0.20, item_label_smoothing=0.05)
     cfg_no_item = TrainingConfig(
         max_item_len=8, item_time_mono_weight=0.0, item_label_smoothing=0.0
     )
@@ -2366,7 +2481,9 @@ def test_bilinear_fm_active_batch_l2_learns_pairwise_signal_and_win_res_detach(
         fm_pair_l2_scale=0.25,
     )
     spec = build_model_spec(vidx, cfg)
-    enc = D2OracleEncoder(spec, vidx.build_skill_mask(), skill_rank_caps=vidx.build_skill_rank_caps())
+    enc = D2OracleEncoder(
+        spec, vidx.build_skill_mask(), skill_rank_caps=vidx.build_skill_rank_caps()
+    )
 
     # 1. Active-batch L2 must give strictly ZERO gradient on heroes absent from the batch
     enc.zero_grad(set_to_none=True)
@@ -2389,7 +2506,10 @@ def test_bilinear_fm_active_batch_l2_learns_pairwise_signal_and_win_res_detach(
     s1 = enc.forward_stage1(sub_h, rad, sub_p)
     s1["win_logit"].sum().backward()
     assert enc.cls_token.grad is None or float(enc.cls_token.grad.abs().max().item()) == 0.0
-    assert enc.hero_emb.weight.grad is None or float(enc.hero_emb.weight.grad.abs().max().item()) == 0.0
+    assert (
+        enc.hero_emb.weight.grad is None
+        or float(enc.hero_emb.weight.grad.abs().max().item()) == 0.0
+    )
     assert enc.layers[0].norm1.weight.grad is None
 
     # 3. Synthetic pure pairwise synergy (1+2) and counter (3 vs 4) signal: active-batch L2 must NOT collapse FM
@@ -2411,7 +2531,9 @@ def test_bilinear_fm_active_batch_l2_learns_pairwise_signal_and_win_res_detach(
         if 3 in dire_set and 4 in rad_set:
             score -= 3.0
         heroes_list.append(perm)
-        y_list.append(1.0 if score > 0 else (0.0 if score < 0 else float(torch.rand((), generator=rng) > 0.5)))
+        y_list.append(
+            1.0 if score > 0 else (0.0 if score < 0 else float(torch.rand((), generator=rng) > 0.5))
+        )
 
     all_h = torch.stack(heroes_list, dim=0)
     all_r = rad.expand(n_samples, 10)
@@ -2435,9 +2557,10 @@ def test_bilinear_fm_active_batch_l2_learns_pairwise_signal_and_win_res_detach(
     # Verify synergy pair (1,2) on Radiant beats (1,2) split across teams
     syn_together = torch.tensor([[1, 2, 5, 6, 7, 8, 9, 10, 11, 12]], dtype=torch.long)
     syn_split = torch.tensor([[1, 8, 5, 6, 7, 2, 9, 10, 11, 12]], dtype=torch.long)
-    assert float(enc.compute_fm_win_logit(syn_together, rad, sub_p).item()) > float(
-        enc.compute_fm_win_logit(syn_split, rad, sub_p).item()
-    ) + 0.5
+    assert (
+        float(enc.compute_fm_win_logit(syn_together, rad, sub_p).item())
+        > float(enc.compute_fm_win_logit(syn_split, rad, sub_p).item()) + 0.5
+    )
 
 
 def test_stage2_exact_side_equivariance_mirror_augmentation_and_partial_draft(
@@ -2456,7 +2579,9 @@ def test_stage2_exact_side_equivariance_mirror_augmentation_and_partial_draft(
         max_item_len=8,
     )
     spec = build_model_spec(vidx, cfg)
-    model = D2OracleModel(spec, vidx.build_skill_mask(), skill_rank_caps=vidx.build_skill_rank_caps())
+    model = D2OracleModel(
+        spec, vidx.build_skill_mask(), skill_rank_caps=vidx.build_skill_rank_caps()
+    )
     assert not hasattr(model.encoder, "s2_team_emb")
     with torch.no_grad():
         # Activate Stage-2 relative attention biases & FM weights to verify full non-trivial equivariance
@@ -2492,8 +2617,12 @@ def test_stage2_exact_side_equivariance_mirror_augmentation_and_partial_draft(
         "item_minutes",
     ):
         swapped_a = torch.cat([out_a[key][:, 5:], out_a[key][:, :5]], dim=1)
-        assert torch.allclose(out_b[key], swapped_a, atol=1e-4), f"Stage-2 side equivariance failed on {key}"
-    swapped_shares = torch.cat([out_a["combat_shares"][:, 1:2], out_a["combat_shares"][:, 0:1]], dim=1)
+        assert torch.allclose(out_b[key], swapped_a, atol=1e-4), (
+            f"Stage-2 side equivariance failed on {key}"
+        )
+    swapped_shares = torch.cat(
+        [out_a["combat_shares"][:, 1:2], out_a["combat_shares"][:, 0:1]], dim=1
+    )
     assert torch.allclose(out_b["combat_shares"], swapped_shares, atol=1e-5)
 
     # Verify mirror_batch_radiant_dire flips every side-relative target accurately
@@ -2532,10 +2661,17 @@ def test_stage2_exact_side_equivariance_mirror_augmentation_and_partial_draft(
     part_h = torch.tensor([[1, 2, 0, 0, 0, 0, 0, 0, 0, 0]], dtype=torch.long)
     with torch.no_grad():
         part_out = model(part_h, rad, pos_a, items_a)
-    assert torch.allclose(part_out["slot_memory"][0, 2:], torch.zeros_like(part_out["slot_memory"][0, 2:]), atol=1e-6)
+    assert torch.allclose(
+        part_out["slot_memory"][0, 2:], torch.zeros_like(part_out["slot_memory"][0, 2:]), atol=1e-6
+    )
     assert float(part_out["combat_shares"][0, 0, 2:, :].max().item()) < 1e-3
-    assert torch.allclose(part_out["combat_shares"][0, 0, :2, :].sum(dim=0), torch.ones(4), atol=1e-4)
-    assert torch.isfinite(part_out["item_logits"]).all() and torch.isfinite(part_out["item_minutes"]).all()
+    assert torch.allclose(
+        part_out["combat_shares"][0, 0, :2, :].sum(dim=0), torch.ones(4), atol=1e-4
+    )
+    assert (
+        torch.isfinite(part_out["item_logits"]).all()
+        and torch.isfinite(part_out["item_minutes"]).all()
+    )
 
 
 def test_skill_rank_penalty_enforces_hero_specific_ultimate_caps(
@@ -2596,7 +2732,16 @@ def test_skill_rank_penalty_enforces_hero_specific_ultimate_caps(
     ds = DotaDraftDataset([row], vidx, max_item_len=8)
     batch = next(iter(TensorBatchLoader(ds, batch_size=1, shuffle=False)))
 
-    cfg_no_pen = TrainingConfig(d_model=32, nhead=4, num_encoder_layers=1, stage2_num_layers=1, num_decoder_layers=1, dim_feedforward=64, max_item_len=8, w_skill_rank_penalty=0.0)
+    cfg_no_pen = TrainingConfig(
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=1,
+        stage2_num_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        max_item_len=8,
+        w_skill_rank_penalty=0.0,
+    )
     cfg_pen = copy.deepcopy(cfg_no_pen)
     cfg_pen.w_skill_rank_penalty = 1.0
 
@@ -2604,7 +2749,9 @@ def test_skill_rank_penalty_enforces_hero_specific_ultimate_caps(
     model = D2OracleModel(spec, vidx.build_skill_mask(), skill_rank_caps=caps)
     model.eval()
     with torch.no_grad():
-        base_out = model(batch["hero_idx"], batch["is_radiant"], batch["pos_idx"], batch["item_input_ids"])
+        base_out = model(
+            batch["hero_idx"], batch["is_radiant"], batch["pos_idx"], batch["item_input_ids"]
+        )
 
     # Force illegal rank-2 ultimate at level 7 (predict ult at BOTH lvl 6 idx=5 AND lvl 7 idx=6)
     illegal_ult = {k: v.clone() for k, v in base_out.items()}
@@ -2635,7 +2782,9 @@ def test_item_ce_masked_label_smoothing_zero_pad_bos_and_already_bought() -> Non
     item_in = torch.tensor([[[BOS_ITEM_ID, 3, 5, PAD_ITEM_ID]]], dtype=torch.long)  # [1, 1, 4]
     item_tgt = torch.tensor([[[3, 5, EOS_ITEM_ID, PAD_ITEM_ID]]], dtype=torch.long)
 
-    dist = build_masked_item_target_distribution(item_tgt, item_in, vocab_size, label_smoothing=0.10)
+    dist = build_masked_item_target_distribution(
+        item_tgt, item_in, vocab_size, label_smoothing=0.10
+    )
     assert dist.shape == (1, 1, 4, vocab_size)
 
     # Zero mass on <PAD> (0) and <BOS> (1) at every step
@@ -2690,10 +2839,18 @@ def test_recency_weights_eos_by_pos_int8_quantization_and_snapshot_utc(
     pq.write_table(pa.Table.from_pylist(rows, schema=PARQUET_ARROW_SCHEMA), shard)
     train_rows, _val_rows = split_rows_train_val(rows, val_split=0.25, seed=42)
     classic_tr = DotaDraftDataset(train_rows, vidx, max_item_len=8, recency_min_weight=0.65)
-    bundle = build_streaming_datasets([shard], vidx, val_split=0.25, seed=42, max_item_len=8, recency_min_weight=0.65)
-    assert torch.allclose(bundle.train_ds._tensors["sample_weight"], classic_tr._tensors["sample_weight"], atol=1e-6)
-    assert float(bundle.train_ds._tensors["sample_weight"].min().item()) == pytest.approx(0.65, abs=1e-5)
-    assert float(bundle.train_ds._tensors["sample_weight"].max().item()) == pytest.approx(1.0, abs=1e-5)
+    bundle = build_streaming_datasets(
+        [shard], vidx, val_split=0.25, seed=42, max_item_len=8, recency_min_weight=0.65
+    )
+    assert torch.allclose(
+        bundle.train_ds._tensors["sample_weight"], classic_tr._tensors["sample_weight"], atol=1e-6
+    )
+    assert float(bundle.train_ds._tensors["sample_weight"].min().item()) == pytest.approx(
+        0.65, abs=1e-5
+    )
+    assert float(bundle.train_ds._tensors["sample_weight"].max().item()) == pytest.approx(
+        1.0, abs=1e-5
+    )
     assert bundle.val_ds is not None
     assert torch.all(bundle.val_ds._tensors["sample_weight"] == 1.0)
 
@@ -2731,7 +2888,10 @@ def test_recency_weights_eos_by_pos_int8_quantization_and_snapshot_utc(
     mc_fp32 = json.loads(exported_fp32["model_config"].read_text(encoding="utf-8"))
     assert mc_fp32["encoder_arch_version"] == ENCODER_ARCH_VERSION == 5
     assert mc_fp32["model_schema_version"] == MODEL_SCHEMA_VERSION == 2
-    assert isinstance(mc_fp32["eos_stop_prob_by_pos"], list) and len(mc_fp32["eos_stop_prob_by_pos"]) == 5
+    assert (
+        isinstance(mc_fp32["eos_stop_prob_by_pos"], list)
+        and len(mc_fp32["eos_stop_prob_by_pos"]) == 5
+    )
     assert isinstance(mc_fp32["eos_stop_prob"], float)
     assert mc_fp32["quantized_int8"] is False
 
@@ -2884,7 +3044,10 @@ def test_resume_auto_schedule_and_from_tensors_recency(
     tmp_path: Path, sample_vocab: dict[str, Any]
 ) -> None:
     vidx = VocabIndex(sample_vocab)
-    rows = [_make_training_row(match_id=99100 + i, start_datetime=1794800000 + i * 60) for i in range(12)]
+    rows = [
+        _make_training_row(match_id=99100 + i, start_datetime=1794800000 + i * 60)
+        for i in range(12)
+    ]
     train_rows, val_rows = split_rows_train_val(rows, val_split=0.2, seed=42)
     train_ds = DotaDraftDataset(train_rows, vidx, max_item_len=8, recency_min_weight=0.65)
     ds_from_t = DotaDraftDataset.from_tensors(

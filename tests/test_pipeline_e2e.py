@@ -74,7 +74,9 @@ async def test_collector_dry_run_e2e_produces_valid_parquet_and_hf_manifest(
         body = json.loads(request.content.decode("utf-8"))
         q = body["query"]
         if "GetGameVersions" in q:
-            return httpx.Response(200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}})
+            return httpx.Response(
+                200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}}
+            )
         if "GetConstants" in q:
             return httpx.Response(200, json={"data": {"constants": consts}})
         if "GetMatchesBatch" in q:
@@ -93,8 +95,16 @@ async def test_collector_dry_run_e2e_produces_valid_parquet_and_hf_manifest(
                     "data": {
                         "p0": {
                             "matches": [
-                                {"id": 9088002, "durationSeconds": 2100, "gameMode": "ALL_PICK_RANKED"},
-                                {"id": 9088003, "durationSeconds": 2200, "gameMode": "CAPTAINS_MODE"},
+                                {
+                                    "id": 9088002,
+                                    "durationSeconds": 2100,
+                                    "gameMode": "ALL_PICK_RANKED",
+                                },
+                                {
+                                    "id": 9088003,
+                                    "durationSeconds": 2200,
+                                    "gameMode": "CAPTAINS_MODE",
+                                },
                             ]
                         }
                     }
@@ -116,11 +126,27 @@ async def test_collector_dry_run_e2e_produces_valid_parquet_and_hf_manifest(
         if lt is None:
             return httpx.Response(
                 200,
-                json=[{"match_id": 9088999, "start_time": now_ts, "duration": 2100, "lobby_type": 7, "avg_rank_tier": 80}],
+                json=[
+                    {
+                        "match_id": 9088999,
+                        "start_time": now_ts,
+                        "duration": 2100,
+                        "lobby_type": 7,
+                        "avg_rank_tier": 80,
+                    }
+                ],
             )
         return httpx.Response(
             200,
-            json=[{"match_id": 9088001, "start_time": now_ts - 7200, "duration": 2100, "lobby_type": 7, "avg_rank_tier": 80}],
+            json=[
+                {
+                    "match_id": 9088001,
+                    "start_time": now_ts - 7200,
+                    "duration": 2100,
+                    "lobby_type": 7,
+                    "avg_rank_tier": 80,
+                }
+            ],
         )
 
     with respx.mock:
@@ -133,11 +159,20 @@ async def test_collector_dry_run_e2e_produces_valid_parquet_and_hf_manifest(
         respx.get(f"{OPENDOTA_API_URL}/proMatches").mock(
             return_value=httpx.Response(
                 200,
-                json=[{"match_id": 9088004, "start_time": 1790000000, "duration": 2100, "leagueid": 20500}],
+                json=[
+                    {
+                        "match_id": 9088004,
+                        "start_time": 1790000000,
+                        "duration": 2100,
+                        "leagueid": 20500,
+                    }
+                ],
             )
         )
         respx.get(f"{OPENDOTA_API_URL}/live").mock(return_value=httpx.Response(200, json=[]))
-        respx.get(f"{OPENDOTA_API_URL}/explorer").mock(return_value=httpx.Response(200, json={"rows": []}))
+        respx.get(f"{OPENDOTA_API_URL}/explorer").mock(
+            return_value=httpx.Response(200, json={"rows": []})
+        )
 
         async with httpx.AsyncClient() as client:
             stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
@@ -214,7 +249,9 @@ async def test_periodic_pro_discovery_runs_while_public_skips_when_bfs_queue_suf
         body = json.loads(request.content.decode("utf-8"))
         q = body["query"]
         if "GetGameVersions" in q:
-            return httpx.Response(200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}})
+            return httpx.Response(
+                200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}}
+            )
         if "GetConstants" in q:
             return httpx.Response(200, json={"data": {"constants": consts}})
         if "GetMatchesBatch" in q:
@@ -257,15 +294,35 @@ async def test_periodic_pro_discovery_runs_while_public_skips_when_bfs_queue_suf
         lt = request.url.params.get("less_than_match_id")
         if lt is None:
             public_calls += 1
-            return httpx.Response(200, json=[{"match_id": 9088999, "start_time": now_ts, "duration": 2100, "lobby_type": 7}])
-        return httpx.Response(200, json=[{"match_id": 9088001, "start_time": now_ts - 7200, "duration": 2100, "lobby_type": 7}])
+            return httpx.Response(
+                200,
+                json=[
+                    {"match_id": 9088999, "start_time": now_ts, "duration": 2100, "lobby_type": 7}
+                ],
+            )
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "match_id": 9088001,
+                    "start_time": now_ts - 7200,
+                    "duration": 2100,
+                    "lobby_type": 7,
+                }
+            ],
+        )
 
     def pro_handler(request: httpx.Request) -> httpx.Response:
         nonlocal pro_calls
         if request.url.params.get("less_than_match_id") is not None:
             return httpx.Response(200, json=[])
         pro_calls += 1
-        return httpx.Response(200, json=[{"match_id": 9999999, "start_time": 1790000000, "duration": 2100, "leagueid": 20500}])
+        return httpx.Response(
+            200,
+            json=[
+                {"match_id": 9999999, "start_time": 1790000000, "duration": 2100, "leagueid": 20500}
+            ],
+        )
 
     settings = CollectorSettings(
         stratz_token="fake_stratz",
@@ -286,7 +343,9 @@ async def test_periodic_pro_discovery_runs_while_public_skips_when_bfs_queue_suf
         respx.get(f"{OPENDOTA_API_URL}/publicMatches").mock(side_effect=public_handler)
         respx.get(f"{OPENDOTA_API_URL}/proMatches").mock(side_effect=pro_handler)
         respx.get(f"{OPENDOTA_API_URL}/live").mock(return_value=httpx.Response(200, json=[]))
-        respx.get(f"{OPENDOTA_API_URL}/explorer").mock(return_value=httpx.Response(200, json={"rows": []}))
+        respx.get(f"{OPENDOTA_API_URL}/explorer").mock(
+            return_value=httpx.Response(200, json={"rows": []})
+        )
 
         async with httpx.AsyncClient() as client:
             stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
@@ -350,8 +409,12 @@ async def test_collector_recovers_from_transient_httpx_and_stratz_errors(tmp_pat
             if gv_calls == 1:
                 raise httpx.ConnectError("transient dns failure", request=request)
             if gv_calls == 2:
-                return httpx.Response(200, json={"errors": [{"message": "temporary upstream error"}]})
-            return httpx.Response(200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}})
+                return httpx.Response(
+                    200, json={"errors": [{"message": "temporary upstream error"}]}
+                )
+            return httpx.Response(
+                200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}}
+            )
         if "GetConstants" in q:
             return httpx.Response(200, json={"data": {"constants": consts}})
         if "GetMatch" in q:
@@ -375,10 +438,14 @@ async def test_collector_recovers_from_transient_httpx_and_stratz_errors(tmp_pat
             router.get(f"{DOTACONSTANTS_BASE_URL}/{fname}").mock(
                 return_value=httpx.Response(200, json=odota[fname.removesuffix(".json")])
             )
-        router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(return_value=httpx.Response(200, json=[]))
+        router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(
+            return_value=httpx.Response(200, json=[])
+        )
         router.get(f"{OPENDOTA_API_URL}/proMatches").mock(return_value=httpx.Response(200, json=[]))
         router.get(f"{OPENDOTA_API_URL}/live").mock(return_value=httpx.Response(200, json=[]))
-        router.get(f"{OPENDOTA_API_URL}/explorer").mock(return_value=httpx.Response(200, json={"rows": []}))
+        router.get(f"{OPENDOTA_API_URL}/explorer").mock(
+            return_value=httpx.Response(200, json={"rows": []})
+        )
 
         async with httpx.AsyncClient() as client:
             stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
@@ -408,7 +475,9 @@ async def test_collector_recovers_from_transient_httpx_and_stratz_errors(tmp_pat
                 patch_manager=pm,
                 discovery=discovery,
             )
-            summary = await runner.run(limit=1, dry_run=True, once=False, error_backoff_seconds=0.01)
+            summary = await runner.run(
+                limit=1, dry_run=True, once=False, error_backoff_seconds=0.01
+            )
 
     assert gv_calls >= 3
     assert summary.collected == 1
@@ -430,7 +499,9 @@ async def test_collector_marks_single_match_graphql_error_for_retry_and_continue
         body = json.loads(request.content.decode("utf-8"))
         q = body["query"]
         if "GetGameVersions" in q:
-            return httpx.Response(200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}})
+            return httpx.Response(
+                200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}}
+            )
         if "GetConstants" in q:
             return httpx.Response(200, json={"data": {"constants": consts}})
         if "GetMatchesBatch" in q:
@@ -469,10 +540,14 @@ async def test_collector_marks_single_match_graphql_error_for_retry_and_continue
             router.get(f"{DOTACONSTANTS_BASE_URL}/{fname}").mock(
                 return_value=httpx.Response(200, json=odota[fname.removesuffix(".json")])
             )
-        router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(return_value=httpx.Response(200, json=[]))
+        router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(
+            return_value=httpx.Response(200, json=[])
+        )
         router.get(f"{OPENDOTA_API_URL}/proMatches").mock(return_value=httpx.Response(200, json=[]))
         router.get(f"{OPENDOTA_API_URL}/live").mock(return_value=httpx.Response(200, json=[]))
-        router.get(f"{OPENDOTA_API_URL}/explorer").mock(return_value=httpx.Response(200, json={"rows": []}))
+        router.get(f"{OPENDOTA_API_URL}/explorer").mock(
+            return_value=httpx.Response(200, json={"rows": []})
+        )
 
         async with httpx.AsyncClient() as client:
             stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
@@ -545,7 +620,9 @@ async def test_opendota_public_unparsed_rejects_after_one_attempt_while_pro_retr
         body = json.loads(request.content.decode("utf-8"))
         q = body["query"]
         if "GetGameVersions" in q:
-            return httpx.Response(200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}})
+            return httpx.Response(
+                200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}}
+            )
         if "GetConstants" in q:
             return httpx.Response(200, json={"data": {"constants": consts}})
         if "GetMatchesBatch" in q:
@@ -572,10 +649,14 @@ async def test_opendota_public_unparsed_rejects_after_one_attempt_while_pro_retr
             router.get(f"{DOTACONSTANTS_BASE_URL}/{fname}").mock(
                 return_value=httpx.Response(200, json=odota[fname.removesuffix(".json")])
             )
-        router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(return_value=httpx.Response(200, json=[]))
+        router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(
+            return_value=httpx.Response(200, json=[])
+        )
         router.get(f"{OPENDOTA_API_URL}/proMatches").mock(return_value=httpx.Response(200, json=[]))
         router.get(f"{OPENDOTA_API_URL}/live").mock(return_value=httpx.Response(200, json=[]))
-        router.get(f"{OPENDOTA_API_URL}/explorer").mock(return_value=httpx.Response(200, json={"rows": []}))
+        router.get(f"{OPENDOTA_API_URL}/explorer").mock(
+            return_value=httpx.Response(200, json={"rows": []})
+        )
 
         async with httpx.AsyncClient() as client:
             stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
@@ -590,7 +671,11 @@ async def test_opendota_public_unparsed_rejects_after_one_attempt_while_pro_retr
                 parquet_dir=settings.parquet_dir,
             )
             discovery = DiscoveryEngine(
-                db=db, stratz=stratz, opendota=od, pro_min_delay_seconds=0, wall_clock=lambda: float(now_ts)
+                db=db,
+                stratz=stratz,
+                opendota=od,
+                pro_min_delay_seconds=0,
+                wall_clock=lambda: float(now_ts),
             )
             runner = CollectorRunner(
                 settings=settings,
@@ -606,8 +691,12 @@ async def test_opendota_public_unparsed_rejects_after_one_attempt_while_pro_retr
     assert summary.collected == 0
     assert summary.rejected == 1
     assert summary.retried == 1
-    pub_row = db._conn.execute("SELECT status, attempts, reject_reason FROM match_queue WHERE match_id = 9099201").fetchone()
-    pro_row = db._conn.execute("SELECT status, attempts, reject_reason FROM match_queue WHERE match_id = 9099202").fetchone()
+    pub_row = db._conn.execute(
+        "SELECT status, attempts, reject_reason FROM match_queue WHERE match_id = 9099201"
+    ).fetchone()
+    pro_row = db._conn.execute(
+        "SELECT status, attempts, reject_reason FROM match_queue WHERE match_id = 9099202"
+    ).fetchone()
     assert tuple(pub_row) == ("rejected", 1, "unparsed")
     assert tuple(pro_row) == ("pending", 1, "unparsed")
     db.close()
@@ -644,7 +733,9 @@ async def test_get_matches_batch_handles_partial_outcomes_and_rebuilt_fallback(
         body = json.loads(request.content.decode("utf-8"))
         q = body["query"]
         if "GetGameVersions" in q:
-            return httpx.Response(200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}})
+            return httpx.Response(
+                200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}}
+            )
         if "GetConstants" in q:
             return httpx.Response(200, json={"data": {"constants": consts}})
         if "GetMatchesBatch" in q:
@@ -687,10 +778,14 @@ async def test_get_matches_batch_handles_partial_outcomes_and_rebuilt_fallback(
             router.get(f"{DOTACONSTANTS_BASE_URL}/{fname}").mock(
                 return_value=httpx.Response(200, json=odota[fname.removesuffix(".json")])
             )
-        router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(return_value=httpx.Response(200, json=[]))
+        router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(
+            return_value=httpx.Response(200, json=[])
+        )
         router.get(f"{OPENDOTA_API_URL}/proMatches").mock(return_value=httpx.Response(200, json=[]))
         router.get(f"{OPENDOTA_API_URL}/live").mock(return_value=httpx.Response(200, json=[]))
-        router.get(f"{OPENDOTA_API_URL}/explorer").mock(return_value=httpx.Response(200, json={"rows": []}))
+        router.get(f"{OPENDOTA_API_URL}/explorer").mock(
+            return_value=httpx.Response(200, json={"rows": []})
+        )
 
         async with httpx.AsyncClient() as client:
             stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
@@ -705,7 +800,11 @@ async def test_get_matches_batch_handles_partial_outcomes_and_rebuilt_fallback(
                 parquet_dir=settings.parquet_dir,
             )
             discovery = DiscoveryEngine(
-                db=db, stratz=stratz, opendota=od, pro_min_delay_seconds=0, wall_clock=lambda: float(now_ts)
+                db=db,
+                stratz=stratz,
+                opendota=od,
+                pro_min_delay_seconds=0,
+                wall_clock=lambda: float(now_ts),
             )
             runner = CollectorRunner(
                 settings=settings,
@@ -724,8 +823,11 @@ async def test_get_matches_batch_handles_partial_outcomes_and_rebuilt_fallback(
     assert summary.retried == 2
     buffered_ids = sorted(r["match_id"] for r in db.fetch_buffered_matches(190))
     assert buffered_ids == [
-        9099401, 9099402, 9099403,
-        9099501, *range(9099504, 9099521),
+        9099401,
+        9099402,
+        9099403,
+        9099501,
+        *range(9099504, 9099521),
     ]
     # Rebuilt fallback must NOT consume attempts (all 3 collected on attempt 1)
     att_rows = db._conn.execute(
@@ -767,7 +869,9 @@ async def test_hf_flush_error_isolated_with_backoff_preserves_buffer(tmp_path: P
         body = json.loads(request.content.decode("utf-8"))
         q = body["query"]
         if "GetGameVersions" in q:
-            return httpx.Response(200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}})
+            return httpx.Response(
+                200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}}
+            )
         if "GetConstants" in q:
             return httpx.Response(200, json={"data": {"constants": consts}})
         if "GetMatchesBatch" in q:
@@ -822,10 +926,14 @@ async def test_hf_flush_error_isolated_with_backoff_preserves_buffer(tmp_path: P
             router.get(f"{DOTACONSTANTS_BASE_URL}/{fname}").mock(
                 return_value=httpx.Response(200, json=odota[fname.removesuffix(".json")])
             )
-        router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(return_value=httpx.Response(200, json=[]))
+        router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(
+            return_value=httpx.Response(200, json=[])
+        )
         router.get(f"{OPENDOTA_API_URL}/proMatches").mock(return_value=httpx.Response(200, json=[]))
         router.get(f"{OPENDOTA_API_URL}/live").mock(return_value=httpx.Response(200, json=[]))
-        router.get(f"{OPENDOTA_API_URL}/explorer").mock(return_value=httpx.Response(200, json={"rows": []}))
+        router.get(f"{OPENDOTA_API_URL}/explorer").mock(
+            return_value=httpx.Response(200, json={"rows": []})
+        )
 
         async with httpx.AsyncClient() as client:
             stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
@@ -840,7 +948,11 @@ async def test_hf_flush_error_isolated_with_backoff_preserves_buffer(tmp_path: P
                 parquet_dir=settings.parquet_dir,
             )
             discovery = DiscoveryEngine(
-                db=db, stratz=stratz, opendota=od, pro_min_delay_seconds=0, wall_clock=lambda: float(now_ts)
+                db=db,
+                stratz=stratz,
+                opendota=od,
+                pro_min_delay_seconds=0,
+                wall_clock=lambda: float(now_ts),
             )
             runner = CollectorRunner(
                 settings=settings,
@@ -990,7 +1102,9 @@ async def test_collector_e2e_with_steam_valve_datafeed_and_opendota_new_item_rec
         body = json.loads(request.content.decode("utf-8"))
         q = body["query"]
         if "GetGameVersions" in q:
-            return httpx.Response(200, json={"data": {"constants": {"gameVersions": consts_190["gameVersions"]}}})
+            return httpx.Response(
+                200, json={"data": {"constants": {"gameVersions": consts_190["gameVersions"]}}}
+            )
         if "GetConstants" in q:
             return httpx.Response(200, json={"data": {"constants": consts_190}})
         if "GetPlayersMatches" in q:
@@ -1000,7 +1114,13 @@ async def test_collector_e2e_with_steam_valve_datafeed_and_opendota_new_item_rec
                     "data": {
                         "p0": {
                             "matches": [
-                                {"id": pub_mid, "durationSeconds": 2100, "gameMode": "ALL_PICK_RANKED", "startDateTime": now_ts - 1200, "parsedDateTime": now_ts - 100}
+                                {
+                                    "id": pub_mid,
+                                    "durationSeconds": 2100,
+                                    "gameMode": "ALL_PICK_RANKED",
+                                    "startDateTime": now_ts - 1200,
+                                    "parsedDateTime": now_ts - 100,
+                                }
                             ]
                         }
                     }
@@ -1008,7 +1128,9 @@ async def test_collector_e2e_with_steam_valve_datafeed_and_opendota_new_item_rec
             )
         if "GetMatchesBatch" in q:
             aliases = re.findall(r"(m\d+):\s*match\(id:\s*(\d+)\)", q)
-            return httpx.Response(200, json={"data": {a: stratz_matches.get(int(mid)) for a, mid in aliases}})
+            return httpx.Response(
+                200, json={"data": {a: stratz_matches.get(int(mid)) for a, mid in aliases}}
+            )
         if "GetMatch" in q:
             mid = int(body["variables"]["id"])
             return httpx.Response(200, json={"data": {"match": stratz_matches.get(mid)}})
@@ -1029,7 +1151,15 @@ async def test_collector_e2e_with_steam_valve_datafeed_and_opendota_new_item_rec
         if ep == "herolist":
             return httpx.Response(
                 200,
-                json={"result": {"data": {"heroes": [{"id": 1, "name": "npc_dota_hero_antimage", "name_loc": "Anti-Mage"}]}}},
+                json={
+                    "result": {
+                        "data": {
+                            "heroes": [
+                                {"id": 1, "name": "npc_dota_hero_antimage", "name_loc": "Anti-Mage"}
+                            ]
+                        }
+                    }
+                },
             )
         if ep == "herodata":
             return httpx.Response(
@@ -1045,12 +1175,54 @@ async def test_collector_e2e_with_steam_valve_datafeed_and_opendota_new_item_rec
                                     "primary_attr": 1,
                                     "attack_capability": 1,
                                     "abilities": [
-                                        {"id": 5003, "name": "antimage_mana_break", "name_loc": "Mana Break", "max_level": 4, "ability_is_innate": False, "ability_is_granted_by_scepter": False, "ability_is_granted_by_shard": False, "behavior": "2"},
-                                        {"id": 5004, "name": "antimage_blink", "name_loc": "Blink", "max_level": 4, "ability_is_innate": False, "ability_is_granted_by_scepter": False, "ability_is_granted_by_shard": False, "behavior": "16"},
-                                        {"id": 7314, "name": "antimage_counterspell", "name_loc": "Counterspell", "max_level": 4, "ability_is_innate": False, "ability_is_granted_by_scepter": False, "ability_is_granted_by_shard": False, "behavior": "4"},
-                                        {"id": 5006, "name": "antimage_mana_void", "name_loc": "Mana Void", "max_level": 3, "ability_is_innate": False, "ability_is_granted_by_scepter": False, "ability_is_granted_by_shard": False, "behavior": "8"},
+                                        {
+                                            "id": 5003,
+                                            "name": "antimage_mana_break",
+                                            "name_loc": "Mana Break",
+                                            "max_level": 4,
+                                            "ability_is_innate": False,
+                                            "ability_is_granted_by_scepter": False,
+                                            "ability_is_granted_by_shard": False,
+                                            "behavior": "2",
+                                        },
+                                        {
+                                            "id": 5004,
+                                            "name": "antimage_blink",
+                                            "name_loc": "Blink",
+                                            "max_level": 4,
+                                            "ability_is_innate": False,
+                                            "ability_is_granted_by_scepter": False,
+                                            "ability_is_granted_by_shard": False,
+                                            "behavior": "16",
+                                        },
+                                        {
+                                            "id": 7314,
+                                            "name": "antimage_counterspell",
+                                            "name_loc": "Counterspell",
+                                            "max_level": 4,
+                                            "ability_is_innate": False,
+                                            "ability_is_granted_by_scepter": False,
+                                            "ability_is_granted_by_shard": False,
+                                            "behavior": "4",
+                                        },
+                                        {
+                                            "id": 5006,
+                                            "name": "antimage_mana_void",
+                                            "name_loc": "Mana Void",
+                                            "max_level": 3,
+                                            "ability_is_innate": False,
+                                            "ability_is_granted_by_scepter": False,
+                                            "ability_is_granted_by_shard": False,
+                                            "behavior": "8",
+                                        },
                                     ],
-                                    "talents": [{"id": 1495, "name": "special_bonus_hp_regen_3", "name_loc": "+3 Health Regen"}],
+                                    "talents": [
+                                        {
+                                            "id": 1495,
+                                            "name": "special_bonus_hp_regen_3",
+                                            "name_loc": "+3 Health Regen",
+                                        }
+                                    ],
                                 }
                             ]
                         }
@@ -1064,10 +1236,30 @@ async def test_collector_e2e_with_steam_valve_datafeed_and_opendota_new_item_rec
                     "result": {
                         "data": {
                             "itemabilities": [
-                                {"id": 63, "name": "item_power_treads", "neutral_item_tier": -1, "recipes": []},
-                                {"id": 563, "name": "item_recipe_power_treads", "neutral_item_tier": -1, "recipes": [{"items": [29, 25]}]},
-                                {"id": 1953, "name": "item_berserkers_sabatons", "neutral_item_tier": -1, "recipes": []},
-                                {"id": 1952, "name": "item_recipe_berserkers_sabatons", "neutral_item_tier": -1, "recipes": [{"items": [50, 151]}]},
+                                {
+                                    "id": 63,
+                                    "name": "item_power_treads",
+                                    "neutral_item_tier": -1,
+                                    "recipes": [],
+                                },
+                                {
+                                    "id": 563,
+                                    "name": "item_recipe_power_treads",
+                                    "neutral_item_tier": -1,
+                                    "recipes": [{"items": [29, 25]}],
+                                },
+                                {
+                                    "id": 1953,
+                                    "name": "item_berserkers_sabatons",
+                                    "neutral_item_tier": -1,
+                                    "recipes": [],
+                                },
+                                {
+                                    "id": 1952,
+                                    "name": "item_recipe_berserkers_sabatons",
+                                    "neutral_item_tier": -1,
+                                    "recipes": [{"items": [50, 151]}],
+                                },
                             ]
                         }
                     }
@@ -1076,8 +1268,44 @@ async def test_collector_e2e_with_steam_valve_datafeed_and_opendota_new_item_rec
         if ep == "itemdata":
             iid = int(request.url.params["item_id"])
             if iid == 63:
-                return httpx.Response(200, json={"result": {"data": {"items": [{"id": 63, "name": "item_power_treads", "name_loc": "Power Treads", "item_cost": 1400, "item_quality": 2, "item_neutral_tier": 4294967295}]}}})
-            return httpx.Response(200, json={"result": {"data": {"items": [{"id": 1953, "name": "item_berserkers_sabatons", "name_loc": "Sabatons of Mordiggian", "item_cost": 5950, "item_quality": 1, "item_neutral_tier": 4294967295}]}}})
+                return httpx.Response(
+                    200,
+                    json={
+                        "result": {
+                            "data": {
+                                "items": [
+                                    {
+                                        "id": 63,
+                                        "name": "item_power_treads",
+                                        "name_loc": "Power Treads",
+                                        "item_cost": 1400,
+                                        "item_quality": 2,
+                                        "item_neutral_tier": 4294967295,
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "data": {
+                            "items": [
+                                {
+                                    "id": 1953,
+                                    "name": "item_berserkers_sabatons",
+                                    "name_loc": "Sabatons of Mordiggian",
+                                    "item_cost": 5950,
+                                    "item_quality": 1,
+                                    "item_neutral_tier": 4294967295,
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
         if ep == "abilitylist":
             return httpx.Response(200, json={"result": {"data": {"itemabilities": []}}})
         if ep == "patchnotes":
@@ -1101,15 +1329,26 @@ async def test_collector_e2e_with_steam_valve_datafeed_and_opendota_new_item_rec
             router.get(f"{DOTACONSTANTS_BASE_URL}/{fname}").mock(
                 return_value=httpx.Response(200, json=odota[fname.removesuffix(".json")])
             )
-        router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(return_value=httpx.Response(200, json=[]))
+        router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(
+            return_value=httpx.Response(200, json=[])
+        )
         router.get(f"{OPENDOTA_API_URL}/proMatches").mock(
             return_value=httpx.Response(
                 200,
-                json=[{"match_id": pro_mid, "start_time": now_ts - 1200, "duration": 2100, "leagueid": 20511}],
+                json=[
+                    {
+                        "match_id": pro_mid,
+                        "start_time": now_ts - 1200,
+                        "duration": 2100,
+                        "leagueid": 20511,
+                    }
+                ],
             )
         )
         router.get(f"{OPENDOTA_API_URL}/live").mock(return_value=httpx.Response(200, json=[]))
-        router.get(f"{OPENDOTA_API_URL}/explorer").mock(return_value=httpx.Response(200, json={"rows": []}))
+        router.get(f"{OPENDOTA_API_URL}/explorer").mock(
+            return_value=httpx.Response(200, json={"rows": []})
+        )
         router.get(f"{OPENDOTA_API_URL}/matches/{pro_mid}").mock(
             return_value=httpx.Response(
                 200,
@@ -1127,16 +1366,24 @@ async def test_collector_e2e_with_steam_valve_datafeed_and_opendota_new_item_rec
         router.get(f"{STEAM_API_BASE_URL}/IDOTA2Match_570/GetTopLiveGame/v1/").mock(
             return_value=httpx.Response(
                 200,
-                json={"game_list": [{"match_id": "9096999", "lobby_type": 7, "players": [{"account_id": 500001}]}]},
+                json={
+                    "game_list": [
+                        {
+                            "match_id": "9096999",
+                            "lobby_type": 7,
+                            "players": [{"account_id": 500001}],
+                        }
+                    ]
+                },
             )
         )
         router.get(f"{STEAM_API_BASE_URL}/IDOTA2Match_570/GetLiveLeagueGames/v1/").mock(
             return_value=httpx.Response(200, json={"result": {"games": []}})
         )
-        router.get(
-            f"{STEAM_API_BASE_URL}/IDOTA2Match_570/GetMatchHistoryBySequenceNum/v1/"
-        ).mock(
-            return_value=httpx.Response(200, json={"result": {"status": 1, "matches": steam_payloads}})
+        router.get(f"{STEAM_API_BASE_URL}/IDOTA2Match_570/GetMatchHistoryBySequenceNum/v1/").mock(
+            return_value=httpx.Response(
+                200, json={"result": {"status": 1, "matches": steam_payloads}}
+            )
         )
 
         async with httpx.AsyncClient() as client:
@@ -1192,7 +1439,9 @@ async def test_collector_e2e_with_steam_valve_datafeed_and_opendota_new_item_rec
     rows = tbl.to_pylist()
     assert len(rows) == 2
     for row in rows:
-        for slot_aids, slot_ranks in zip(row["ability_learn_ids"], row["ability_learn_ranks"], strict=True):
+        for slot_aids, slot_ranks in zip(
+            row["ability_learn_ids"], row["ability_learn_ranks"], strict=True
+        ):
             assert 0 not in slot_aids
             assert all(r >= 1 for r in slot_ranks)
     pro_row = next(r for r in rows if r["match_id"] == pro_mid)
@@ -1251,6 +1500,7 @@ async def test_opendota_missing_item_recovery_quota_tiers_for_pub_and_pro(
     od_calls: list[int] = []
     with respx.mock(assert_all_called=False) as router:
         for mid in (pub_mid, pro_mid):
+
             def _make_handler(m_id: int):
                 def _handler(request: httpx.Request) -> httpx.Response:
                     od_calls.append(m_id)
@@ -1258,9 +1508,15 @@ async def test_opendota_missing_item_recovery_quota_tiers_for_pub_and_pro(
                         200,
                         json={
                             "match_id": m_id,
-                            "players": [{"player_slot": 0, "purchase_log": [{"time": 1500, "key": "berserkers_sabatons"}]}],
+                            "players": [
+                                {
+                                    "player_slot": 0,
+                                    "purchase_log": [{"time": 1500, "key": "berserkers_sabatons"}],
+                                }
+                            ],
                         },
                     )
+
                 return _handler
 
             router.get(f"{OPENDOTA_API_URL}/matches/{mid}").mock(side_effect=_make_handler(mid))
@@ -1278,7 +1534,9 @@ async def test_opendota_missing_item_recovery_quota_tiers_for_pub_and_pro(
             )
 
             # 1. Plenty of quota (>= 400/day, >= 15/min) -> pub match recovers missing new item
-            od_full = OpenDotaClient(build_opendota_rate_limiter(rpm=50, rpd=1000), http_client=client)
+            od_full = OpenDotaClient(
+                build_opendota_rate_limiter(rpm=50, rpd=1000), http_client=client
+            )
             runner_full = CollectorRunner(
                 settings=settings,
                 db=db,
@@ -1295,7 +1553,9 @@ async def test_opendota_missing_item_recovery_quota_tiers_for_pub_and_pro(
             assert od_calls == [pub_mid]
 
             # 2. Tighter daily budget (< 400/day, >= 100/day) -> pub skips, pro still fetches
-            od_mid_rl = OpenDotaClient(build_opendota_rate_limiter(rpm=50, rpd=200), http_client=client)
+            od_mid_rl = OpenDotaClient(
+                build_opendota_rate_limiter(rpm=50, rpd=200), http_client=client
+            )
             runner_mid = CollectorRunner(
                 settings=settings,
                 db=db,
@@ -1363,6 +1623,7 @@ async def test_ensure_queue_has_matches_respects_discovery_intervals_when_queue_
 
     counts = {"public": 0, "pro": 0, "steam_live": 0}
     with respx.mock(assert_all_called=False) as router:
+
         def _count_public(_req: httpx.Request) -> httpx.Response:
             counts["public"] += 1
             return httpx.Response(200, json=[])
@@ -1378,14 +1639,18 @@ async def test_ensure_queue_has_matches_respects_discovery_intervals_when_queue_
         router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(side_effect=_count_public)
         router.get(f"{OPENDOTA_API_URL}/proMatches").mock(side_effect=_count_pro)
         router.get(f"{OPENDOTA_API_URL}/live").mock(return_value=httpx.Response(200, json=[]))
-        router.get(f"{OPENDOTA_API_URL}/explorer").mock(return_value=httpx.Response(200, json={"rows": []}))
+        router.get(f"{OPENDOTA_API_URL}/explorer").mock(
+            return_value=httpx.Response(200, json={"rows": []})
+        )
         router.get(f"{STEAM_API_BASE_URL}/IDOTA2Match_570/GetTopLiveGame/v1/").mock(
             side_effect=_count_steam_live
         )
         router.get(f"{STEAM_API_BASE_URL}/IDOTA2Match_570/GetLiveLeagueGames/v1/").mock(
             return_value=httpx.Response(200, json={"result": {"games": []}})
         )
-        router.post(STRATZ_GRAPHQL_URL).mock(return_value=httpx.Response(200, json={"data": {"p0": {"matches": []}}}))
+        router.post(STRATZ_GRAPHQL_URL).mock(
+            return_value=httpx.Response(200, json={"data": {"p0": {"matches": []}}})
+        )
         router.get(f"{STEAM_API_BASE_URL}/IDOTA2Match_570/GetMatchHistory/v1/").mock(
             return_value=httpx.Response(200, json={"result": {"status": 1, "matches": []}})
         )
@@ -1504,9 +1769,7 @@ async def test_runner_auth_fail_fast_stratz_json_redaction_and_opendota_transien
     )
 
     with respx.mock(assert_all_called=False) as router:
-        router.post(STRATZ_GRAPHQL_URL).mock(
-            return_value=httpx.Response(401, text="Unauthorized")
-        )
+        router.post(STRATZ_GRAPHQL_URL).mock(return_value=httpx.Response(401, text="Unauthorized"))
         async with httpx.AsyncClient() as client:
             stratz = StratzClient(secret_tok, build_stratz_rate_limiter(), http_client=client)
             od = OpenDotaClient(build_opendota_rate_limiter(), http_client=client)
@@ -1651,6 +1914,7 @@ async def test_pro_retry_allowance_pub_od_cap_and_steam_partial_batch_preservati
         p["abilities"] = [{"abilityId": 5003, "time": -50, "level": 0, "isTalent": False}]
 
     with respx.mock(assert_all_called=False) as router:
+
         def _od_handler(request: httpx.Request) -> httpx.Response:
             mid = int(request.url.path.rsplit("/", 1)[-1])
             od_calls.append(mid)

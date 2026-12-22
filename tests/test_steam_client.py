@@ -37,19 +37,23 @@ async def test_steam_seq_num_coalescing_and_miss_fallback() -> None:
         if start == 1085 and req_n == 1:
             return httpx.Response(
                 200,
-                json={"result": {"status": 1, "matches": [{"match_id": 9003, "match_seq_num": 1085}]}},
+                json={
+                    "result": {"status": 1, "matches": [{"match_id": 9003, "match_seq_num": 1085}]}
+                },
             )
         if start == 2000 and req_n == 1:
             return httpx.Response(
                 200,
-                json={"result": {"status": 1, "matches": [{"match_id": 9004, "match_seq_num": 2000}]}},
+                json={
+                    "result": {"status": 1, "matches": [{"match_id": 9004, "match_seq_num": 2000}]}
+                },
             )
         raise AssertionError(f"Unexpected call start={start}, req={req_n}")
 
     with respx.mock:
-        respx.get(
-            f"{STEAM_API_BASE_URL}/IDOTA2Match_570/GetMatchHistoryBySequenceNum/v1/"
-        ).mock(side_effect=handler)
+        respx.get(f"{STEAM_API_BASE_URL}/IDOTA2Match_570/GetMatchHistoryBySequenceNum/v1/").mock(
+            side_effect=handler
+        )
         async with httpx.AsyncClient() as http_client:
             steam = SteamClient(
                 api_key="dummy_steam_key",
@@ -73,19 +77,38 @@ async def test_steam_private_history_and_live_endpoints() -> None:
         respx.get(f"{STEAM_API_BASE_URL}/IDOTA2Match_570/GetMatchHistory/v1/").mock(
             return_value=httpx.Response(
                 200,
-                json={"result": {"status": 15, "statusDetail": "Cannot get match history for a user that hasn't allowed it"}},
+                json={
+                    "result": {
+                        "status": 15,
+                        "statusDetail": "Cannot get match history for a user that hasn't allowed it",
+                    }
+                },
             )
         )
         respx.get(f"{STEAM_API_BASE_URL}/IDOTA2Match_570/GetTopLiveGame/v1/").mock(
             return_value=httpx.Response(
                 200,
-                json={"game_list": [{"match_id": "9096001", "lobby_type": 7, "players": [{"account_id": 111}]}]},
+                json={
+                    "game_list": [
+                        {"match_id": "9096001", "lobby_type": 7, "players": [{"account_id": 111}]}
+                    ]
+                },
             )
         )
         respx.get(f"{STEAM_API_BASE_URL}/IDOTA2Match_570/GetLiveLeagueGames/v1/").mock(
             return_value=httpx.Response(
                 200,
-                json={"result": {"games": [{"match_id": 9096002, "league_id": 20511, "players": [{"account_id": 222, "team": 0}]}]}},
+                json={
+                    "result": {
+                        "games": [
+                            {
+                                "match_id": 9096002,
+                                "league_id": 20511,
+                                "players": [{"account_id": 222, "team": 0}],
+                            }
+                        ]
+                    }
+                },
             )
         )
 
@@ -108,9 +131,7 @@ async def test_steam_redacts_api_key_on_errors_and_respects_day_cap() -> None:
     secret = "TEST_SECRET_STEAM_KEY_98765"
 
     def err_handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError(
-            f"failed connecting with key={secret}", request=request
-        )
+        raise httpx.ConnectError(f"failed connecting with key={secret}", request=request)
 
     with respx.mock:
         respx.get(f"{STEAM_API_BASE_URL}/IGCVersion_570/GetServerVersion/v1/").mock(
@@ -164,7 +185,9 @@ async def test_steam_redacts_api_key_on_errors_and_respects_day_cap() -> None:
             import collector.clients.steam as steam_mod
 
             orig_wait = steam_mod.wait_exponential_jitter
-            steam_mod.wait_exponential_jitter = lambda **kwargs: orig_wait(multiplier=0.001, max=0.001)
+            steam_mod.wait_exponential_jitter = lambda **kwargs: orig_wait(
+                multiplier=0.001, max=0.001
+            )
             try:
                 with pytest.raises(SteamTransientError) as trans_exc:
                     await steam.get_server_version()
@@ -182,7 +205,9 @@ async def test_steam_seq_batch_preserves_partial_results_on_single_cluster_failu
         if start == 1000:
             return httpx.Response(
                 200,
-                json={"result": {"status": 1, "matches": [{"match_id": 9001, "match_seq_num": 1000}]}},
+                json={
+                    "result": {"status": 1, "matches": [{"match_id": 9001, "match_seq_num": 1000}]}
+                },
             )
         return httpx.Response(503, text="service unavailable")
 

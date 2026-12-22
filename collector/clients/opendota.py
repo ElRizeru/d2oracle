@@ -69,9 +69,7 @@ class OpenDotaClient:
             with attempt:
                 await self.rate_limiter.acquire()
                 try:
-                    resp = await self._client.get(
-                        url, params=req_params or None, timeout=25.0
-                    )
+                    resp = await self._client.get(url, params=req_params or None, timeout=25.0)
                 except httpx.HTTPError as exc:
                     raise OpenDotaTransientError(
                         self._redact(f"OpenDota request error on {path}: {exc}")

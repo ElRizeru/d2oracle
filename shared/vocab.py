@@ -17,9 +17,7 @@ from shared.dotaconstants import normalize_steam_cdn_url
 SPECIAL_ITEM_TOKENS: dict[str, int] = {"<PAD>": 0, "<BOS>": 1, "<EOS>": 2}
 
 # Intermediate pure-stat recipe components >= 800 gold that are never final build slots.
-INTERMEDIATE_COMPONENT_NAMES: frozenset[str] = frozenset(
-    {"pers", "oblivion_staff", "soul_booster"}
-)
+INTERMEDIATE_COMPONENT_NAMES: frozenset[str] = frozenset({"pers", "oblivion_staff", "soul_booster"})
 
 # Non-crafted or special-qual iconic slots that belong in hero key builds.
 ICONIC_NON_CREATED_ITEMS: frozenset[str] = frozenset(
@@ -414,21 +412,13 @@ def _build_ability_lookup(
     for aid in sorted(all_ids):
         vab = valve_ab_by_id.get(aid, {})
         sab = stratz_by_id.get(aid, {})
-        name = (
-            vab.get("name")
-            or sab.get("name")
-            or id_to_name_od.get(aid)
-            or f"ability_{aid}"
-        )
+        name = vab.get("name") or sab.get("name") or id_to_name_od.get(aid) or f"ability_{aid}"
         od_ab = od_abilities.get(name) or {}
 
-        is_talent = (
-            aid != ATTRIBUTE_BONUS_ABILITY_ID
-            and (
-                aid in valve_talent_names
-                or bool(sab.get("isTalent"))
-                or str(name).startswith("special_bonus_")
-            )
+        is_talent = aid != ATTRIBUTE_BONUS_ABILITY_ID and (
+            aid in valve_talent_names
+            or bool(sab.get("isTalent"))
+            or str(name).startswith("special_bonus_")
         )
 
         hero_entry = valve_hero_ab_by_id.get(aid)
@@ -471,8 +461,7 @@ def _build_ability_lookup(
                 and not ("Hidden" in behaviors and name not in LINKED_ABILITY_NAME_ALIASES)
             )
             is_ultimate = is_levelable and (
-                name in EXPLICIT_ULTIMATE_ABILITY_NAMES
-                or _ability_has_three_level_array(od_ab)
+                name in EXPLICIT_ULTIMATE_ABILITY_NAMES or _ability_has_three_level_array(od_ab)
             )
 
         lang_name = (sab.get("language") or {}).get("displayName")
@@ -489,7 +478,12 @@ def _build_ability_lookup(
             display_name = str(name)
 
         img = normalize_steam_cdn_url(od_ab.get("img"))
-        if img is None and not is_talent and aid != ATTRIBUTE_BONUS_ABILITY_ID and not str(name).startswith("ability_"):
+        if (
+            img is None
+            and not is_talent
+            and aid != ATTRIBUTE_BONUS_ABILITY_ID
+            and not str(name).startswith("ability_")
+        ):
             img = f"{STEAM_CDN_BASE_URL}/apps/dota2/images/dota_react/abilities/{name}.png"
 
         merged[aid] = {
@@ -620,7 +614,11 @@ def _build_heroes_section(
             ab_name = (ability_meta.get(aid) or {}).get("name") or ""
             for extra_nm in (
                 *(reverse_aliases.get(ab_name) or []),
-                *([LINKED_ABILITY_NAME_ALIASES[ab_name]] if ab_name in LINKED_ABILITY_NAME_ALIASES else []),
+                *(
+                    [LINKED_ABILITY_NAME_ALIASES[ab_name]]
+                    if ab_name in LINKED_ABILITY_NAME_ALIASES
+                    else []
+                ),
             ):
                 extra_id = ability_name_to_id.get(extra_nm)
                 if extra_id is not None:
@@ -631,8 +629,12 @@ def _build_heroes_section(
         levelable_ids = [
             aid for aid in skill_ids if (ability_meta.get(aid) or {}).get("is_levelable", True)
         ]
-        if hid != INVOKER_HERO_ID and levelable_ids and not any(
-            (ability_meta.get(aid) or {}).get("is_ultimate", False) for aid in levelable_ids
+        if (
+            hid != INVOKER_HERO_ID
+            and levelable_ids
+            and not any(
+                (ability_meta.get(aid) or {}).get("is_ultimate", False) for aid in levelable_ids
+            )
         ):
             ability_meta[levelable_ids[-1]]["is_ultimate"] = True
 
@@ -778,7 +780,9 @@ def _build_items_section(
 ) -> dict[str, Any]:
     od_items = dotaconstants.get("items") or {}
     od_by_id: dict[int, dict[str, Any]] = {
-        int(v["id"]): v for v in od_items.values() if isinstance(v, dict) and v.get("id") is not None
+        int(v["id"]): v
+        for v in od_items.values()
+        if isinstance(v, dict) and v.get("id") is not None
     }
     stratz_by_short: dict[str, dict[str, Any]] = {
         it["shortName"]: it for it in stratz_items if it.get("shortName")
@@ -794,16 +798,16 @@ def _build_items_section(
     if valve_datafeed is not None and valve_datafeed.get("itemdata"):
         valve_itemlist = list(valve_datafeed.get("itemlist") or [])
         valve_itemlist_by_id = {
-            int(x["id"]): x for x in valve_itemlist if isinstance(x, dict) and x.get("id") is not None
+            int(x["id"]): x
+            for x in valve_itemlist
+            if isinstance(x, dict) and x.get("id") is not None
         }
         valve_by_short = {
             str(x["name"]).removeprefix("item_"): x
             for x in valve_itemlist
             if isinstance(x, dict) and x.get("name") and x.get("id") is not None
         }
-        valve_itemdata = {
-            int(k): v for k, v in (valve_datafeed.get("itemdata") or {}).items()
-        }
+        valve_itemdata = {int(k): v for k, v in (valve_datafeed.get("itemdata") or {}).items()}
         patch_item_ids = {int(x) for x in (valve_datafeed.get("patch_item_ids") or [])}
         created_ids, recipe_comp_ids = _extract_valve_recipe_graph(valve_itemlist)
 
@@ -836,9 +840,7 @@ def _build_items_section(
             od_qual = od_v.get("qual")
             v_qual = vit.get("item_quality")
             is_iconic = short in ICONIC_NON_CREATED_ITEMS
-            if not is_iconic and (
-                v_qual in (0, 6) or od_qual in {"consumable", "secret_shop"}
-            ):
+            if not is_iconic and (v_qual in (0, 6) or od_qual in {"consumable", "secret_shop"}):
                 continue
 
             is_created = (item_id in created_ids) or bool(od_v.get("created"))
@@ -945,15 +947,17 @@ def _build_items_section(
                 raw_cid = comp
             else:
                 comp_item = (
-                    valve_by_short.get(comp)
-                    or od_items.get(comp)
-                    or stratz_by_short.get(comp)
+                    valve_by_short.get(comp) or od_items.get(comp) or stratz_by_short.get(comp)
                 )
                 if not isinstance(comp_item, dict) or comp_item.get("id") is None:
                     continue
                 raw_cid = int(comp_item["id"])
             canon_cid = int(aliases.get(str(raw_cid), raw_cid))
-            if str(canon_cid) in by_id and canon_cid != int(iid_str) and canon_cid not in seen_comps:
+            if (
+                str(canon_cid) in by_id
+                and canon_cid != int(iid_str)
+                and canon_cid not in seen_comps
+            ):
                 seen_comps.add(canon_cid)
                 built_from.append(canon_cid)
         if built_from:
@@ -1074,7 +1078,10 @@ def extract_key_item_purchases(
             for i, comp_id in enumerate(key_ids):
                 if i == j or i in drop_indices:
                     continue
-                if comp_id in comp_set and abs(t_parent - key_times[i]) <= INSTANT_COMPONENT_COMBINE_WINDOW_SEC:
+                if (
+                    comp_id in comp_set
+                    and abs(t_parent - key_times[i]) <= INSTANT_COMPONENT_COMBINE_WINDOW_SEC
+                ):
                     drop_indices.add(i)
         if drop_indices:
             key_ids = [kid for idx, kid in enumerate(key_ids) if idx not in drop_indices]

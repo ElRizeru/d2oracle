@@ -84,9 +84,7 @@ class HFDatasetStorage:
         wait=wait_exponential_jitter(initial=1.0, max=10.0),
         reraise=True,
     )
-    def _upload_file_sync(
-        self, local_path: Path, path_in_repo: str, commit_message: str
-    ) -> str:
+    def _upload_file_sync(self, local_path: Path, path_in_repo: str, commit_message: str) -> str:
         return self._api.upload_file(
             path_or_fileobj=str(local_path),
             path_in_repo=path_in_repo,
@@ -101,9 +99,7 @@ class HFDatasetStorage:
         wait=wait_exponential_jitter(initial=1.0, max=10.0),
         reraise=True,
     )
-    def _create_commit_sync(
-        self, operations: list[CommitOperationAdd], commit_message: str
-    ) -> Any:
+    def _create_commit_sync(self, operations: list[CommitOperationAdd], commit_message: str) -> Any:
         return self._api.create_commit(
             repo_id=self.repo_id,
             repo_type="dataset",
@@ -237,9 +233,7 @@ class HFDatasetStorage:
         logger.info("Replaced repaired shard %s (%d rows)", path_in_repo, shard_meta["num_rows"])
         return manifest
 
-    async def upload_vocab(
-        self, gv_id: int, gv_name: str, vocab: dict[str, Any]
-    ) -> str:
+    async def upload_vocab(self, gv_id: int, gv_name: str, vocab: dict[str, Any]) -> str:
         prefix = patch_data_prefix(gv_id, gv_name)
         path_in_repo = f"{prefix}/vocab.json"
         with tempfile.TemporaryDirectory() as tmpdir:

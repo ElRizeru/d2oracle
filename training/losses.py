@@ -54,9 +54,9 @@ def build_masked_item_target_distribution(
     allowed = torch.zeros_like(one_hot)
     allowed[..., 3:] = 1.0
     if item_input_ids is not None:
-        in_oh = F.one_hot(
-            item_input_ids.clamp(min=0, max=v_size - 1), num_classes=v_size
-        ).to(torch.float32)
+        in_oh = F.one_hot(item_input_ids.clamp(min=0, max=v_size - 1), num_classes=v_size).to(
+            torch.float32
+        )
         already_bought = (in_oh.cumsum(dim=2) > 0.5).to(torch.float32)
         allowed = allowed * (1.0 - already_bought)
 
@@ -77,7 +77,9 @@ def compute_multitask_loss_tensors(
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute weighted multi-task loss and detached tensor scalars without CPU-GPU sync."""
     if stage_mode not in ("all", "stage1", "stage2"):
-        raise ValueError(f"Invalid stage_mode={stage_mode!r}; expected 'all', 'stage1', or 'stage2'")
+        raise ValueError(
+            f"Invalid stage_mode={stage_mode!r}; expected 'all', 'stage1', or 'stage2'"
+        )
 
     win_logit = outputs["win_logit"].squeeze(-1).float()
     device = win_logit.device
@@ -94,9 +96,7 @@ def compute_multitask_loss_tensors(
         win_smooth = float(cfg.win_label_smoothing)
         if win_smooth > 0.0:
             win_target = win_target * (1.0 - win_smooth) + 0.5 * win_smooth
-        win_loss_vec = F.binary_cross_entropy_with_logits(
-            win_logit, win_target, reduction="none"
-        )
+        win_loss_vec = F.binary_cross_entropy_with_logits(win_logit, win_target, reduction="none")
         loss_win = _weighted_masked_mean(win_loss_vec, torch.ones_like(win_loss_vec), sample_weight)
 
         quantiles = torch.tensor([0.25, 0.50, 0.75], device=device, dtype=torch.float32)
@@ -180,9 +180,7 @@ def compute_multitask_loss_tensors(
         lead10_err = F.smooth_l1_loss(
             lead10_diff, torch.zeros_like(lead10_diff), reduction="none", beta=0.5
         )
-        loss_lead10 = _weighted_masked_mean(
-            lead10_err, batch["lead10_mask"].float(), sample_weight
-        )
+        loss_lead10 = _weighted_masked_mean(lead10_err, batch["lead10_mask"].float(), sample_weight)
 
         stage1_total = (
             cfg.w_win * loss_win
@@ -215,9 +213,9 @@ def compute_multitask_loss_tensors(
         ).view(1, 1, 4)
         # Wider quadratic zone (beta=2.0) on right-skewed / zero-inflated tower_dpm & hero_hpm
         # avoids collapsing conditional healing/building rates toward 0 median.
-        combat_beta = torch.tensor(
-            (0.8, 2.0, 0.8, 2.0), device=device, dtype=torch.float32
-        ).view(1, 1, 4)
+        combat_beta = torch.tensor((0.8, 2.0, 0.8, 2.0), device=device, dtype=torch.float32).view(
+            1, 1, 4
+        )
         combat_diff = (
             outputs["combat_rates"].float() - batch["combat_rates"].float()
         ) / combat_scale
@@ -231,7 +229,9 @@ def compute_multitask_loss_tensors(
             combat_rate_err, batch["combat_rate_mask"].float(), sample_weight
         )
 
-        log_pred_shares = F.log_softmax(outputs["combat_share_logits"].float(), dim=2)  # [B, 2, 5, 4]
+        log_pred_shares = F.log_softmax(
+            outputs["combat_share_logits"].float(), dim=2
+        )  # [B, 2, 5, 4]
         target_shares = batch["combat_shares"].float()
         kl_elem = torch.where(
             target_shares > 1e-8,
@@ -249,8 +249,7 @@ def compute_multitask_loss_tensors(
             dtype=torch.float32,
         ).view(1, 1, 6, 1)
         econ_err_norm = (
-            batch["econ_kda_targets"].float().unsqueeze(-1)
-            - outputs["econ_kda_quantiles"].float()
+            batch["econ_kda_targets"].float().unsqueeze(-1) - outputs["econ_kda_quantiles"].float()
         ) / econ_scale
         econ_pinball = torch.maximum(quantiles * econ_err_norm, (quantiles - 1.0) * econ_err_norm)
         loss_econ_kda = _weighted_masked_mean(
@@ -434,7 +433,9 @@ def compute_batch_metric_tensors(
     metrics["win_acc"] = ((win_pred == rw).to(torch.float32).sum(), ones_m.sum())
     metrics["win_brier"] = (((win_prob - rw) ** 2).sum(), ones_m.sum())
 
-    dur_abs = torch.abs(outputs["duration_quantiles"][:, 1] - batch["duration_min"].to(torch.float32))
+    dur_abs = torch.abs(
+        outputs["duration_quantiles"][:, 1] - batch["duration_min"].to(torch.float32)
+    )
     metrics["dur_p50_mae"] = (dur_abs.sum(), ones_m.sum())
 
     is_pro_meta = batch.get("is_pro_meta")

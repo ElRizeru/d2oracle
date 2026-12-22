@@ -67,7 +67,9 @@ async def test_patch_auto_switch_flushes_old_buffer_rebuilds_vocab_and_resets_qu
     def stratz_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         if "GetGameVersions" in body["query"]:
-            return httpx.Response(200, json={"data": {"constants": {"gameVersions": new_consts["gameVersions"]}}})
+            return httpx.Response(
+                200, json={"data": {"constants": {"gameVersions": new_consts["gameVersions"]}}}
+            )
         if "GetConstants" in body["query"]:
             return httpx.Response(200, json={"data": {"constants": new_consts}})
         raise AssertionError(f"Unexpected query: {body['query']}")
@@ -94,7 +96,9 @@ async def test_patch_auto_switch_flushes_old_buffer_rebuilds_vocab_and_resets_qu
     assert ctx.as_of_datetime == 1795000000
 
     # 1. Old patch buffer was flushed to data/gv_190_7.41f/*.parquet and cleared locally
-    old_shards = [k for k in hf.files if k.startswith("data/gv_190_7.41f/") and k.endswith(".parquet")]
+    old_shards = [
+        k for k in hf.files if k.startswith("data/gv_190_7.41f/") and k.endswith(".parquet")
+    ]
     assert len(old_shards) == 1
     assert db.count_buffered_matches(190) == 0
     assert list((tmp_path / "shards").glob("*.parquet")) == []
@@ -129,7 +133,9 @@ async def test_manual_target_game_version_pinning(tmp_path: Path) -> None:
     def stratz_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         if "GetGameVersions" in body["query"]:
-            return httpx.Response(200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}})
+            return httpx.Response(
+                200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}}
+            )
         return httpx.Response(200, json={"data": {"constants": consts}})
 
     with respx.mock:
@@ -209,7 +215,9 @@ async def test_sync_patch_upgrades_stale_v1_hf_manifest_even_when_patch_unchange
     def stratz_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         if "GetGameVersions" in body["query"]:
-            return httpx.Response(200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}})
+            return httpx.Response(
+                200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}}
+            )
         if "GetConstants" in body["query"]:
             return httpx.Response(200, json={"data": {"constants": consts}})
         raise AssertionError(f"Unexpected query: {body['query']}")
@@ -261,7 +269,9 @@ async def test_sync_patch_rebuilds_stale_local_v1_vocab_cache(tmp_path: Path) ->
     def stratz_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         if "GetGameVersions" in body["query"]:
-            return httpx.Response(200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}})
+            return httpx.Response(
+                200, json={"data": {"constants": {"gameVersions": consts["gameVersions"]}}}
+            )
         if "GetConstants" in body["query"]:
             return httpx.Response(200, json={"data": {"constants": consts}})
         raise AssertionError(f"Unexpected query: {body['query']}")
@@ -390,7 +400,9 @@ async def test_valve_ahead_patch_switch_resets_pro_backfill_and_continues_on_str
         body = json.loads(request.content.decode("utf-8"))
         q = body["query"]
         if "GetGameVersions" in q:
-            return httpx.Response(200, json={"data": {"constants": {"gameVersions": stratz_versions}}})
+            return httpx.Response(
+                200, json={"data": {"constants": {"gameVersions": stratz_versions}}}
+            )
         if "GetConstants" in q:
             gv_arg = int(body["variables"]["gv"])
             consts_queries.append(gv_arg)
@@ -413,7 +425,15 @@ async def test_valve_ahead_patch_switch_resets_pro_backfill_and_continues_on_str
         if ep == "herolist":
             return httpx.Response(
                 200,
-                json={"result": {"data": {"heroes": [{"id": 155, "name": "npc_dota_hero_largo", "name_loc": "Largo"}]}}},
+                json={
+                    "result": {
+                        "data": {
+                            "heroes": [
+                                {"id": 155, "name": "npc_dota_hero_largo", "name_loc": "Largo"}
+                            ]
+                        }
+                    }
+                },
             )
         if ep == "herodata":
             return httpx.Response(
@@ -429,7 +449,14 @@ async def test_valve_ahead_patch_switch_resets_pro_backfill_and_continues_on_str
                                     "primary_attr": 0,
                                     "attack_capability": 1,
                                     "abilities": [],
-                                    "talents": [{"id": 8001 + i, "name": f"special_bonus_unique_largo_{i+1}", "name_loc": f"Tal {i+1}"} for i in range(8)],
+                                    "talents": [
+                                        {
+                                            "id": 8001 + i,
+                                            "name": f"special_bonus_unique_largo_{i + 1}",
+                                            "name_loc": f"Tal {i + 1}",
+                                        }
+                                        for i in range(8)
+                                    ],
                                 }
                             ]
                         }
@@ -439,12 +466,40 @@ async def test_valve_ahead_patch_switch_resets_pro_backfill_and_continues_on_str
         if ep == "itemlist":
             return httpx.Response(
                 200,
-                json={"result": {"data": {"itemabilities": [{"id": 1, "name": "item_blink", "neutral_item_tier": -1, "recipes": []}]}}},
+                json={
+                    "result": {
+                        "data": {
+                            "itemabilities": [
+                                {
+                                    "id": 1,
+                                    "name": "item_blink",
+                                    "neutral_item_tier": -1,
+                                    "recipes": [],
+                                }
+                            ]
+                        }
+                    }
+                },
             )
         if ep == "itemdata":
             return httpx.Response(
                 200,
-                json={"result": {"data": {"items": [{"id": 1, "name": "item_blink", "name_loc": "Blink Dagger", "item_cost": 2250, "item_quality": 1, "item_neutral_tier": 4294967295}]}}},
+                json={
+                    "result": {
+                        "data": {
+                            "items": [
+                                {
+                                    "id": 1,
+                                    "name": "item_blink",
+                                    "name_loc": "Blink Dagger",
+                                    "item_cost": 2250,
+                                    "item_quality": 1,
+                                    "item_neutral_tier": 4294967295,
+                                }
+                            ]
+                        }
+                    }
+                },
             )
         if ep == "abilitylist":
             return httpx.Response(200, json={"result": {"data": {"itemabilities": []}}})
@@ -510,7 +565,9 @@ async def test_sync_patch_skip_hf_upload_and_pre_deploy_lookback(tmp_path: Path)
         body = json.loads(request.content.decode("utf-8"))
         q = body["query"]
         if "GetGameVersions" in q:
-            return httpx.Response(200, json={"data": {"constants": {"gameVersions": stratz_versions}}})
+            return httpx.Response(
+                200, json={"data": {"constants": {"gameVersions": stratz_versions}}}
+            )
         if "GetConstants" in q:
             return httpx.Response(200, json={"data": {"constants": consts_190}})
         raise AssertionError(f"Unexpected query: {q}")
@@ -530,7 +587,15 @@ async def test_sync_patch_skip_hf_upload_and_pre_deploy_lookback(tmp_path: Path)
         if ep == "herolist":
             return httpx.Response(
                 200,
-                json={"result": {"data": {"heroes": [{"id": 155, "name": "npc_dota_hero_largo", "name_loc": "Largo"}]}}},
+                json={
+                    "result": {
+                        "data": {
+                            "heroes": [
+                                {"id": 155, "name": "npc_dota_hero_largo", "name_loc": "Largo"}
+                            ]
+                        }
+                    }
+                },
             )
         if ep == "herodata":
             return httpx.Response(
@@ -546,7 +611,14 @@ async def test_sync_patch_skip_hf_upload_and_pre_deploy_lookback(tmp_path: Path)
                                     "primary_attr": 0,
                                     "attack_capability": 1,
                                     "abilities": [],
-                                    "talents": [{"id": 8001 + i, "name": f"special_bonus_unique_largo_{i+1}", "name_loc": f"Tal {i+1}"} for i in range(8)],
+                                    "talents": [
+                                        {
+                                            "id": 8001 + i,
+                                            "name": f"special_bonus_unique_largo_{i + 1}",
+                                            "name_loc": f"Tal {i + 1}",
+                                        }
+                                        for i in range(8)
+                                    ],
                                 }
                             ]
                         }
@@ -556,12 +628,40 @@ async def test_sync_patch_skip_hf_upload_and_pre_deploy_lookback(tmp_path: Path)
         if ep == "itemlist":
             return httpx.Response(
                 200,
-                json={"result": {"data": {"itemabilities": [{"id": 1, "name": "item_blink", "neutral_item_tier": -1, "recipes": []}]}}},
+                json={
+                    "result": {
+                        "data": {
+                            "itemabilities": [
+                                {
+                                    "id": 1,
+                                    "name": "item_blink",
+                                    "neutral_item_tier": -1,
+                                    "recipes": [],
+                                }
+                            ]
+                        }
+                    }
+                },
             )
         if ep == "itemdata":
             return httpx.Response(
                 200,
-                json={"result": {"data": {"items": [{"id": 1, "name": "item_blink", "name_loc": "Blink Dagger", "item_cost": 2250, "item_quality": 1, "item_neutral_tier": 4294967295}]}}},
+                json={
+                    "result": {
+                        "data": {
+                            "items": [
+                                {
+                                    "id": 1,
+                                    "name": "item_blink",
+                                    "name_loc": "Blink Dagger",
+                                    "item_cost": 2250,
+                                    "item_quality": 1,
+                                    "item_neutral_tier": 4294967295,
+                                }
+                            ]
+                        }
+                    }
+                },
             )
         if ep == "abilitylist":
             return httpx.Response(200, json={"result": {"data": {"itemabilities": []}}})
@@ -622,7 +722,9 @@ async def test_valve_ahead_synthetic_gv_id_mismatch_reconciles_buffer_and_hf(
         assert res.valid and res.record is not None
         db.enqueue_matches([(mid, "bfs")])
         db.mark_match_collected(mid, 191, res.record)
-    db.enqueue_matches([(9903, "bfs")])  # pending match must NOT be wiped on same-patch reconciliation
+    db.enqueue_matches(
+        [(9903, "bfs")]
+    )  # pending match must NOT be wiped on same-patch reconciliation
 
     # STRATZ publishes "7.42" as gv_id=192 (skipping 191)
     consts_192 = make_stratz_constants_payload(gv_id=192, gv_name="7.42", as_of=1795050000)
@@ -631,7 +733,9 @@ async def test_valve_ahead_synthetic_gv_id_mismatch_reconciles_buffer_and_hf(
         body = json.loads(request.content.decode("utf-8"))
         q = body["query"]
         if "GetGameVersions" in q:
-            return httpx.Response(200, json={"data": {"constants": {"gameVersions": consts_192["gameVersions"]}}})
+            return httpx.Response(
+                200, json={"data": {"constants": {"gameVersions": consts_192["gameVersions"]}}}
+            )
         if "GetConstants" in q:
             assert int(body["variables"]["gv"]) == 192
             return httpx.Response(200, json={"data": {"constants": consts_192}})
@@ -719,7 +823,9 @@ async def test_bounded_patch_switch_flush_and_chunked_parquet_and_atomic_hf_comm
     def stratz_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         if "GetGameVersions" in body["query"]:
-            return httpx.Response(200, json={"data": {"constants": {"gameVersions": new_consts["gameVersions"]}}})
+            return httpx.Response(
+                200, json={"data": {"constants": {"gameVersions": new_consts["gameVersions"]}}}
+            )
         return httpx.Response(200, json={"data": {"constants": new_consts}})
 
     with respx.mock:
@@ -740,7 +846,9 @@ async def test_bounded_patch_switch_flush_and_chunked_parquet_and_atomic_hf_comm
             )
             await pm.sync_patch()
 
-    old_shards = [k for k in hf.files if k.startswith("data/gv_190_7.41f/") and k.endswith(".parquet")]
+    old_shards = [
+        k for k in hf.files if k.startswith("data/gv_190_7.41f/") and k.endswith(".parquet")
+    ]
     assert len(old_shards) == 3  # 3 + 3 + 1 bounded shards
     assert db.count_buffered_matches(190) == 0
     db.close()

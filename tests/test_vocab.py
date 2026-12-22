@@ -27,7 +27,14 @@ def test_build_vocab_filters_key_items_and_maps_aliases() -> None:
         "aghanims_shard",
     }
     # Consumables, recipes, secret shop raw orbs, intermediate raw stat parts, neutral items excluded
-    for excluded in ("tango", "recipe_black_king_bar", "hyperstone", "pers", "tier1_neutral", "dagon_5"):
+    for excluded in (
+        "tango",
+        "recipe_black_king_bar",
+        "hyperstone",
+        "pers",
+        "tier1_neutral",
+        "dagon_5",
+    ):
         assert excluded not in items_by_short
 
     # Special tokens reserved at indices 0, 1, 2
@@ -148,9 +155,21 @@ def test_v2_vocab_moon_shard_built_from_abilities_and_instant_upgrade_collapse()
     dota["ability_ids"]["5059"] = "nevermore_shadowraze1"
     dota["ability_ids"]["5060"] = "nevermore_shadowraze2"
     dota["ability_ids"]["5006"] = "antimage_mana_void"
-    dota["abilities"]["nevermore_shadowraze1"] = {"dname": "Shadowraze", "behavior": "No Target", "img": "/a.png"}
-    dota["abilities"]["nevermore_shadowraze2"] = {"dname": "Shadowraze", "behavior": "No Target", "img": "/b.png"}
-    dota["abilities"]["antimage_mana_void"] = {"dname": "Mana Void", "cd": [70, 70, 70], "img": "/c.png"}
+    dota["abilities"]["nevermore_shadowraze1"] = {
+        "dname": "Shadowraze",
+        "behavior": "No Target",
+        "img": "/a.png",
+    }
+    dota["abilities"]["nevermore_shadowraze2"] = {
+        "dname": "Shadowraze",
+        "behavior": "No Target",
+        "img": "/b.png",
+    }
+    dota["abilities"]["antimage_mana_void"] = {
+        "dname": "Mana Void",
+        "cd": [70, 70, 70],
+        "img": "/c.png",
+    }
 
     vocab = build_vocab({"id": 190, "name": "7.41f", "asOfDateTime": 1789430400}, stratz, dota)
     assert vocab["schema_version"] == VOCAB_SCHEMA_VERSION == 2

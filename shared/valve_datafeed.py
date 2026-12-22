@@ -50,9 +50,7 @@ async def _get_datafeed_json(
             resp.raise_for_status()
             payload = resp.json()
             if not isinstance(payload, dict):
-                raise ValueError(
-                    f"Expected JSON object from {url}, got {type(payload).__name__}"
-                )
+                raise ValueError(f"Expected JSON object from {url}, got {type(payload).__name__}")
             return payload
 
     raise AssertionError("Unreachable retry termination")
@@ -62,9 +60,7 @@ def _write_cache_json(cache_subdir: Path | None, filename: str, data: Any) -> No
     if cache_subdir is None:
         return
     cache_subdir.mkdir(parents=True, exist_ok=True)
-    (cache_subdir / filename).write_text(
-        json.dumps(data, ensure_ascii=False), encoding="utf-8"
-    )
+    (cache_subdir / filename).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
 
 def _read_cache_json(cache_subdir: Path | None, filename: str) -> Any | None:
@@ -102,9 +98,7 @@ async def fetch_valve_patchnotes_list(
     except Exception as exc:
         cached = _read_cache_json(cache_subdir, "patchnoteslist.json")
         if isinstance(cached, list):
-            logger.warning(
-                "Failed to fetch Valve patchnoteslist (%s); falling back to cache", exc
-            )
+            logger.warning("Failed to fetch Valve patchnoteslist (%s); falling back to cache", exc)
             return cached
         raise
 

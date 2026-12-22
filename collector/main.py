@@ -156,17 +156,14 @@ class CollectorRunner:
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._stop_event.wait(), timeout=float(seconds))
 
-    async def _run_periodic_discovery(
-        self, ctx: ActivePatchContext, *, pending_count: int
-    ) -> None:
+    async def _run_periodic_discovery(self, ctx: ActivePatchContext, *, pending_count: int) -> None:
         """Run periodic pro + Steam live discovery, and public OpenDota discovery when queue is low."""
         now = self._clock()
         effective_start = max(ctx.as_of_datetime, ctx.min_start_datetime)
 
         if (
             self._last_pro_discovery_at is None
-            or (now - self._last_pro_discovery_at)
-            >= self.settings.pro_discovery_interval_seconds
+            or (now - self._last_pro_discovery_at) >= self.settings.pro_discovery_interval_seconds
         ):
             try:
                 await self.discovery.discover_pro_matches(effective_start)
@@ -419,7 +416,12 @@ class CollectorRunner:
                     {int(seq_num): match_id},
                     max_concurrency=self.settings.steam_match_concurrency,
                 )
-            except (QuotaExhaustedError, SteamTransientError, SteamAPIError, httpx.HTTPError) as exc:
+            except (
+                QuotaExhaustedError,
+                SteamTransientError,
+                SteamAPIError,
+                httpx.HTTPError,
+            ) as exc:
                 if _is_auth_error(exc):
                     raise
                 logger.warning(
@@ -455,9 +457,7 @@ class CollectorRunner:
 
         if result.valid and result.record is not None:
             self.db.mark_match_collected(match_id, ctx.gv_id, result.record)
-            self.db.enqueue_players(
-                result.player_steam_ids, source="match_bfs", priority=10
-            )
+            self.db.enqueue_players(result.player_steam_ids, source="match_bfs", priority=10)
             new_total = collected_so_far + 1
             logger.info(
                 "Collected match %d (%s, is_pro=%s) [%d%s]",
@@ -662,9 +662,7 @@ class CollectorRunner:
                 else:
                     steam_ready_items.append((match_id, source, raw_match, steam_m))
         else:
-            steam_ready_items = [
-                (mid, src, raw_m, None) for mid, src, raw_m in prevalid_items
-            ]
+            steam_ready_items = [(mid, src, raw_m, None) for mid, src, raw_m in prevalid_items]
 
         for match_id, source, raw_match, steam_match in steam_ready_items:
             od_match = await self._maybe_fetch_opendota_for_missing_items(
@@ -710,22 +708,18 @@ class CollectorRunner:
                 collected,
                 f"/{limit}" if limit else "",
             )
-        rejected += len(to_reject) + sum(
-            1 for st in retry_statuses.values() if st == "rejected"
-        )
+        rejected += len(to_reject) + sum(1 for st in retry_statuses.values() if st == "rejected")
         retried += sum(1 for st in retry_statuses.values() if st == "pending")
 
         if fallback_items:
-            collected, rejected, retried, batch_gql_errors = (
-                await self._process_chunk_sequential(
-                    fallback_items,
-                    ctx=ctx,
-                    limit=limit,
-                    collected=collected,
-                    rejected=rejected,
-                    retried=retried,
-                    batch_gql_errors=batch_gql_errors,
-                )
+            collected, rejected, retried, batch_gql_errors = await self._process_chunk_sequential(
+                fallback_items,
+                ctx=ctx,
+                limit=limit,
+                collected=collected,
+                rejected=rejected,
+                retried=retried,
+                batch_gql_errors=batch_gql_errors,
             )
         return collected, rejected, retried, batch_gql_errors
 
@@ -839,9 +833,7 @@ class CollectorRunner:
                 collected,
                 f"/{limit}" if limit else "",
             )
-        rejected += len(to_reject) + sum(
-            1 for st in retry_statuses.values() if st == "rejected"
-        )
+        rejected += len(to_reject) + sum(1 for st in retry_statuses.values() if st == "rejected")
         retried += sum(1 for st in retry_statuses.values() if st == "pending")
         return collected, rejected, retried
 
@@ -998,9 +990,7 @@ class CollectorRunner:
                 await self._ensure_queue_has_matches(ctx)
                 default_cap = OPENDOTA_FETCH_CAP if self.stratz is None else STRATZ_FETCH_CAP
                 fetch_cap = (
-                    default_cap
-                    if limit is None
-                    else min(default_cap, max(1, limit - collected))
+                    default_cap if limit is None else min(default_cap, max(1, limit - collected))
                 )
                 batch = self.db.pop_pending_matches(
                     limit=fetch_cap,
@@ -1033,16 +1023,19 @@ class CollectorRunner:
                             break
                         chunk = batch[start_i : start_i + STRATZ_MATCH_BATCH_SIZE]
                         if len(chunk) == 1:
-                            collected, rejected, retried, batch_gql_errors = (
-                                await self._process_chunk_sequential(
-                                    chunk,
-                                    ctx=ctx,
-                                    limit=limit,
-                                    collected=collected,
-                                    rejected=rejected,
-                                    retried=retried,
-                                    batch_gql_errors=batch_gql_errors,
-                                )
+                            (
+                                collected,
+                                rejected,
+                                retried,
+                                batch_gql_errors,
+                            ) = await self._process_chunk_sequential(
+                                chunk,
+                                ctx=ctx,
+                                limit=limit,
+                                collected=collected,
+                                rejected=rejected,
+                                retried=retried,
+                                batch_gql_errors=batch_gql_errors,
                             )
                             continue
 
@@ -1063,25 +1056,13 @@ class CollectorRunner:
                                 len(chunk),
                                 exc,
                             )
-                            collected, rejected, retried, batch_gql_errors = (
-                                await self._process_chunk_sequential(
-                                    chunk,
-                                    ctx=ctx,
-                                    limit=limit,
-                                    collected=collected,
-                                    rejected=rejected,
-                                    retried=retried,
-                                    batch_gql_errors=batch_gql_errors,
-                                )
-                            )
-                            continue
-
-                        batch_gql_errors = 0
-                        collected, rejected, retried, batch_gql_errors = (
-                            await self._process_batch_chunk_results(
+                            (
+                                collected,
+                                rejected,
+                                retried,
+                                batch_gql_errors,
+                            ) = await self._process_chunk_sequential(
                                 chunk,
-                                batch_res.matches,
-                                batch_res.failed_ids,
                                 ctx=ctx,
                                 limit=limit,
                                 collected=collected,
@@ -1089,6 +1070,24 @@ class CollectorRunner:
                                 retried=retried,
                                 batch_gql_errors=batch_gql_errors,
                             )
+                            continue
+
+                        batch_gql_errors = 0
+                        (
+                            collected,
+                            rejected,
+                            retried,
+                            batch_gql_errors,
+                        ) = await self._process_batch_chunk_results(
+                            chunk,
+                            batch_res.matches,
+                            batch_res.failed_ids,
+                            ctx=ctx,
+                            limit=limit,
+                            collected=collected,
+                            rejected=rejected,
+                            retried=retried,
+                            batch_gql_errors=batch_gql_errors,
                         )
 
                 fl_delta, hf_error_streak = await self._flush_buffer_if_ready(

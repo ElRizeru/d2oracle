@@ -141,8 +141,7 @@ def download_hf_dataset(
     vocab_ver = vocab.get("schema_version")
     if vocab_ver != VOCAB_SCHEMA_VERSION:
         raise ValueError(
-            f"Incompatible vocab schema_version={vocab_ver!r}; "
-            f"expected {VOCAB_SCHEMA_VERSION}."
+            f"Incompatible vocab schema_version={vocab_ver!r}; expected {VOCAB_SCHEMA_VERSION}."
         )
 
     shard_paths: list[Path] = []
@@ -166,8 +165,7 @@ class VocabIndex:
         vocab_ver = vocab.get("schema_version")
         if vocab_ver != VOCAB_SCHEMA_VERSION:
             raise ValueError(
-                f"Incompatible vocab schema_version={vocab_ver!r}; "
-                f"expected {VOCAB_SCHEMA_VERSION}."
+                f"Incompatible vocab schema_version={vocab_ver!r}; expected {VOCAB_SCHEMA_VERSION}."
             )
         self.vocab = vocab
         self.gv_id = int(vocab["game_version_id"])
@@ -315,21 +313,15 @@ class VocabIndex:
 
     def build_skill_rank_caps(self) -> torch.Tensor:
         """Build [num_heroes + 1, 18, num_skill_classes] float32 legal cumulative rank caps."""
-        caps = torch.zeros(
-            (self.num_heroes + 1, 18, self.num_skill_classes), dtype=torch.float32
-        )
+        caps = torch.zeros((self.num_heroes + 1, 18, self.num_skill_classes), dtype=torch.float32)
         basic_caps = torch.tensor(
             [min(4, (lvl + 1) // 2) for lvl in range(1, 19)], dtype=torch.float32
         )
         invoker_orb_caps = torch.tensor(
             [min(8, (lvl + 1) // 2) for lvl in range(1, 19)], dtype=torch.float32
         )
-        std_ult_caps = torch.tensor(
-            [0] * 5 + [1] * 6 + [2] * 6 + [3], dtype=torch.float32
-        )
-        meepo_ult_caps = torch.tensor(
-            [0] + [1] * 8 + [2] * 7 + [3] * 2, dtype=torch.float32
-        )
+        std_ult_caps = torch.tensor([0] * 5 + [1] * 6 + [2] * 6 + [3], dtype=torch.float32)
+        meepo_ult_caps = torch.tensor([0] + [1] * 8 + [2] * 7 + [3] * 2, dtype=torch.float32)
         attr_caps = torch.tensor([0] * 5 + [7] * 13, dtype=torch.float32)
 
         caps[0, :, 0] = basic_caps
@@ -344,9 +336,7 @@ class VocabIndex:
 
             for slot_i in lvl_slots:
                 if slot_i in ult_slots:
-                    caps[hidx, :, slot_i] = (
-                        meepo_ult_caps if hid == MEEPO_HERO_ID else std_ult_caps
-                    )
+                    caps[hidx, :, slot_i] = meepo_ult_caps if hid == MEEPO_HERO_ID else std_ult_caps
                 elif hid == INVOKER_HERO_ID and slot_i < 3:
                     caps[hidx, :, slot_i] = invoker_orb_caps
                 else:
@@ -504,9 +494,7 @@ def _partition_train_val_indices(
                     train_items = [
                         item for pos, item in enumerate(train_items) if pos not in move_positions
                     ]
-                    val_items = sorted(
-                        [*val_items, *moved], key=lambda item: (item[0], item[1])
-                    )
+                    val_items = sorted([*val_items, *moved], key=lambda item: (item[0], item[1]))
 
     train_ids = {item[1] for item in train_items}
     val_ids = {item[1] for item in val_items}
@@ -710,9 +698,8 @@ def _encode_match_row_into_arrays(
         talent_vals = [IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX]
         skill_vals = [IGNORE_INDEX] * 18
 
-        is_contiguous_timeline = (
-            len(ab_lvls_row[p_i]) >= 11
-            and all(int(ab_lvls_row[p_i][k]) == k + 1 for k in range(10))
+        is_contiguous_timeline = len(ab_lvls_row[p_i]) >= 11 and all(
+            int(ab_lvls_row[p_i][k]) == k + 1 for k in range(10)
         )
         skill_idx = 0
         last_skill_lvl = 0
@@ -742,9 +729,7 @@ def _encode_match_row_into_arrays(
                     candidates = [
                         ti
                         for ti in range(4)
-                        if ti in hero_zero_tiers
-                        and not occupied_tiers[ti]
-                        and lvl >= 10 + 5 * ti
+                        if ti in hero_zero_tiers and not occupied_tiers[ti] and lvl >= 10 + 5 * ti
                     ]
                     if len(candidates) == 1:
                         ti = candidates[0]
@@ -775,10 +760,7 @@ def _encode_match_row_into_arrays(
                     skill_idx += 1
                 else:
                     target_lvl = lvl
-                if (
-                    1 <= target_lvl <= 18
-                    and hero_skill_mask[target_lvl - 1][skill_target_slot]
-                ):
+                if 1 <= target_lvl <= 18 and hero_skill_mask[target_lvl - 1][skill_target_slot]:
                     skill_vals[target_lvl - 1] = skill_target_slot
 
         talent_targets[idx, p_i] = talent_vals
@@ -1038,7 +1020,9 @@ class DotaDraftDataset(Dataset[dict[str, torch.Tensor]]):
         """Gather a mini-batch directly from pre-allocated tensors (optionally pruned to keys)."""
         if keys is None:
             return _cast_int16_to_long({k: tensor[indices] for k, tensor in self._tensors.items()})
-        return _cast_int16_to_long({k: self._tensors[k][indices] for k in keys if k in self._tensors})
+        return _cast_int16_to_long(
+            {k: self._tensors[k][indices] for k in keys if k in self._tensors}
+        )
 
 
 class TensorBatchLoader:
@@ -1072,9 +1056,7 @@ class TensorBatchLoader:
             if keys is not None
             else tuple(dataset._tensors.keys())
         )
-        self._source_tensors: dict[str, torch.Tensor] = {
-            k: dataset._tensors[k] for k in self._keys
-        }
+        self._source_tensors: dict[str, torch.Tensor] = {k: dataset._tensors[k] for k in self._keys}
         self._device = torch.device(device) if device is not None else torch.device("cpu")
         if self._device.type == "cuda" and len(dataset) > 0:
             total_bytes = sum(t.numel() * t.element_size() for t in self._source_tensors.values())
@@ -1208,13 +1190,9 @@ def build_streaming_datasets(
         )
         row_indices = [ridx for ridx, _ in assignments]
         selected_rows = ab_tbl.take(row_indices).to_pylist()
-        _accumulate_zero_talent_stats(
-            selected_rows, vocab_index, seen_by_hero_tier, aid0_hero_tier
-        )
+        _accumulate_zero_talent_stats(selected_rows, vocab_index, seen_by_hero_tier, aid0_hero_tier)
         del ab_tbl, selected_rows
-    zero_talent_tiers = _finalize_zero_talent_tiers(
-        vocab_index, seen_by_hero_tier, aid0_hero_tier
-    )
+    zero_talent_tiers = _finalize_zero_talent_tiers(vocab_index, seen_by_hero_tier, aid0_hero_tier)
 
     # Pass 2: encode shard-by-shard directly into pre-allocated PyTorch tensors via NumPy views
     n_train = len(train_meta)

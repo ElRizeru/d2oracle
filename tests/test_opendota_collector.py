@@ -42,20 +42,88 @@ def _sample_vocab_with_bex_and_742_items() -> dict[str, Any]:
                 "attack_capability": 2 if hid == 150 else 1,
                 "abilities": (
                     [
-                        {"id": 1968, "name": "bex_cosmic_horrors", "name_loc": "Cosmic Horrors", "max_level": 4, "behavior": "48"},
-                        {"id": 1970, "name": "bex_eldritch_grasp", "name_loc": "Eldritch Grasp", "max_level": 4, "behavior": "40"},
-                        {"id": 1964, "name": "bex_shriek", "name_loc": "Shriek of Shuggoth", "max_level": 4, "behavior": "48"},
-                        {"id": 1972, "name": "bex_tendril", "name_loc": "Tendril", "max_level": 1, "ability_is_granted_by_scepter": True, "behavior": "1"},
-                        {"id": 1966, "name": "bex_howling_mass", "name_loc": "The Howling Mass", "max_level": 3, "behavior": "4"},
-                        {"id": 1967, "name": "bex_engorge", "name_loc": "Engorge", "max_level": 3, "behavior": "8589934661"},
-                        {"id": 1971, "name": "bex_madness", "name_loc": "Mouth of Madness", "max_level": 1, "ability_is_innate": True, "behavior": "3"},
+                        {
+                            "id": 1968,
+                            "name": "bex_cosmic_horrors",
+                            "name_loc": "Cosmic Horrors",
+                            "max_level": 4,
+                            "behavior": "48",
+                        },
+                        {
+                            "id": 1970,
+                            "name": "bex_eldritch_grasp",
+                            "name_loc": "Eldritch Grasp",
+                            "max_level": 4,
+                            "behavior": "40",
+                        },
+                        {
+                            "id": 1964,
+                            "name": "bex_shriek",
+                            "name_loc": "Shriek of Shuggoth",
+                            "max_level": 4,
+                            "behavior": "48",
+                        },
+                        {
+                            "id": 1972,
+                            "name": "bex_tendril",
+                            "name_loc": "Tendril",
+                            "max_level": 1,
+                            "ability_is_granted_by_scepter": True,
+                            "behavior": "1",
+                        },
+                        {
+                            "id": 1966,
+                            "name": "bex_howling_mass",
+                            "name_loc": "The Howling Mass",
+                            "max_level": 3,
+                            "behavior": "4",
+                        },
+                        {
+                            "id": 1967,
+                            "name": "bex_engorge",
+                            "name_loc": "Engorge",
+                            "max_level": 3,
+                            "behavior": "8589934661",
+                        },
+                        {
+                            "id": 1971,
+                            "name": "bex_madness",
+                            "name_loc": "Mouth of Madness",
+                            "max_level": 1,
+                            "ability_is_innate": True,
+                            "behavior": "3",
+                        },
                     ]
                     if hid == 150
                     else [
-                        {"id": hid * 100 + 1, "name": f"h{hid}_q", "name_loc": "Q", "max_level": 4, "behavior": "4"},
-                        {"id": hid * 100 + 2, "name": f"h{hid}_w", "name_loc": "W", "max_level": 4, "behavior": "4"},
-                        {"id": hid * 100 + 3, "name": f"h{hid}_e", "name_loc": "E", "max_level": 4, "behavior": "4"},
-                        {"id": hid * 100 + 4, "name": f"h{hid}_r", "name_loc": "R", "max_level": 3, "behavior": "4"},
+                        {
+                            "id": hid * 100 + 1,
+                            "name": f"h{hid}_q",
+                            "name_loc": "Q",
+                            "max_level": 4,
+                            "behavior": "4",
+                        },
+                        {
+                            "id": hid * 100 + 2,
+                            "name": f"h{hid}_w",
+                            "name_loc": "W",
+                            "max_level": 4,
+                            "behavior": "4",
+                        },
+                        {
+                            "id": hid * 100 + 3,
+                            "name": f"h{hid}_e",
+                            "name_loc": "E",
+                            "max_level": 4,
+                            "behavior": "4",
+                        },
+                        {
+                            "id": hid * 100 + 4,
+                            "name": f"h{hid}_r",
+                            "name_loc": "R",
+                            "max_level": 3,
+                            "behavior": "4",
+                        },
                     ]
                 ),
                 "talents": [
@@ -67,19 +135,90 @@ def _sample_vocab_with_bex_and_742_items() -> dict[str, Any]:
         ],
         "itemlist": [
             {"id": 1, "name": "item_blink", "name_loc": "Blink Dagger", "neutral_item_tier": -1},
-            {"id": 50, "name": "item_phase_boots", "name_loc": "Phase Boots", "neutral_item_tier": -1, "recipes": [{"items": [29, 2]}]},
-            {"id": 102, "name": "item_force_staff", "name_loc": "Force Staff", "neutral_item_tier": -1, "recipes": [{"items": [21, 56]}]},
-            {"id": 609, "name": "item_aghanims_shard", "name_loc": "Aghanim's Shard", "neutral_item_tier": -1},
-            {"id": 1942, "name": "item_bloodslinger", "name_loc": "Bloodslinger", "neutral_item_tier": -1, "recipes": [{"items": [28, 15, 15]}]},
-            {"id": 1953, "name": "item_berserkers_sabatons", "name_loc": "Sabatons of Mordiggian", "neutral_item_tier": -1, "recipes": [{"items": [50, 151]}]},
+            {
+                "id": 50,
+                "name": "item_phase_boots",
+                "name_loc": "Phase Boots",
+                "neutral_item_tier": -1,
+                "recipes": [{"items": [29, 2]}],
+            },
+            {
+                "id": 102,
+                "name": "item_force_staff",
+                "name_loc": "Force Staff",
+                "neutral_item_tier": -1,
+                "recipes": [{"items": [21, 56]}],
+            },
+            {
+                "id": 609,
+                "name": "item_aghanims_shard",
+                "name_loc": "Aghanim's Shard",
+                "neutral_item_tier": -1,
+            },
+            {
+                "id": 1942,
+                "name": "item_bloodslinger",
+                "name_loc": "Bloodslinger",
+                "neutral_item_tier": -1,
+                "recipes": [{"items": [28, 15, 15]}],
+            },
+            {
+                "id": 1953,
+                "name": "item_berserkers_sabatons",
+                "name_loc": "Sabatons of Mordiggian",
+                "neutral_item_tier": -1,
+                "recipes": [{"items": [50, 151]}],
+            },
         ],
         "itemdata": {
-            1: {"id": 1, "name": "item_blink", "name_loc": "Blink Dagger", "item_cost": 2250, "item_quality": 2, "item_neutral_tier": -1},
-            50: {"id": 50, "name": "item_phase_boots", "name_loc": "Phase Boots", "item_cost": 1500, "item_quality": 2, "item_neutral_tier": -1},
-            102: {"id": 102, "name": "item_force_staff", "name_loc": "Force Staff", "item_cost": 2200, "item_quality": 2, "item_neutral_tier": -1},
-            609: {"id": 609, "name": "item_aghanims_shard", "name_loc": "Aghanim's Shard", "item_cost": 1400, "item_quality": 2, "item_neutral_tier": -1},
-            1942: {"id": 1942, "name": "item_bloodslinger", "name_loc": "Bloodslinger", "item_cost": 925, "item_quality": 2, "item_neutral_tier": -1},
-            1953: {"id": 1953, "name": "item_berserkers_sabatons", "name_loc": "Sabatons of Mordiggian", "item_cost": 5950, "item_quality": 3, "item_neutral_tier": -1},
+            1: {
+                "id": 1,
+                "name": "item_blink",
+                "name_loc": "Blink Dagger",
+                "item_cost": 2250,
+                "item_quality": 2,
+                "item_neutral_tier": -1,
+            },
+            50: {
+                "id": 50,
+                "name": "item_phase_boots",
+                "name_loc": "Phase Boots",
+                "item_cost": 1500,
+                "item_quality": 2,
+                "item_neutral_tier": -1,
+            },
+            102: {
+                "id": 102,
+                "name": "item_force_staff",
+                "name_loc": "Force Staff",
+                "item_cost": 2200,
+                "item_quality": 2,
+                "item_neutral_tier": -1,
+            },
+            609: {
+                "id": 609,
+                "name": "item_aghanims_shard",
+                "name_loc": "Aghanim's Shard",
+                "item_cost": 1400,
+                "item_quality": 2,
+                "item_neutral_tier": -1,
+            },
+            1942: {
+                "id": 1942,
+                "name": "item_bloodslinger",
+                "name_loc": "Bloodslinger",
+                "item_cost": 925,
+                "item_quality": 2,
+                "item_neutral_tier": -1,
+            },
+            1953: {
+                "id": 1953,
+                "name": "item_berserkers_sabatons",
+                "name_loc": "Sabatons of Mordiggian",
+                "item_cost": 5950,
+                "item_quality": 3,
+                "item_neutral_tier": -1,
+            },
         },
         "abilitylist": [],
         "patch_item_ids": [1942, 1953],
@@ -101,10 +240,50 @@ def _make_opendota_match(
 ) -> dict[str, Any]:
     rad_specs = [
         # (slot, hero_id, lane, lane_role, is_roam, lh10, g10, x10, purch)
-        (0, 1, 1, 1, False, 65, 4200, 4600, [{"time": 420, "key": "phase_boots"}, {"time": 1200, "key": "berserkers_sabatons"}]),
-        (1, 2, 2, 2, False, 60, 4400, 5600, [{"time": 360, "key": "bloodslinger"}, {"time": 900, "key": "blink"}]),
-        (2, 3, 3, 3, False, 52, 3700, 4300, [{"time": 450, "key": "phase_boots"}, {"time": 880, "key": "blink"}]),
-        (3, 150, 3, 3, True, 9, 2000, 3100, [{"time": 750, "key": "force_staff"}, {"time": 1150, "key": "blink"}]),
+        (
+            0,
+            1,
+            1,
+            1,
+            False,
+            65,
+            4200,
+            4600,
+            [{"time": 420, "key": "phase_boots"}, {"time": 1200, "key": "berserkers_sabatons"}],
+        ),
+        (
+            1,
+            2,
+            2,
+            2,
+            False,
+            60,
+            4400,
+            5600,
+            [{"time": 360, "key": "bloodslinger"}, {"time": 900, "key": "blink"}],
+        ),
+        (
+            2,
+            3,
+            3,
+            3,
+            False,
+            52,
+            3700,
+            4300,
+            [{"time": 450, "key": "phase_boots"}, {"time": 880, "key": "blink"}],
+        ),
+        (
+            3,
+            150,
+            3,
+            3,
+            True,
+            9,
+            2000,
+            3100,
+            [{"time": 750, "key": "force_staff"}, {"time": 1150, "key": "blink"}],
+        ),
         (4, 5, 1, 1, False, 6, 1700, 2600, [{"time": 800, "key": "force_staff"}]),
     ]
     dire_specs = [
@@ -115,11 +294,20 @@ def _make_opendota_match(
         (132, 4, 3, 1, False, 5, 1500, 2300, [{"time": 950, "key": "force_staff"}]),
     ]
     players: list[dict[str, Any]] = []
-    for idx, (slot, hid, lane, lrole, roam, lh10, g10, x10, purch) in enumerate(rad_specs + dire_specs):
+    for idx, (slot, hid, lane, lrole, roam, lh10, g10, x10, purch) in enumerate(
+        rad_specs + dire_specs
+    ):
         abs_arr = (
             [1968, 1970, 1964, 1968, 1968, 1966, 1968, 1970, 1970, 1970, 150000]
             if hid == 150
-            else [hid * 100 + 1, hid * 100 + 2, hid * 100 + 3, hid * 100 + 1, hid * 100 + 1, hid * 100 + 4]
+            else [
+                hid * 100 + 1,
+                hid * 100 + 2,
+                hid * 100 + 3,
+                hid * 100 + 1,
+                hid * 100 + 1,
+                hid * 100 + 4,
+            ]
         )
         players.append(
             {
@@ -355,7 +543,14 @@ async def test_patch_manager_valve_only_preserves_gvid_and_detects_midpatch_hero
                     "name_loc": "Bex & Bogg" if h["id"] == 150 else "Anti-Mage",
                     "primary_attr": 2,
                     "attack_capability": 2,
-                    "abilities": [{"id": h["id"] * 10 + 1, "name": f"ab_{h['id']}", "name_loc": "Q", "max_level": 4}],
+                    "abilities": [
+                        {
+                            "id": h["id"] * 10 + 1,
+                            "name": f"ab_{h['id']}",
+                            "name_loc": "Q",
+                            "max_level": 4,
+                        }
+                    ],
                     "talents": [],
                 }
                 for h in hero_list_state
@@ -564,7 +759,11 @@ async def test_shard_repairer_fixes_missing_items_and_bex_via_stratz_and_opendot
             return SimpleNamespace(
                 matches={
                     9135000101: None,
-                    9135000102: {"id": 9135000102, "parsedDateTime": 1797000000, "players": m2_players},
+                    9135000102: {
+                        "id": 9135000102,
+                        "parsedDateTime": 1797000000,
+                        "players": m2_players,
+                    },
                 },
                 failed_ids=set(),
             )
@@ -676,7 +875,9 @@ async def test_shard_repairer_partial_stratz_and_zero_od_budget(tmp_path: Path) 
                 for i in range(10)
             ]
             return SimpleNamespace(
-                matches={9135000201: {"id": 9135000201, "parsedDateTime": 1797000000, "players": players}},
+                matches={
+                    9135000201: {"id": 9135000201, "parsedDateTime": 1797000000, "players": players}
+                },
                 failed_ids=set(),
             )
 
@@ -923,7 +1124,9 @@ async def test_shard_repairer_reraises_auth_errors_and_deduplicates_commit_count
                 for i in range(10)
             ]
             return SimpleNamespace(
-                matches={9135000301: {"id": 9135000301, "parsedDateTime": 1797000000, "players": players}},
+                matches={
+                    9135000301: {"id": 9135000301, "parsedDateTime": 1797000000, "players": players}
+                },
                 failed_ids=set(),
             )
 
