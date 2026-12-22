@@ -4,9 +4,14 @@ import type { DraftSlot, HeroMeta, RolePosition } from "../types/oracle";
 
 const OPENDOTA_LIVE_URL = "https://api.opendota.com/api/live";
 const OPENDOTA_PRO_MATCHES_URL = "https://api.opendota.com/api/proMatches";
+const OPENDOTA_MATCH_URL = "https://api.opendota.com/api/matches";
 const OPENDOTA_TEAM_URL = "https://api.opendota.com/api/teams";
 
 const LEAGUE_NAME_CACHE_TTL_MS = 10 * 60_000;
+const MATCH_FALLBACK_HIT_TTL_MS = 30 * 60_000;
+const MATCH_FALLBACK_MISS_TTL_MS = 60_000;
+const MATCH_FALLBACK_CONCURRENCY = 3;
+const KNOWN_LIVE_PLAYERS_MAX_ENTRIES = 64;
 const TEAM_LOGO_CONCURRENCY = 4;
 
 interface LiveMatchPlayer {
@@ -66,8 +71,18 @@ interface RawLiveGame {
 }
 
 interface RawProMatch {
+  match_id?: unknown;
   leagueid?: unknown;
   league_name?: unknown;
+}
+
+export interface RawMatchFallbackPlayer {
+  account_id?: unknown;
+  hero_id?: unknown;
+  player_slot?: unknown;
+  team_number?: unknown;
+  team_slot?: unknown;
+  name?: unknown;
 }
 
 interface UnassignedLivePlayer {
@@ -79,8 +94,17 @@ interface UnassignedLivePlayer {
   name: string;
 }
 
-let cachedLeagueNames: { map: Record<number, string>; fetchedAt: number } | null = null;
+let cachedProMatchMeta: {
+  leagueNames: Record<number, string>;
+  finishedMatchIds: Set<string>;
+  fetchedAt: number;
+} | null = null;
 const teamLogoCache = new Map<number, string | null>();
+const matchFallbackCache = new Map<
+  string,
+  { players: RawMatchFallbackPlayer[] | null; fetchedAt: number }
+>();
+const knownLivePlayersCache = new Map<string, RawMatchFallbackPlayer[]>();
 
 function toSafeInt(value: unknown, fallback = 0): number {
   if (typeof value === "number" && Number.isFinite(value)) {
@@ -128,6 +152,27 @@ export function formatGoldLead(radiantLead: number): {
     return { label: `Radiant +${absK}k`, side: "radiant" };
   }
   return { label: `Dire +${absK}k`, side: "dire" };
+}
+
+export function isLiveMatchInProgress(
+  match: Pick<LiveTournamentMatch, "gameTimeSec" | "radiantScore" | "direScore">,
+): boolean {
+  return match.gameTimeSec > 0 || match.radiantScore > 0 || match.direScore > 0;
+}
+
+function sortLiveMatches(matches: LiveTournamentMatch[]): LiveTournamentMatch[] {
+  return matches.sort((a, b) => {
+    if (a.isDraftComplete !== b.isDraftComplete) {
+      return a.isDraftComplete ? -1 : 1;
+    }
+    if (b.pickedCount !== a.pickedCount) {
+      return b.pickedCount - a.pickedCount;
+    }
+    if (b.spectators !== a.spectators) {
+      return b.spectators - a.spectators;
+    }
+    return b.matchId.localeCompare(a.matchId);
+  });
 }
 
 function scorePlayerForPosition(player: UnassignedLivePlayer, posIdx: number): number {
@@ -351,20 +396,135 @@ export function parseLiveTournamentMatches(
     });
   }
 
-  parsed.sort((a, b) => {
-    if (a.isDraftComplete !== b.isDraftComplete) {
-      return a.isDraftComplete ? -1 : 1;
-    }
-    if (b.pickedCount !== a.pickedCount) {
-      return b.pickedCount - a.pickedCount;
-    }
-    if (b.spectators !== a.spectators) {
-      return b.spectators - a.spectators;
-    }
-    return b.matchId.localeCompare(a.matchId);
-  });
+  return sortLiveMatches(parsed);
+}
 
-  return parsed;
+function parseFallbackTeamAndSlot(
+  player: RawMatchFallbackPlayer,
+  fallbackIdx: number,
+): { team: 0 | 1; teamSlot: number } | null {
+  const playerSlot = toSafeInt(player.player_slot, -1);
+  if (playerSlot >= 0 && playerSlot <= 255) {
+    const team: 0 | 1 = playerSlot < 128 ? 0 : 1;
+    const slotOffset = playerSlot & 0x7f;
+    return {
+      team,
+      teamSlot: slotOffset <= 4 ? slotOffset + 1 : 10 + fallbackIdx,
+    };
+  }
+
+  const teamNum = toSafeInt(player.team_number, -1);
+  if (teamNum !== 0 && teamNum !== 1) {
+    return null;
+  }
+  const rawSlot = toSafeInt(player.team_slot, -1);
+  return {
+    team: teamNum,
+    teamSlot: rawSlot >= 0 && rawSlot <= 4 ? rawSlot + 1 : 10 + fallbackIdx,
+  };
+}
+
+export function backfillLiveMatchPlayers(
+  match: LiveTournamentMatch,
+  rawFallbackPlayers: unknown,
+  validHeroIds: ReadonlySet<number>,
+): LiveTournamentMatch {
+  if (match.isDraftComplete || !Array.isArray(rawFallbackPlayers) || rawFallbackPlayers.length === 0) {
+    return match;
+  }
+
+  const toUnassigned = (players: readonly (LiveMatchPlayer | null)[]): UnassignedLivePlayer[] =>
+    players
+      .filter((p): p is LiveMatchPlayer => p !== null)
+      .map((p) => ({
+        accountId: p.accountId,
+        heroId: p.heroId,
+        team: p.team,
+        teamSlot: p.teamSlot,
+        fantasyRole: p.fantasyRole,
+        name: p.name,
+      }));
+
+  const radiantRaw = toUnassigned(match.radiantPlayers);
+  const direRaw = toUnassigned(match.direPlayers);
+  const usedHeroIds = new Set<number>();
+  for (const p of radiantRaw) {
+    if (p.heroId !== null) usedHeroIds.add(p.heroId);
+  }
+  for (const p of direRaw) {
+    if (p.heroId !== null) usedHeroIds.add(p.heroId);
+  }
+
+  let changed = false;
+
+  for (let idx = 0; idx < rawFallbackPlayers.length; idx++) {
+    const entry = rawFallbackPlayers[idx];
+    if (!entry || typeof entry !== "object") continue;
+    const raw = entry as RawMatchFallbackPlayer;
+    const parsedSlot = parseFallbackTeamAndSlot(raw, idx);
+    if (!parsedSlot) continue;
+
+    const rawHeroId = toSafeInt(raw.hero_id, 0);
+    const candidateHeroId = rawHeroId > 0 && validHeroIds.has(rawHeroId) ? rawHeroId : null;
+    const accountId = toSafeInt(raw.account_id, 0);
+    const name = cleanPlayerName(raw.name);
+    const sideList = parsedSlot.team === 0 ? radiantRaw : direRaw;
+
+    const existing =
+      (accountId > 0 ? sideList.find((p) => p.accountId === accountId) : undefined) ??
+      (candidateHeroId !== null ? sideList.find((p) => p.heroId === candidateHeroId) : undefined) ??
+      (parsedSlot.teamSlot >= 1 && parsedSlot.teamSlot <= 5
+        ? sideList.find((p) => p.teamSlot === parsedSlot.teamSlot)
+        : undefined);
+
+    if (existing) {
+      if (existing.heroId === null && candidateHeroId !== null && !usedHeroIds.has(candidateHeroId)) {
+        existing.heroId = candidateHeroId;
+        usedHeroIds.add(candidateHeroId);
+        changed = true;
+      }
+      if (!existing.name && name) {
+        existing.name = name;
+        changed = true;
+      }
+      continue;
+    }
+
+    if (sideList.length >= 5 || candidateHeroId === null || usedHeroIds.has(candidateHeroId)) {
+      continue;
+    }
+
+    usedHeroIds.add(candidateHeroId);
+    sideList.push({
+      accountId,
+      heroId: candidateHeroId,
+      team: parsedSlot.team,
+      teamSlot: parsedSlot.teamSlot,
+      fantasyRole: 0,
+      name,
+    });
+    changed = true;
+  }
+
+  if (!changed) {
+    return match;
+  }
+
+  radiantRaw.sort((a, b) => a.teamSlot - b.teamSlot);
+  direRaw.sort((a, b) => a.teamSlot - b.teamSlot);
+  const radiantPlayers = assignLiveTeamRoles(radiantRaw);
+  const direPlayers = assignLiveTeamRoles(direRaw);
+  const pickedCount =
+    radiantPlayers.filter((p) => p?.heroId != null).length +
+    direPlayers.filter((p) => p?.heroId != null).length;
+
+  return {
+    ...match,
+    radiantPlayers,
+    direPlayers,
+    pickedCount,
+    isDraftComplete: pickedCount === 10,
+  };
 }
 
 export function liveMatchToDraftSlots(match: LiveTournamentMatch): DraftSlot[] {
@@ -398,23 +558,149 @@ export function getLivePlayerNameForSlot(
   return matched?.name ? matched.name : null;
 }
 
-async function fetchLeagueNames(signal?: AbortSignal): Promise<Record<number, string>> {
+function buildFinishedMatchIdSet(rawProMatches: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (!Array.isArray(rawProMatches)) {
+    return ids;
+  }
+  for (const item of rawProMatches) {
+    if (!item || typeof item !== "object") continue;
+    const rawMid = (item as RawProMatch).match_id;
+    const matchId =
+      typeof rawMid === "string"
+        ? rawMid.trim()
+        : typeof rawMid === "number" && Number.isFinite(rawMid)
+          ? String(Math.trunc(rawMid))
+          : "";
+    if (matchId && matchId !== "0") {
+      ids.add(matchId);
+    }
+  }
+  return ids;
+}
+
+async function fetchProMatchMeta(signal?: AbortSignal): Promise<{
+  leagueNames: Record<number, string>;
+  finishedMatchIds: Set<string>;
+}> {
   const now = Date.now();
-  if (cachedLeagueNames && now - cachedLeagueNames.fetchedAt < LEAGUE_NAME_CACHE_TTL_MS) {
-    return cachedLeagueNames.map;
+  if (cachedProMatchMeta && now - cachedProMatchMeta.fetchedAt < LEAGUE_NAME_CACHE_TTL_MS) {
+    return {
+      leagueNames: cachedProMatchMeta.leagueNames,
+      finishedMatchIds: cachedProMatchMeta.finishedMatchIds,
+    };
   }
   try {
     const resp = await fetch(OPENDOTA_PRO_MATCHES_URL, { signal });
     if (!resp.ok) {
-      return cachedLeagueNames?.map ?? {};
+      return {
+        leagueNames: cachedProMatchMeta?.leagueNames ?? {},
+        finishedMatchIds: cachedProMatchMeta?.finishedMatchIds ?? new Set<string>(),
+      };
     }
     const data: unknown = await resp.json();
-    const map = buildLeagueNameMap(data);
-    cachedLeagueNames = { map, fetchedAt: Date.now() };
-    return map;
+    const leagueNames = buildLeagueNameMap(data);
+    const finishedMatchIds = buildFinishedMatchIdSet(data);
+    cachedProMatchMeta = { leagueNames, finishedMatchIds, fetchedAt: Date.now() };
+    return { leagueNames, finishedMatchIds };
   } catch {
-    return cachedLeagueNames?.map ?? {};
+    return {
+      leagueNames: cachedProMatchMeta?.leagueNames ?? {},
+      finishedMatchIds: cachedProMatchMeta?.finishedMatchIds ?? new Set<string>(),
+    };
   }
+}
+
+function snapshotMatchPlayers(match: LiveTournamentMatch): RawMatchFallbackPlayer[] {
+  const out: RawMatchFallbackPlayer[] = [];
+  for (const p of [...match.radiantPlayers, ...match.direPlayers]) {
+    if (!p || p.heroId === null) continue;
+    const zeroBasedSlot = p.teamSlot >= 1 && p.teamSlot <= 5 ? p.teamSlot - 1 : -1;
+    out.push({
+      account_id: p.accountId,
+      hero_id: p.heroId,
+      team_number: p.team,
+      team_slot: zeroBasedSlot,
+      name: p.name,
+    });
+  }
+  return out;
+}
+
+function rememberMatchPlayers(match: LiveTournamentMatch): void {
+  if (match.pickedCount === 0) return;
+  const existing = knownLivePlayersCache.get(match.matchId);
+  if (existing && existing.length >= match.pickedCount) {
+    return;
+  }
+  if (!existing && knownLivePlayersCache.size >= KNOWN_LIVE_PLAYERS_MAX_ENTRIES) {
+    const oldestKey = knownLivePlayersCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      knownLivePlayersCache.delete(oldestKey);
+    }
+  }
+  knownLivePlayersCache.set(match.matchId, snapshotMatchPlayers(match));
+}
+
+function setMatchFallbackCache(matchId: string, players: RawMatchFallbackPlayer[] | null): void {
+  if (!matchFallbackCache.has(matchId) && matchFallbackCache.size >= KNOWN_LIVE_PLAYERS_MAX_ENTRIES) {
+    const oldestKey = matchFallbackCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      matchFallbackCache.delete(oldestKey);
+    }
+  }
+  matchFallbackCache.set(matchId, { players, fetchedAt: Date.now() });
+}
+
+async function fetchMatchFallbackPlayers(
+  matchIds: readonly string[],
+  signal?: AbortSignal,
+): Promise<Record<string, RawMatchFallbackPlayer[] | null>> {
+  const now = Date.now();
+  const uniqueIds = Array.from(new Set(matchIds.filter((id) => id.length > 0)));
+  const missing = uniqueIds.filter((id) => {
+    const cached = matchFallbackCache.get(id);
+    if (!cached) return true;
+    const ttl = cached.players ? MATCH_FALLBACK_HIT_TTL_MS : MATCH_FALLBACK_MISS_TTL_MS;
+    return now - cached.fetchedAt >= ttl;
+  });
+
+  if (missing.length > 0) {
+    let nextIdx = 0;
+    const worker = async () => {
+      while (nextIdx < missing.length) {
+        if (signal?.aborted) return;
+        const matchId = missing[nextIdx++]!;
+        try {
+          const resp = await fetch(`${OPENDOTA_MATCH_URL}/${encodeURIComponent(matchId)}`, {
+            signal,
+          });
+          if (resp.status === 404) {
+            setMatchFallbackCache(matchId, null);
+            continue;
+          }
+          if (!resp.ok) {
+            continue;
+          }
+          const data = (await resp.json()) as { players?: unknown };
+          const players = Array.isArray(data.players)
+            ? (data.players as RawMatchFallbackPlayer[])
+            : null;
+          setMatchFallbackCache(matchId, players && players.length > 0 ? players : null);
+        } catch {
+          // Leave transient failures uncached so later polls can retry.
+        }
+      }
+    };
+    const workerCount = Math.min(MATCH_FALLBACK_CONCURRENCY, missing.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  }
+
+  const resolved: Record<string, RawMatchFallbackPlayer[] | null> = {};
+  for (const id of uniqueIds) {
+    resolved[id] = matchFallbackCache.get(id)?.players ?? null;
+  }
+  return resolved;
 }
 
 async function fetchTeamLogos(
@@ -471,30 +757,52 @@ export async function fetchLiveTournamentMatches(
       .filter((id) => Number.isFinite(id) && id > 0),
   );
 
-  const [liveResp, leagueNames] = await Promise.all([
+  const [liveResp, proMeta] = await Promise.all([
     fetch(OPENDOTA_LIVE_URL, { signal: options?.signal }),
-    fetchLeagueNames(options?.signal),
+    fetchProMatchMeta(options?.signal),
   ]);
 
   if (!liveResp.ok) {
     throw new Error(`HTTP ${liveResp.status}`);
   }
   const rawLive: unknown = await liveResp.json();
-  const baseMatches = parseLiveTournamentMatches(rawLive, leagueNames, validHeroIds);
+  let matches = parseLiveTournamentMatches(rawLive, proMeta.leagueNames, validHeroIds).map((m) => {
+    if (!m.isDraftComplete) {
+      const remembered = knownLivePlayersCache.get(m.matchId);
+      if (remembered) {
+        return backfillLiveMatchPlayers(m, remembered, validHeroIds);
+      }
+    }
+    return m;
+  });
+
+  const incompleteMatchIds = matches
+    .filter((m) => !m.isDraftComplete && (isLiveMatchInProgress(m) || proMeta.finishedMatchIds.has(m.matchId)))
+    .map((m) => m.matchId);
 
   const teamIds: number[] = [];
-  for (const m of baseMatches) {
+  for (const m of matches) {
     if (m.radiantTeamId > 0) teamIds.push(m.radiantTeamId);
     if (m.direTeamId > 0) teamIds.push(m.direTeamId);
   }
-  if (teamIds.length === 0) {
-    return baseMatches;
-  }
 
-  const logos = await fetchTeamLogos(teamIds, options?.signal);
-  return baseMatches.map((m) => ({
-    ...m,
-    radiantLogoUrl: m.radiantTeamId > 0 ? (logos[m.radiantTeamId] ?? null) : null,
-    direLogoUrl: m.direTeamId > 0 ? (logos[m.direTeamId] ?? null) : null,
-  }));
+  const [logos, fallbackPlayersByMatch] = await Promise.all([
+    teamIds.length > 0 ? fetchTeamLogos(teamIds, options?.signal) : Promise.resolve({} as Record<number, string | null>),
+    incompleteMatchIds.length > 0
+      ? fetchMatchFallbackPlayers(incompleteMatchIds, options?.signal)
+      : Promise.resolve({} as Record<string, RawMatchFallbackPlayer[] | null>),
+  ]);
+
+  matches = matches.map((m) => {
+    const fallbackPlayers = fallbackPlayersByMatch[m.matchId];
+    const hydrated = fallbackPlayers ? backfillLiveMatchPlayers(m, fallbackPlayers, validHeroIds) : m;
+    rememberMatchPlayers(hydrated);
+    return {
+      ...hydrated,
+      radiantLogoUrl: hydrated.radiantTeamId > 0 ? (logos[hydrated.radiantTeamId] ?? null) : null,
+      direLogoUrl: hydrated.direTeamId > 0 ? (logos[hydrated.direTeamId] ?? null) : null,
+    };
+  });
+
+  return sortLiveMatches(matches);
 }
