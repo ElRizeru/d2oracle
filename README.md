@@ -21,6 +21,12 @@
   <b>English</b> · <a href="README.ru.md">Русский</a> · <a href="README.uk.md">Українська</a>
 </p>
 
+<p align="center">
+  <a href="https://elrizeru.github.io/d2oracle/">
+    <img src="docs/preview.png" alt="d2oracle draft analysis screenshot" width="900">
+  </a>
+</p>
+
 ---
 
 ## What you get

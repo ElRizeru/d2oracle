@@ -21,6 +21,12 @@
   <a href="README.md">English</a> · <a href="README.ru.md">Русский</a> · <b>Українська</b>
 </p>
 
+<p align="center">
+  <a href="https://elrizeru.github.io/d2oracle/">
+    <img src="docs/preview.png" alt="Скріншот розбору драфту в d2oracle" width="900">
+  </a>
+</p>
+
 ---
 
 ## Що показує
