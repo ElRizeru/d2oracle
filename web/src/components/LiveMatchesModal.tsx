@@ -5,6 +5,7 @@ import { ROLE_NAMES } from "../data/draftPresets";
 import {
   formatGameClock,
   formatGoldLead,
+  isLiveMatchInProgress,
   type LiveTournamentMatch,
 } from "../data/liveMatches";
 import type { HeroMeta, RolePosition } from "../types/oracle";
@@ -130,6 +131,7 @@ export function LiveMatchesModal({
               {matches.map((match) => {
                 const lead = formatGoldLead(match.radiantLead);
                 const isActive = activeMatchId === match.matchId;
+                const inProgress = isLiveMatchInProgress(match);
                 return (
                   <button
                     key={match.matchId}
@@ -146,6 +148,10 @@ export function LiveMatchesModal({
                         {match.isDraftComplete ? (
                           <span className="live-card__clock measured">
                             {formatGameClock(match.gameTimeSec)}
+                          </span>
+                        ) : inProgress ? (
+                          <span className="live-card__clock measured">
+                            {formatGameClock(match.gameTimeSec)} · {match.pickedCount}/10
                           </span>
                         ) : (
                           <span className="live-card__drafting measured">
@@ -196,7 +202,7 @@ export function LiveMatchesModal({
                             const roleName = ROLE_NAMES[pos].full;
                             const title = hero
                               ? `${roleName}: ${hero.display_name}${p?.name ? ` (${p.name})` : ""}`
-                              : `${roleName}: ${p?.name || "Draft"}`;
+                              : `${roleName}: ${p?.name || (inProgress ? "Unavailable" : "Draft")}`;
                             return (
                               <div key={pos} className="live-roster-slot" title={title}>
                                 <span
@@ -212,7 +218,9 @@ export function LiveMatchesModal({
                                       decorative
                                     />
                                   ) : (
-                                    <span className="live-roster-slot__draft">DRAFT</span>
+                                    <span className="live-roster-slot__draft">
+                                      {inProgress ? "—" : "DRAFT"}
+                                    </span>
                                   )}
                                   <span className="live-roster-slot__role" aria-hidden="true">
                                     <RoleIcon position={pos} size={11} />

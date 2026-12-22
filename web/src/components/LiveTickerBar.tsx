@@ -1,7 +1,11 @@
 import type { CSSProperties } from "react";
 import { ChevronRight, RefreshCw, Trophy } from "lucide-react";
 
-import { formatGameClock, type LiveTournamentMatch } from "../data/liveMatches";
+import {
+  formatGameClock,
+  isLiveMatchInProgress,
+  type LiveTournamentMatch,
+} from "../data/liveMatches";
 import type { HeroMeta } from "../types/oracle";
 import { HeroPortraitImg } from "./HeroPortraitImg";
 import { TeamLogoImg } from "./TeamLogoImg";
@@ -39,6 +43,7 @@ export function LiveTickerBar({
 
   const renderCard = (match: LiveTournamentMatch, key: string, hiddenCopy: boolean) => {
     const isActive = activeMatchId === match.matchId;
+    const inProgress = isLiveMatchInProgress(match);
     return (
       <button
         key={key}
@@ -123,7 +128,7 @@ export function LiveTickerBar({
 
         <div className="live-ticker-card__status">
           <span className="live-ticker-card__clock measured">
-            {match.isDraftComplete ? formatGameClock(match.gameTimeSec) : "Draft"}
+            {match.isDraftComplete || inProgress ? formatGameClock(match.gameTimeSec) : "Draft"}
           </span>
           <span className="live-ticker-card__sub">
             {match.isDraftComplete ? "LIVE" : `${match.pickedCount}/10`}
@@ -135,7 +140,9 @@ export function LiveTickerBar({
           <span className="measured">
             {match.isDraftComplete
               ? `${formatGameClock(match.gameTimeSec)} · LIVE`
-              : `Draft ${match.pickedCount}/10`}
+              : inProgress
+                ? `${formatGameClock(match.gameTimeSec)} · ${match.pickedCount}/10`
+                : `Draft ${match.pickedCount}/10`}
           </span>
         </div>
       </button>

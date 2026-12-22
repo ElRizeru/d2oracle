@@ -1,14 +1,18 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   assignLiveTeamRoles,
+  backfillLiveMatchPlayers,
   buildLeagueNameMap,
+  fetchLiveTournamentMatches,
   formatGameClock,
   formatGoldLead,
   getLivePlayerNameForSlot,
+  isLiveMatchInProgress,
   liveMatchToDraftSlots,
   parseLiveTournamentMatches,
 } from "../src/data/liveMatches";
+import type { HeroMeta } from "../src/types/oracle";
 
 describe("liveMatches", () => {
   it("builds league name map from proMatches payload safely", () => {
@@ -149,5 +153,235 @@ describe("liveMatches", () => {
     expect(formatGoldLead(-32343)).toEqual({ label: "Dire +32.3k", side: "dire" });
     expect(formatGoldLead(200)).toEqual({ label: "Even gold", side: "even" });
     expect(formatGoldLead(Number.NaN)).toEqual({ label: "Even gold", side: "even" });
+  });
+
+  it("distinguishes drafting matches from in-progress matches", () => {
+    expect(isLiveMatchInProgress({ gameTimeSec: -35, radiantScore: 0, direScore: 0 })).toBe(false);
+    expect(isLiveMatchInProgress({ gameTimeSec: 0, radiantScore: 0, direScore: 0 })).toBe(false);
+    expect(isLiveMatchInProgress({ gameTimeSec: 120, radiantScore: 0, direScore: 0 })).toBe(true);
+    expect(isLiveMatchInProgress({ gameTimeSec: 0, radiantScore: 1, direScore: 0 })).toBe(true);
+  });
+
+  it("backfills a dropped player from OpenDota match details and preserves live metadata", () => {
+    const validHeroes = new Set([1, 7, 21, 23, 31, 62, 78, 80, 108, 123]);
+    const fixedNowSec = 1797974831;
+
+    const [incomplete] = parseLiveTournamentMatches(
+      [
+        {
+          match_id: "9162383682",
+          league_id: 19944,
+          deactivate_time: fixedNowSec + 228,
+          team_name_radiant: "Zero Tenacity",
+          team_name_dire: "V",
+          radiant_score: 23,
+          dire_score: 27,
+          radiant_lead: -24922,
+          game_time: 2092,
+          spectators: 78,
+          players: [
+            { account_id: 847851833, hero_id: 21, team_slot: 5, team: 0, name: "raregods", fantasy_role: 2 },
+            { account_id: 185059559, hero_id: 31, team_slot: 3, team: 0, name: "Till The End", fantasy_role: 0 },
+            { account_id: 1657135701, hero_id: 1, team_slot: 1, team: 0, name: "nesfeer", fantasy_role: 0 },
+            { account_id: 170809075, hero_id: 23, team_slot: 2, team: 0 },
+            { account_id: 116881520, hero_id: 78, team_slot: 3, team: 1, name: "Yayo", fantasy_role: 1 },
+            { account_id: 148180390, hero_id: 123, team_slot: 1, team: 1 },
+            { account_id: 193884241, hero_id: 62, team_slot: 2, team: 1, name: "ponlo", fantasy_role: 2 },
+            { account_id: 171097887, hero_id: 80, team_slot: 4, team: 1, name: "Nande", fantasy_role: 1 },
+            { account_id: 106755427, hero_id: 7, team_slot: 5, team: 1, name: "Mo13ei", fantasy_role: 1 },
+          ],
+        },
+      ],
+      { 19944: "EPL Masters 2026" },
+      validHeroes,
+      {},
+      fixedNowSec,
+    );
+
+    expect(incomplete).toBeDefined();
+    expect(incomplete!.pickedCount).toBe(9);
+    expect(incomplete!.isDraftComplete).toBe(false);
+
+    const hydrated = backfillLiveMatchPlayers(
+      incomplete!,
+      [
+        { player_slot: 0, team_number: 0, team_slot: 0, account_id: 1657135701, hero_id: 1, name: "nesfeer" },
+        { player_slot: 1, team_number: 0, team_slot: 1, account_id: 170809075, hero_id: 23, name: null },
+        { player_slot: 2, team_number: 0, team_slot: 2, account_id: 185059559, hero_id: 31, name: "Till The End" },
+        { player_slot: 3, team_number: 0, team_slot: 3, account_id: 117514269, hero_id: 108, name: "laise" },
+        { player_slot: 4, team_number: 0, team_slot: 4, account_id: 847851833, hero_id: 21, name: "raregods" },
+        { player_slot: 128, team_number: 1, team_slot: 0, account_id: 148180390, hero_id: 123, name: null },
+        { player_slot: 129, team_number: 1, team_slot: 1, account_id: 193884241, hero_id: 62, name: "ponlo" },
+        { player_slot: 130, team_number: 1, team_slot: 2, account_id: 116881520, hero_id: 78, name: "Yayo" },
+        { player_slot: 131, team_number: 1, team_slot: 3, account_id: 171097887, hero_id: 80, name: "Nande" },
+        { player_slot: 132, team_number: 1, team_slot: 4, account_id: 106755427, hero_id: 7, name: "Mo13ei" },
+      ],
+      validHeroes,
+    );
+
+    expect(hydrated.pickedCount).toBe(10);
+    expect(hydrated.isDraftComplete).toBe(true);
+    expect(hydrated.radiantPlayers.map((p) => p?.heroId)).toEqual([1, 23, 108, 21, 31]);
+    expect(hydrated.radiantPlayers[2]?.name).toBe("laise");
+    expect(hydrated.radiantPlayers[3]?.fantasyRole).toBe(2);
+
+    const slots = liveMatchToDraftSlots(hydrated);
+    expect(slots.every((s) => s.heroId !== null)).toBe(true);
+    expect(getLivePlayerNameForSlot(hydrated, slots[2]!)).toBe("laise");
+  });
+
+  it("fills missing heroId on an existing player without duplicating slots", () => {
+    const validHeroes = new Set([1, 7, 21, 23, 31, 62, 78, 80, 108, 123]);
+    const [match] = parseLiveTournamentMatches(
+      [
+        {
+          match_id: "9162399901",
+          league_id: 19944,
+          deactivate_time: 0,
+          team_name_radiant: "Rad",
+          team_name_dire: "Dire",
+          game_time: 600,
+          players: [
+            { account_id: 101, hero_id: 1, team_slot: 1, team: 0, name: "p1" },
+            { account_id: 102, hero_id: 23, team_slot: 2, team: 0, name: "p2" },
+            { account_id: 103, hero_id: 0, team_slot: 3, team: 0, name: "" },
+            { account_id: 104, hero_id: 21, team_slot: 4, team: 0, name: "p4" },
+            { account_id: 105, hero_id: 31, team_slot: 5, team: 0, name: "p5" },
+            { account_id: 201, hero_id: 80, team_slot: 1, team: 1 },
+            { account_id: 202, hero_id: 7, team_slot: 2, team: 1 },
+            { account_id: 203, hero_id: 78, team_slot: 3, team: 1 },
+            { account_id: 204, hero_id: 62, team_slot: 4, team: 1 },
+            { account_id: 205, hero_id: 123, team_slot: 5, team: 1 },
+          ],
+        },
+      ],
+      {},
+      validHeroes,
+    );
+
+    expect(match!.pickedCount).toBe(9);
+    const hydrated = backfillLiveMatchPlayers(
+      match!,
+      [{ player_slot: 2, account_id: 103, hero_id: 108, name: "laise" }],
+      validHeroes,
+    );
+    expect(hydrated.pickedCount).toBe(10);
+    expect(hydrated.isDraftComplete).toBe(true);
+    expect(hydrated.radiantPlayers.find((p) => p?.heroId === 108)?.name).toBe("laise");
+  });
+
+  describe("fetchLiveTournamentMatches fallback", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it("hydrates incomplete in-progress matches via /api/matches/{id} and skips drafting games", async () => {
+      const heroIds = [1, 7, 21, 23, 31, 62, 78, 80, 108, 123];
+      const heroesById: Record<string, HeroMeta> = Object.fromEntries(
+        heroIds.map((id) => [
+          String(id),
+          {
+            id,
+            idx: id,
+            short_name: `hero_${id}`,
+            display_name: `Hero ${id}`,
+            primary_attr: "str",
+            attack_type: "Melee",
+            roles: [],
+            img: null,
+            icon: null,
+            skill_ability_ids: [],
+            talent_tiers: { "10": [], "15": [], "20": [], "25": [] },
+          },
+        ]),
+      );
+
+      const requestedUrls: string[] = [];
+      const mockFetch = vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        if (url.endsWith("/api/live")) {
+          return new Response(
+            JSON.stringify([
+              {
+                match_id: "99100001",
+                league_id: 19944,
+                deactivate_time: 0,
+                team_name_radiant: "Zero Tenacity",
+                team_name_dire: "V",
+                radiant_score: 23,
+                dire_score: 27,
+                game_time: 2092,
+                players: [
+                  { account_id: 1, hero_id: 1, team_slot: 1, team: 0, name: "nesfeer" },
+                  { account_id: 2, hero_id: 23, team_slot: 2, team: 0 },
+                  { account_id: 3, hero_id: 31, team_slot: 3, team: 0, name: "Till The End" },
+                  { account_id: 5, hero_id: 21, team_slot: 5, team: 0, name: "raregods" },
+                  { account_id: 6, hero_id: 123, team_slot: 1, team: 1 },
+                  { account_id: 7, hero_id: 62, team_slot: 2, team: 1 },
+                  { account_id: 8, hero_id: 78, team_slot: 3, team: 1 },
+                  { account_id: 9, hero_id: 80, team_slot: 4, team: 1 },
+                  { account_id: 10, hero_id: 7, team_slot: 5, team: 1 },
+                ],
+              },
+              {
+                match_id: "99100002",
+                league_id: 19944,
+                deactivate_time: 0,
+                team_name_radiant: "Draft A",
+                team_name_dire: "Draft B",
+                radiant_score: 0,
+                dire_score: 0,
+                game_time: -40,
+                players: [
+                  { account_id: 11, hero_id: 1, team_slot: 1, team: 0 },
+                  { account_id: 12, hero_id: 7, team_slot: 1, team: 1 },
+                ],
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/api/proMatches")) {
+          return new Response(
+            JSON.stringify([{ match_id: 99100001, leagueid: 19944, league_name: "EPL Masters 2026" }]),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/api/matches/99100001")) {
+          return new Response(
+            JSON.stringify({
+              match_id: 99100001,
+              players: [
+                { player_slot: 0, account_id: 1, hero_id: 1, name: "nesfeer" },
+                { player_slot: 1, account_id: 2, hero_id: 23, name: null },
+                { player_slot: 2, account_id: 3, hero_id: 31, name: "Till The End" },
+                { player_slot: 3, account_id: 4, hero_id: 108, name: "laise" },
+                { player_slot: 4, account_id: 5, hero_id: 21, name: "raregods" },
+                { player_slot: 128, account_id: 6, hero_id: 123 },
+                { player_slot: 129, account_id: 7, hero_id: 62 },
+                { player_slot: 130, account_id: 8, hero_id: 78 },
+                { player_slot: 131, account_id: 9, hero_id: 80 },
+                { player_slot: 132, account_id: 10, hero_id: 7 },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      });
+      vi.stubGlobal("fetch", mockFetch);
+
+      const matches = await fetchLiveTournamentMatches(heroesById);
+      expect(matches).toHaveLength(2);
+      expect(matches[0]!.matchId).toBe("99100001");
+      expect(matches[0]!.pickedCount).toBe(10);
+      expect(matches[0]!.isDraftComplete).toBe(true);
+      expect(matches[0]!.radiantPlayers.some((p) => p?.heroId === 108 && p.name === "laise")).toBe(
+        true,
+      );
+      expect(requestedUrls.some((u) => u.endsWith("/api/matches/99100001"))).toBe(true);
+      expect(requestedUrls.some((u) => u.endsWith("/api/matches/99100002"))).toBe(false);
+    });
   });
 });
