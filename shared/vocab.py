@@ -19,6 +19,12 @@ SPECIAL_ITEM_TOKENS: dict[str, int] = {"<PAD>": 0, "<BOS>": 1, "<EOS>": 2}
 # Intermediate pure-stat recipe components >= 800 gold that are never final build slots.
 INTERMEDIATE_COMPONENT_NAMES: frozenset[str] = frozenset({"pers", "oblivion_staff", "soul_booster"})
 
+# Removed shop items that Valve Datafeed still lists with recipes and cost >= 800
+# without an isPurchasable flag; re-allowed automatically if present in patch_item_ids.
+REMOVED_SHOP_ITEM_NAMES: frozenset[str] = frozenset(
+    {"necronomicon", "necronomicon_2", "necronomicon_3", "trident", "wraith_pact"}
+)
+
 # Non-crafted or special-qual iconic slots that belong in hero key builds.
 ICONIC_NON_CREATED_ITEMS: frozenset[str] = frozenset(
     {"blink", "aghanims_shard", "rapier", "moon_shard", "ghost"}
@@ -817,6 +823,8 @@ def _build_items_section(
                 continue
             short = full_name.removeprefix("item_")
             if short in INTERMEDIATE_COMPONENT_NAMES or short in ITEM_ALIAS_TARGETS:
+                continue
+            if short in REMOVED_SHOP_ITEM_NAMES and item_id not in patch_item_ids:
                 continue
 
             v_list_entry = valve_itemlist_by_id.get(item_id, {})

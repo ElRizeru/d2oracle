@@ -260,3 +260,127 @@ def test_v2_vocab_in_slot_subability_aliases() -> None:
     assert vocab["abilities"]["by_id"]["5485"]["is_levelable"] is True
     assert vocab["abilities"]["by_id"]["5486"]["is_levelable"] is True
     assert vocab["abilities"]["by_id"]["5252"]["is_levelable"] is True
+
+
+def test_valve_datafeed_excludes_removed_shop_items_unless_in_patch_notes() -> None:
+    dota = copy.deepcopy(make_dotaconstants_payload())
+    valve_datafeed = {
+        "herolist": [{"id": 1, "name": "npc_dota_hero_antimage", "name_loc": "Anti-Mage"}],
+        "herodata": {
+            1: {
+                "id": 1,
+                "name": "npc_dota_hero_antimage",
+                "name_loc": "Anti-Mage",
+                "primary_attr": 1,
+                "attack_capability": 1,
+                "abilities": [],
+                "talents": [],
+            }
+        },
+        "itemlist": [
+            {
+                "id": 692,
+                "name": "item_eternal_shroud",
+                "neutral_item_tier": -1,
+                "recipes": [{"items": [31]}],
+            },
+            {
+                "id": 106,
+                "name": "item_necronomicon",
+                "neutral_item_tier": -1,
+                "recipes": [{"items": [23]}],
+            },
+            {
+                "id": 193,
+                "name": "item_necronomicon_2",
+                "neutral_item_tier": -1,
+                "recipes": [{"items": [106]}],
+            },
+            {
+                "id": 194,
+                "name": "item_necronomicon_3",
+                "neutral_item_tier": -1,
+                "recipes": [{"items": [193]}],
+            },
+            {
+                "id": 369,
+                "name": "item_trident",
+                "neutral_item_tier": -1,
+                "recipes": [{"items": [162, 170, 259]}],
+            },
+            {
+                "id": 908,
+                "name": "item_wraith_pact",
+                "neutral_item_tier": -1,
+                "recipes": [{"items": [81]}],
+            },
+        ],
+        "itemdata": {
+            692: {
+                "id": 692,
+                "name": "item_eternal_shroud",
+                "name_loc": "Eternal Shroud",
+                "item_cost": 3900,
+                "item_quality": 4,
+            },
+            106: {
+                "id": 106,
+                "name": "item_necronomicon",
+                "name_loc": "Necronomicon",
+                "item_cost": 2700,
+                "item_quality": 3,
+            },
+            193: {
+                "id": 193,
+                "name": "item_necronomicon_2",
+                "name_loc": "Necronomicon",
+                "item_cost": 3950,
+                "item_quality": 3,
+            },
+            194: {
+                "id": 194,
+                "name": "item_necronomicon_3",
+                "name_loc": "Necronomicon",
+                "item_cost": 5200,
+                "item_quality": 3,
+            },
+            369: {
+                "id": 369,
+                "name": "item_trident",
+                "name_loc": "Trident",
+                "item_cost": 6001,
+                "item_quality": 1,
+            },
+            908: {
+                "id": 908,
+                "name": "item_wraith_pact",
+                "name_loc": "Wraith Pact",
+                "item_cost": 3800,
+                "item_quality": 3,
+            },
+        },
+        "abilitylist": [],
+        "patch_item_ids": [],
+    }
+
+    vocab = build_vocab(
+        {"id": 192, "name": "7.42a", "asOfDateTime": 1795478400},
+        {"heroes": [], "items": [], "abilities": []},
+        dota,
+        valve_datafeed=valve_datafeed,
+    )
+    items_by_short = {v["short_name"] for v in vocab["items"]["by_id"].values()}
+    assert items_by_short == {"eternal_shroud"}
+
+    # If Valve reintroduces a legacy item in future patch notes, patch_item_ids re-allows it.
+    valve_datafeed["patch_item_ids"] = [908]
+    vocab_readded = build_vocab(
+        {"id": 193, "name": "7.43", "asOfDateTime": 1800000000},
+        {"heroes": [], "items": [], "abilities": []},
+        dota,
+        valve_datafeed=valve_datafeed,
+    )
+    assert {v["short_name"] for v in vocab_readded["items"]["by_id"].values()} == {
+        "eternal_shroud",
+        "wraith_pact",
+    }
