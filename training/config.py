@@ -54,15 +54,15 @@ class TrainingConfig:
     d_model: int = 192
     nhead: int = 6
     num_encoder_layers: int = 2
-    stage2_num_layers: int = 2
-    num_decoder_layers: int = 2
-    dim_feedforward: int = 384
+    stage2_num_layers: int = 3
+    num_decoder_layers: int = 3
+    dim_feedforward: int = 512
     dropout: float = 0.1
     max_item_len: int = 12  # <BOS> + up to 11 items / <EOS>
     stage1_pair_dim: int = 28
-    stage1_pair_dropout: float = 0.15
-    fm_l2_weight: float = 3e-3
-    fm_pair_l2_scale: float = 0.25
+    stage1_pair_dropout: float = 0.22
+    fm_l2_weight: float = 5e-3
+    fm_pair_l2_scale: float = 0.40
     stage1_win_trunk_scale: float = 0.50
     use_stage2_block: bool = True
     eos_logit_penalty: float = 0.0
@@ -85,7 +85,7 @@ class TrainingConfig:
     stage1_lr: float | None = None
     fm_lr: float | None = None
     stage2_lr: float | None = None
-    weight_decay: float = 2e-2
+    weight_decay: float = 3e-2
     warmup_ratio: float = 0.05
     val_split: float = 0.1
     pro_val_min_count: int = 100
@@ -101,13 +101,13 @@ class TrainingConfig:
     resume: bool = True
 
     # Optional soft up-weighting for Captains Mode pro matches & recency decay in training loss
-    pro_sample_weight: float = 1.0
+    pro_sample_weight: float = 1.5
     recency_min_weight: float = 0.65
     # Per-player weight on losing builds for discrete build heads (item_ce, skill, talent)
     loser_build_weight: float = 0.35
     # Mild label smoothing on discrete classification heads to curb overconfident memorization
     win_label_smoothing: float = 0.01
-    item_label_smoothing: float = 0.05
+    item_label_smoothing: float = 0.02
 
     # Multi-task loss weights (normalized scales across Stage 1 and Stage 2)
     w_win: float = 2.0

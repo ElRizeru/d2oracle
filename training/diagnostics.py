@@ -233,6 +233,7 @@ def collect_validation_diagnostics(
     full_is_pro_l: list[torch.Tensor] = []
     full_dur_pred_l: list[torch.Tensor] = []
     full_dur_true_l: list[torch.Tensor] = []
+    full_lane_probs_l: list[torch.Tensor] = []
     full_lane_pred_l: list[torch.Tensor] = []
     full_lane_true_l: list[torch.Tensor] = []
     full_lead_pred_l: list[torch.Tensor] = []
@@ -269,6 +270,7 @@ def collect_validation_diagnostics(
         full_is_pro_l.append(b["is_pro_meta"].bool().cpu())
         full_dur_pred_l.append(s1_out["duration_quantiles"].float().cpu())
         full_dur_true_l.append(b["duration_min"].float().cpu())
+        full_lane_probs_l.append(s1_out["lane_probs"].float().cpu())
         full_lane_pred_l.append(s1_out["lane_probs"].argmax(dim=-1).cpu())
         full_lane_true_l.append(b["lane_targets"].cpu())
         full_lead_pred_l.append(s1_out["lead10"].float().cpu())
@@ -301,6 +303,7 @@ def collect_validation_diagnostics(
 
     dur_pred = torch.cat(full_dur_pred_l).numpy()
     dur_true = torch.cat(full_dur_true_l).numpy()
+    lane_probs = torch.cat(full_lane_probs_l).numpy()
     lane_pred = torch.cat(full_lane_pred_l).numpy()
     lane_true = torch.cat(full_lane_true_l).numpy()
     lead_pred = torch.cat(full_lead_pred_l).numpy()
@@ -389,6 +392,7 @@ def collect_validation_diagnostics(
             if m_ln.any()
             else None
         )
+    valid_probs = lane_probs[lane_valid]
     valid_preds = lane_pred[lane_valid]
     valid_trues = lane_true[lane_valid]
     n_lv = max(1, int(valid_trues.size))
@@ -400,6 +404,23 @@ def collect_validation_diagnostics(
         lbl: round(float((valid_trues == cls_i).sum() / n_lv), 4)
         for cls_i, lbl in enumerate(LANE_OUTCOME_LABELS)
     }
+    if valid_trues.size > 0:
+        clipped_lp = np.clip(valid_probs.astype(np.float64), 1e-6, 1.0 - 1e-6)
+        lane_logloss: float | None = round(
+            float(-np.log(clipped_lp[np.arange(valid_trues.size), valid_trues]).mean()), 4
+        )
+        lane_oh = np.eye(len(LANE_OUTCOME_LABELS), dtype=np.float64)[valid_trues]
+        lane_brier: float | None = round(
+            float(np.sum((valid_probs.astype(np.float64) - lane_oh) ** 2, axis=-1).mean()), 4
+        )
+        lane_mean_pred_prob: dict[str, float] | None = {
+            lbl: round(float(valid_probs[:, cls_i].mean()), 4)
+            for cls_i, lbl in enumerate(LANE_OUTCOME_LABELS)
+        }
+    else:
+        lane_logloss = None
+        lane_brier = None
+        lane_mean_pred_prob = None
 
     stage1_breakdown = {
         "duration": {
@@ -414,6 +435,9 @@ def collect_validation_diagnostics(
         },
         "lanes": {
             **lane_accs,
+            "logloss": lane_logloss,
+            "brier": lane_brier,
+            "mean_pred_prob": lane_mean_pred_prob,
             "pred_class_share": lane_pred_share,
             "true_class_share": lane_true_share,
         },
@@ -1048,7 +1072,7 @@ def _format_summary_markdown(summary: dict[str, Any]) -> str:
                 "",
                 "## Duration, Lanes & @10m",
                 f"- Duration p50 MAE={dur.get('p50_mae_min')}m, bias={dur.get('p50_bias_min')}m, IQR={dur.get('avg_iqr_min')}m | inside [p25,p75]={dur.get('within_p25_p75_rate')} (<p25={dur.get('below_p25_rate')}, >p75={dur.get('above_p75_rate')})",
-                f"- Lanes acc: top={ln.get('top_acc')}, mid={ln.get('mid_acc')}, bot={ln.get('bot_acc')} | pred={ln.get('pred_class_share')} | true={ln.get('true_class_share')}",
+                f"- Lanes acc: top={ln.get('top_acc')}, mid={ln.get('mid_acc')}, bot={ln.get('bot_acc')} | logloss={ln.get('logloss')}, brier={ln.get('brier')} | mean_prob={ln.get('mean_pred_prob')} | pred={ln.get('pred_class_share')} | true={ln.get('true_class_share')}",
                 f"- @10m leads: gold_mae={l10.get('gold_mae')} (bias={l10.get('gold_bias')}), xp_mae={l10.get('xp_mae')} (bias={l10.get('xp_bias')})",
             ]
         )

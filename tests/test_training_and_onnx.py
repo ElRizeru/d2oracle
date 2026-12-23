@@ -527,9 +527,16 @@ def test_end_to_end_train_export_and_onnx_parity(
 
 
 def test_real_patch_vocab_export_parity_and_payload_budget_if_present(tmp_path: Path) -> None:
-    vocab_file = Path("data/constants/vocab_190.json")
-    if not vocab_file.exists():
-        pytest.skip("Local data/constants/vocab_190.json not present")
+    vocab_file = next(
+        (
+            p
+            for p in (Path("web/public/models/vocab.json"), Path("data/constants/vocab_190.json"))
+            if p.exists()
+        ),
+        None,
+    )
+    if vocab_file is None:
+        pytest.skip("No real patch vocab.json present locally")
 
     vocab = json.loads(vocab_file.read_text(encoding="utf-8"))
     vidx = VocabIndex(vocab)
@@ -537,9 +544,9 @@ def test_real_patch_vocab_export_parity_and_payload_budget_if_present(tmp_path: 
         d_model=192,
         nhead=6,
         num_encoder_layers=2,
-        stage2_num_layers=2,
-        num_decoder_layers=2,
-        dim_feedforward=384,
+        stage2_num_layers=3,
+        num_decoder_layers=3,
+        dim_feedforward=512,
         dropout=0.0,
         max_item_len=12,
     )
@@ -2111,6 +2118,11 @@ def test_fully_masked_branchless_loss_and_diagnostics_bundle(
     )
     assert diag["num_evaluated"] == 3
     assert diag["win_calibration"]["count"] == 3
+    lane_diag = diag["stage1_breakdown"]["lanes"]
+    assert lane_diag["logloss"] is not None and lane_diag["logloss"] > 0.0
+    assert lane_diag["brier"] is not None and 0.0 <= lane_diag["brier"] <= 2.0
+    assert lane_diag["mean_pred_prob"] is not None
+    assert sum(lane_diag["mean_pred_prob"].values()) == pytest.approx(1.0, abs=1e-3)
     assert "P1" in diag["per_position"] and "combat_share_mae" in diag["per_position"]["P1"]
     assert diag["duration_override_check"]["stage1_win_max_diff"] < 1e-5
     assert diag["item_decode_stats"]["num_decoded_matches"] == 3
