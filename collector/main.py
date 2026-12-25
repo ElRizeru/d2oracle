@@ -39,7 +39,6 @@ from collector.ingestion import (
 )
 from collector.patch_manager import ActivePatchContext, PatchManager
 from collector.rate_limit import QuotaExhaustedError
-from collector.repair import ShardRepairer
 from shared.valve_datafeed import ValveDatafeedTransientError
 
 __all__ = [
@@ -47,7 +46,6 @@ __all__ = [
     "OPENDOTA_FETCH_CAP",
     "PUBLIC_DISCOVERY_PENDING_THRESHOLD",
     "PUB_OPENDOTA_RECOVERY_PER_CYCLE_CAP",
-    "REPAIR_BACKGROUND_INTERVAL_SECONDS",
     "STEAM_HISTORY_INTERVAL_SECONDS",
     "STEAM_HISTORY_MIN_EMPTY_BFS_STREAK",
     "STEAM_HISTORY_PENDING_THRESHOLD",
@@ -67,7 +65,6 @@ STRATZ_FETCH_CAP: int = 40
 OPENDOTA_FETCH_CAP: int = 20
 PUBLIC_DISCOVERY_PENDING_THRESHOLD: int = 15
 STEAM_HISTORY_PENDING_THRESHOLD: int = 5
-REPAIR_BACKGROUND_INTERVAL_SECONDS: float = 1200.0
 OPENDOTA_EXPLORER_PRO_INTERVAL_SECONDS: float = 7200.0
 STEAM_HISTORY_MIN_EMPTY_BFS_STREAK: int = 3
 STEAM_HISTORY_INTERVAL_SECONDS: float = 300.0
@@ -129,15 +126,8 @@ class CollectorRunner(MatchIngestionMixin):
         self._last_steam_live_discovery_at: float | None = None
         self._last_opendota_live_discovery_at: float | None = None
         self._last_steam_history_at: float | None = None
-        self._last_repair_at: float | None = None
         self._empty_bfs_streak: int = 0
         self._pub_od_recovery_this_cycle: int = 0
-        self._repairer = ShardRepairer(
-            db=db,
-            hf_storage=hf_storage,
-            opendota=opendota,
-            stratz=stratz,
-        )
 
     def request_stop(self) -> None:
         self._stop_requested = True
@@ -359,62 +349,6 @@ class CollectorRunner(MatchIngestionMixin):
             await self._sleep_interruptible(sleep_for)
             return 0, next_streak
 
-    async def _maybe_run_background_repair(
-        self,
-        ctx: ActivePatchContext | None,
-        *,
-        dry_run: bool,
-        once: bool,
-        no_upload: bool,
-        max_opendota_calls: int,
-        min_opendota_day_reserve: int,
-        min_stratz_day_reserve: int = 1500,
-        respect_interval: bool = True,
-    ) -> None:
-        if (
-            ctx is None
-            or not self.settings.enable_shard_repair
-            or dry_run
-            or once
-            or no_upload
-            or self._stop_requested
-        ):
-            return
-        now = self._clock()
-        if (
-            respect_interval
-            and self._last_repair_at is not None
-            and (now - self._last_repair_at) < REPAIR_BACKGROUND_INTERVAL_SECONDS
-        ):
-            return
-        has_stratz = self.stratz is not None and self.stratz.rate_limiter.has_spare_capacity(
-            min_day_remaining=min_stratz_day_reserve, min_minute_remaining=10
-        )
-        has_od = self.opendota.rate_limiter.has_spare_capacity(
-            min_day_remaining=min_opendota_day_reserve, min_minute_remaining=8
-        )
-        if not has_stratz and not has_od:
-            return
-        self._last_repair_at = now
-        try:
-            await self._repairer.repair_step(
-                ctx,
-                max_opendota_calls=max_opendota_calls,
-                max_shards=1,
-                min_opendota_day_reserve=min_opendota_day_reserve,
-                min_stratz_day_reserve=min_stratz_day_reserve,
-            )
-        except (
-            QuotaExhaustedError,
-            StratzGraphQLError,
-            StratzTransientError,
-            OpenDotaTransientError,
-            *_HF_STORAGE_ERRORS,
-        ) as exc:
-            if _is_auth_error(exc):
-                raise
-            logger.warning("Background shard repair slice skipped (%s)", exc)
-
     async def run(
         self,
         *,
@@ -464,7 +398,6 @@ class CollectorRunner(MatchIngestionMixin):
                         self._last_steam_live_discovery_at = None
                         self._last_opendota_live_discovery_at = None
                         self._last_steam_history_at = None
-                        self._last_repair_at = None
                         self._empty_bfs_streak = 0
                         logger.info(
                             "Switched cleanly to new patch %s (gv=%d)",
@@ -584,15 +517,6 @@ class CollectorRunner(MatchIngestionMixin):
                     error_backoff_seconds=error_backoff_seconds,
                 )
                 flushed_shards += fl_delta
-                await self._maybe_run_background_repair(
-                    ctx,
-                    dry_run=dry_run,
-                    once=once,
-                    no_upload=no_upload,
-                    max_opendota_calls=60,
-                    min_opendota_day_reserve=500,
-                    respect_interval=True,
-                )
                 consecutive_errors = 0
                 if once:
                     break
@@ -607,22 +531,8 @@ class CollectorRunner(MatchIngestionMixin):
                 if dry_run or once:
                     break
                 sleep_for = min(3600.0, max(60.0, exc.retry_after_seconds))
-                if exc.limiter_name == "stratz":
-                    repair_started_at = self._clock()
-                    await self._maybe_run_background_repair(
-                        ctx,
-                        dry_run=dry_run,
-                        once=once,
-                        no_upload=no_upload,
-                        max_opendota_calls=250,
-                        min_opendota_day_reserve=200,
-                        respect_interval=False,
-                    )
-                    repair_elapsed = max(0.0, self._clock() - repair_started_at)
-                    sleep_for = max(0.0, sleep_for - repair_elapsed)
-                if sleep_for > 0.0:
-                    logger.info("Sleeping %.0fs until quota recovers", sleep_for)
-                    await self._sleep_interruptible(sleep_for)
+                logger.info("Sleeping %.0fs until quota recovers", sleep_for)
+                await self._sleep_interruptible(sleep_for)
 
             except (
                 StratzGraphQLError,

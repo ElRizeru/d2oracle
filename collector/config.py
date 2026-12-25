@@ -24,7 +24,6 @@ class CollectorSettings(BaseSettings):
     hf_token: SecretStr
     steam_api_key: SecretStr | None = None
     hf_repo_id: str = "rizeru/d2oracle-data"
-    enable_shard_repair: bool = True
 
     target_game_version: str = "auto"
 

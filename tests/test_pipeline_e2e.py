@@ -2081,7 +2081,7 @@ async def test_pro_retry_allowance_pub_od_cap_and_steam_partial_batch_preservati
     db.close()
 
 
-async def test_runner_recovers_valve_hf_transient_and_subtracts_repair_elapsed_from_quota_sleep(
+async def test_runner_recovers_valve_hf_transient_and_sleeps_on_quota(
     tmp_path: Path,
 ) -> None:
     from collector.clients.hf_storage import HFStorageError
@@ -2142,16 +2142,12 @@ async def test_runner_recovers_valve_hf_transient_and_subtracts_repair_elapsed_f
             runner.request_stop()
             return 0
 
-        async def _fake_repair(*_a, **_kw) -> None:
-            now_mono[0] += 220.0
-
         async def _fake_sleep(seconds: float) -> None:
             if not runner._stop_requested:
                 sleeps.append(seconds)
 
         pm.sync_patch = _flaky_sync  # type: ignore[method-assign]
         runner._ensure_queue_has_matches = _quota_ensure  # type: ignore[method-assign]
-        runner._maybe_run_background_repair = _fake_repair  # type: ignore[method-assign]
         runner._sleep_interruptible = _fake_sleep  # type: ignore[method-assign]
 
         summary = await runner.run(
@@ -2159,6 +2155,6 @@ async def test_runner_recovers_valve_hf_transient_and_subtracts_repair_elapsed_f
         )
 
     assert summary.gv_id == 190
-    # 2 transient backoffs (0.01, 0.02) + 1 quota sleep reduced by 220s repair duration (600 - 220 = 380)
-    assert sleeps == [0.01, 0.02, 380.0]
+    # 2 transient backoffs (0.01, 0.02) + 1 quota sleep (600.0)
+    assert sleeps == [0.01, 0.02, 600.0]
     db.close()

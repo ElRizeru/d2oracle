@@ -81,7 +81,7 @@ There is no fixed MMR threshold anywhere. MMR inflates over time, so the collect
 
 - **Steam Web API** supplies match and player stats (K/D/A, GPM, XPM, damage, final items) and complete `ability_upgrades` (fixing STRATZ's missing talent IDs on newer heroes and level truncation).
 - **STRATZ** supplies replay-parsed signals: Immortal bracket verification, player roles (1–5), lane verdicts, `@10m` gold/XP leads, damage received, and purchase timestamps.
-- **OpenDota `/matches/{id}`** supplements purchase timestamps on demand (within spare daily/minute quota) for pro and pub matches where final Steam inventories include key items that STRATZ missed. With `ENABLE_SHARD_REPAIR=true` (default), `collector/repair.py` also repairs historical Hugging Face shards in the background using spare STRATZ and OpenDota quota.
+- **OpenDota `/matches/{id}`** supplements purchase timestamps on demand (within spare daily/minute quota) for pro and pub matches where final Steam inventories include key items that STRATZ missed.
 
 **What gets thrown out.** A match is kept only if:
 
@@ -187,7 +187,7 @@ d2oracle/
 ├── collector/         # collector service
 │   ├── cli.py             # CLI entrypoint and argument parsing
 │   ├── config.py          # pydantic settings and rate-limit ceilings
-│   ├── db.py              # SQLite WAL queues, match buffer, repair state
+│   ├── db.py              # SQLite WAL queues and match buffer
 │   ├── main.py            # CollectorRunner orchestration loop
 │   ├── ingestion.py       # match/batch ingestion and Steam/OpenDota enrichment
 │   ├── discovery.py       # Steam/OpenDota live, pro/explorer, public, BFS, leaderboard discovery
@@ -196,7 +196,6 @@ d2oracle/
 │   ├── validator_opendota.py  # OpenDota+Steam validation and position/lane inference
 │   ├── patch_manager.py   # Valve+STRATZ patch tracking and switching
 │   ├── parquet_writer.py  # zstd Parquet shard writer
-│   ├── repair.py          # background repair of historical HF shards
 │   ├── rate_limit.py      # multi-window API rate limiters
 │   └── clients/           # Steam, STRATZ, OpenDota, Hugging Face
 ├── training/          # model, losses, training, ONNX export
