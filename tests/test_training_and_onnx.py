@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
+import types
 import zipfile
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -20,6 +23,8 @@ from shared.constants import (
     PARQUET_ARROW_SCHEMA,
 )
 from tests.conftest import make_raw_stratz_match
+from training.calibration import fit_lane_temperature, tune_eos_stop_prob_by_pos
+from training.checkpointing import _build_stage1_param_groups, split_weight_decay_params
 from training.config import (
     ENCODER_ARCH_VERSION,
     MODEL_SCHEMA_VERSION,
@@ -48,6 +53,7 @@ from training.diagnostics import (
     collect_validation_diagnostics,
     format_sample_comparison,
     package_export_bundle,
+    plot_training_curves,
     write_training_report,
 )
 from training.export_onnx import export_to_onnx
@@ -64,8 +70,10 @@ from training.model import (
     _derive_skill_rank_caps_from_mask,
 )
 from training.train import (
+    _binary_roc_auc,
     _compute_val_selection_score,
     _optimizer_step,
+    _run_epoch,
     build_model_spec,
     compute_stage1_val_score,
     compute_stage2_val_score,
@@ -1460,7 +1468,7 @@ def test_team_relative_scenario_flips_dire_and_lane_mapping(
     encoder = D2OracleEncoder(spec, vidx.build_skill_mask())
     assert encoder.SCENARIO_DIM == 16
     assert encoder.rad_pos_to_lane.tolist() == [2, 1, 0, 0, 2]
-    assert encoder.dire_pos_to_lane.tolist() == [0, 1, 2, 2, 0]
+    assert not hasattr(encoder, "dire_pos_to_lane")
 
     scen_win = torch.tensor([[0.72]], dtype=torch.float32)
     dur_norm = torch.tensor([[0.25]], dtype=torch.float32)
@@ -1741,7 +1749,8 @@ def test_resume_rejects_stale_encoder_arch_version_and_selection_score(
 
     # Case B: matching spec metadata, corrupted state_dict shape -> clean ValueError instead of RuntimeError
     bad_weights_ckpt = copy.deepcopy(orig_ckpt)
-    bad_weights_ckpt["model_state_dict"]["encoder.win_head.0.weight"] = torch.zeros(1, 1)
+    assert "encoder.fm_h_bias.weight" in bad_weights_ckpt["model_state_dict"]
+    bad_weights_ckpt["model_state_dict"]["encoder.fm_h_bias.weight"] = torch.zeros(1, 1)
     torch.save(bad_weights_ckpt, last_pt)
     with pytest.raises(ValueError, match="resume=False"):
         train_from_rows(train_rows, val_rows, sample_vocab, cfg_resume)
@@ -2246,7 +2255,7 @@ def test_v4_ordinal_lane5_targets_and_skill_rank_penalty(
 
 
 def test_v4_stage1_early_stop_temperature_cal_and_loader_keys(
-    tmp_path: Path, sample_vocab: dict[str, Any]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sample_vocab: dict[str, Any]
 ) -> None:
     vidx = VocabIndex(sample_vocab)
     rows = [
@@ -2302,12 +2311,40 @@ def test_v4_stage1_early_stop_temperature_cal_and_loader_keys(
     parity = verify_onnx_parity(ckpt_path, cfg.export_dir, atol=1e-4)
     assert parity["passed"] is True
 
-    assert ds._tensors["hero_idx"].dtype == torch.int16
-    assert ds._tensors["skill_targets"].dtype == torch.int16
+    for k_i16 in ("hero_idx", "item_input_ids", "item_target_ids"):
+        assert ds._tensors[k_i16].dtype == torch.int16
+    for k_i8 in (
+        "is_radiant",
+        "pos_idx",
+        "lane_targets",
+        "lane5_targets",
+        "skill_targets",
+        "talent_targets",
+    ):
+        assert ds._tensors[k_i8].dtype == torch.int8
+    for k_bool in (
+        "lead10_mask",
+        "combat_rate_mask",
+        "combat_share_mask",
+        "econ_kda_mask",
+        "item_time_mask",
+    ):
+        assert ds._tensors[k_bool].dtype == torch.bool
     assert ds[0]["hero_idx"].dtype == torch.long
     assert ds[0]["skill_targets"].dtype == torch.long
 
-    # Also verify Phase-1 early stopping works cleanly & transitions to Phase 2 with consistent epochs
+    # Deterministically verify Phase-1 early stopping triggers strictly before stage1_epochs
+    import training.train as train_mod
+
+    s1_calls = 0
+
+    def _worsening_s1(_metrics: dict[str, float]) -> float:
+        nonlocal s1_calls
+        s1_calls += 1
+        return float(s1_calls)
+
+    monkeypatch.setattr(train_mod, "compute_stage1_val_score", _worsening_s1)
+
     cfg_es = TrainingConfig(
         checkpoint_dir=tmp_path / "ckpt_es",
         data_dir=tmp_path / "data",
@@ -2323,28 +2360,42 @@ def test_v4_stage1_early_stop_temperature_cal_and_loader_keys(
         epochs=10,
         two_phase=True,
         stage1_epochs=8,
-        stage1_patience=3,
+        stage1_patience=2,
         stage2_patience=0,
         fit_win_temperature=True,
-        lr=1e-2,  # high LR on tiny 80-row constant dataset converges immediately then plateaus
+        lr=1e-2,
         use_amp=False,
         resume=False,
     )
     train_rows, val_rows = split_rows_train_val(rows, val_split=0.2, seed=42)
     res_es = train_from_rows(train_rows, val_rows, sample_vocab, cfg_es)
-    assert len(res_es["history"]) == 10
+    p1_epochs = [h["epoch"] for h in res_es["history"] if h["phase"] == 1]
+    p2_epochs = [h["epoch"] for h in res_es["history"] if h["phase"] == 2]
+    assert p1_epochs == [1, 2, 3]
+    assert len(p1_epochs) < (cfg_es.stage1_epochs or 0)
+    assert p2_epochs == list(range(4, 11))
     assert [h["epoch"] for h in res_es["history"]] == list(range(1, 11))
     assert res_es["history"][-1]["phase"] == 2
 
-    # Also verify Phase-2 early stopping (stage2_patience) triggers cleanly on converged run
+    # Deterministically verify Phase-2 early stopping (stage2_patience) halts strictly before cfg.epochs
+    s2_calls = 0
+
+    def _worsening_s2(_metrics: dict[str, float]) -> float:
+        nonlocal s2_calls
+        s2_calls += 1
+        return float(s2_calls)
+
+    monkeypatch.setattr(train_mod, "compute_stage2_val_score", _worsening_s2)
+
     cfg_s2es = copy.deepcopy(cfg_es)
     cfg_s2es.checkpoint_dir = tmp_path / "ckpt_s2es"
     cfg_s2es.stage1_epochs = 2
+    cfg_s2es.stage1_patience = 0
     cfg_s2es.epochs = 12
     cfg_s2es.stage2_patience = 2
     res_s2es = train_from_rows(train_rows, val_rows, sample_vocab, cfg_s2es)
-    assert any(h["phase"] == 2 for h in res_s2es["history"])
-    assert len(res_s2es["history"]) <= 12
+    assert [h["phase"] for h in res_s2es["history"]] == [1, 1, 2, 2, 2, 2, 2]
+    assert len(res_s2es["history"]) < cfg_s2es.epochs
 
 
 def test_adaptive_schedule_and_improved_loss_terms(
@@ -2898,7 +2949,7 @@ def test_recency_weights_eos_by_pos_int8_quantization_and_snapshot_utc(
 
     exported_fp32 = export_to_onnx(res["best_checkpoint"], cfg.export_dir, quantize_int8=False)
     mc_fp32 = json.loads(exported_fp32["model_config"].read_text(encoding="utf-8"))
-    assert mc_fp32["encoder_arch_version"] == ENCODER_ARCH_VERSION == 5
+    assert mc_fp32["encoder_arch_version"] == ENCODER_ARCH_VERSION == 6
     assert mc_fp32["model_schema_version"] == MODEL_SCHEMA_VERSION == 2
     assert (
         isinstance(mc_fp32["eos_stop_prob_by_pos"], list)
@@ -3115,3 +3166,1030 @@ def test_resume_auto_schedule_and_from_tensors_recency(
     resumed_legacy = train_from_rows(train_rows, val_rows, sample_vocab, cfg_resume)
     assert resumed_legacy["resolved_config"].epochs == expected_legacy.epochs
     assert resumed_legacy["resolved_config"].batch_size == expected_legacy.batch_size
+
+
+def test_model_spec_from_dict_loads_deployed_web_model_config() -> None:
+    mc_path = Path("web/public/models/model_config.json")
+    if not mc_path.exists():
+        pytest.skip("web/public/models/model_config.json not present")
+    raw = json.loads(mc_path.read_text(encoding="utf-8"))
+    assert "model_summary" in raw
+    # Deployed web bundle may lag the active arch version; override arch version to test
+    # model_summary stripping and default field serialization cleanly.
+    raw_v6 = dict(raw, encoder_arch_version=ENCODER_ARCH_VERSION)
+    spec = ModelSpec.from_dict(raw_v6)
+    assert spec.model_schema_version == MODEL_SCHEMA_VERSION
+    assert spec.encoder_arch_version == ENCODER_ARCH_VERSION
+    assert spec.stage1_lane_pair_dim == 12
+    assert spec.num_heroes == raw["num_heroes"]
+    assert spec.eos_stop_prob_by_pos == raw["eos_stop_prob_by_pos"]
+
+
+def test_single_pass_eos_tuning_matches_multipass_and_skips_masked_timelines(
+    monkeypatch: pytest.MonkeyPatch, sample_vocab: dict[str, Any]
+) -> None:
+    torch.manual_seed(17)
+    vidx = VocabIndex(sample_vocab)
+    cfg = TrainingConfig(
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=1,
+        stage2_num_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        dropout=0.0,
+        max_item_len=8,
+    )
+    spec = build_model_spec(vidx, cfg)
+    model = D2OracleModel(
+        spec, vidx.build_skill_mask(), skill_rank_caps=vidx.build_skill_rank_caps()
+    )
+    model.eval()
+
+    rows = [
+        _make_training_row(match_id=99200 + i, start_datetime=1794810000 + i * 60) for i in range(6)
+    ]
+    # Vary item timeline lengths across positions so candidate thresholds separate cleanly.
+    for i, r in enumerate(rows):
+        for s in range(10):
+            k = (s % 5) + (1 if i % 2 == 0 else 0)
+            r["key_item_ids"][s] = [63, 1, 116, 204][:k]
+            r["key_item_times"][s] = [420, 780, 1200, 1600][:k]
+            r["final_items"][s] = [*r["key_item_ids"][s], *([0] * (6 - len(r["key_item_ids"][s])))]
+
+    ds_clean = DotaDraftDataset(rows, vidx, max_item_len=8)
+    # Build a second dataset with 4 extra matches whose item timelines are completely masked (PAD_ITEM_ID).
+    ds_mixed_tensors = {
+        k: torch.cat([v, v[:4].clone()], dim=0) for k, v in ds_clean._tensors.items()
+    }
+    ds_mixed_tensors["item_target_ids"][6:] = PAD_ITEM_ID
+    ds_mixed = DotaDraftDataset.from_tensors(ds_mixed_tensors, vidx, max_item_len=8)
+
+    candidates = (0.0, 0.06, 0.12, 0.20, 0.30, 0.44, 0.62)
+    device = torch.device("cpu")
+
+    def _reference_multipass(
+        ds: DotaDraftDataset, *, eos_penalty: float, fallback_prob: float = 0.22
+    ) -> tuple[list[float], float]:
+        b = ds.get_batch(
+            slice(0, len(ds)), keys=("hero_idx", "is_radiant", "pos_idx", "item_target_ids")
+        )
+        dur0 = torch.zeros((len(ds),), dtype=torch.float32)
+        with torch.no_grad():
+            mem = model.encoder.forward_with_logits(
+                b["hero_idx"], b["is_radiant"], b["pos_idx"], dur0
+            )["slot_memory"]
+        t_items = b["item_target_ids"].numpy()
+        p_np = b["pos_idx"].numpy()
+        true_by_p: list[list[int]] = [[] for _ in range(5)]
+        for bi in range(t_items.shape[0]):
+            for si in range(10):
+                if int(t_items[bi, si, 0]) == PAD_ITEM_ID:
+                    continue
+                true_by_p[int(p_np[bi, si])].append(int((t_items[bi, si] >= 3).sum()))
+        true_avg = [float(np.mean(true_by_p[p])) if true_by_p[p] else 0.0 for p in range(5)]
+
+        best_err = [float("inf")] * 5
+        best_prob = [fallback_prob] * 5
+        for cand in candidates:
+            dec_ids, _ = model.decode_items_greedy(
+                mem,
+                max_steps=7,
+                bos_id=BOS_ITEM_ID,
+                eos_id=EOS_ITEM_ID,
+                eos_penalty=eos_penalty,
+                eos_stop_prob=cand,
+            )
+            dec_np = dec_ids.numpy()
+            pred_by_p: list[list[int]] = [[] for _ in range(5)]
+            for bi in range(dec_np.shape[0]):
+                for si in range(10):
+                    if int(t_items[bi, si, 0]) == PAD_ITEM_ID:
+                        continue
+                    cnt = 0
+                    for tok in dec_np[bi, si]:
+                        if int(tok) == EOS_ITEM_ID:
+                            break
+                        if int(tok) >= 3:
+                            cnt += 1
+                    pred_by_p[int(p_np[bi, si])].append(cnt)
+            for p_i in range(5):
+                if not pred_by_p[p_i]:
+                    continue
+                err = abs(float(np.mean(pred_by_p[p_i])) - true_avg[p_i]) + 1e-4 * abs(
+                    cand - fallback_prob
+                )
+                if err < best_err[p_i]:
+                    best_err[p_i] = err
+                    best_prob[p_i] = cand
+        vec = [round(x, 3) for x in best_prob]
+        return vec, round(float(np.mean(vec)), 3)
+
+    orig_dec_fwd = model.item_decoder.forward
+    for pen in (0.0, 0.35):
+        ref_vec, ref_sc = _reference_multipass(ds_clean, eos_penalty=pen)
+
+        decoder_calls = 0
+
+        def _counting_fwd(*args: Any, **kwargs: Any) -> Any:
+            nonlocal decoder_calls
+            decoder_calls += 1
+            return orig_dec_fwd(*args, **kwargs)
+
+        monkeypatch.setattr(model.item_decoder, "forward", _counting_fwd)
+        got_vec, got_sc = tune_eos_stop_prob_by_pos(
+            model,
+            ds_clean,
+            device,
+            max_item_len=8,
+            eos_penalty=pen,
+            candidates=candidates,
+            batch_size=16,
+        )
+        monkeypatch.setattr(model.item_decoder, "forward", orig_dec_fwd)
+
+        assert got_vec == ref_vec
+        assert got_sc == ref_sc
+        # Single pass runs at most max_steps decoder calls (not len(candidates) * max_steps).
+        assert decoder_calls <= 7
+
+        # Masked incomplete timelines must be skipped from BOTH true_lens and pred_lens.
+        mixed_vec, mixed_sc = tune_eos_stop_prob_by_pos(
+            model,
+            ds_mixed,
+            device,
+            max_item_len=8,
+            eos_penalty=pen,
+            candidates=candidates,
+            batch_size=16,
+        )
+        assert mixed_vec == ref_vec
+        assert mixed_sc == ref_sc
+
+
+def test_held_skill_point_after_ult_level_jump_preserves_ultimate(
+    sample_vocab: dict[str, Any],
+) -> None:
+    vocab = copy.deepcopy(sample_vocab)
+    vocab["abilities"]["by_id"]["5006"]["is_ultimate"] = True
+    vidx = VocabIndex(vocab)
+
+    row = _make_training_row(match_id=99300, start_datetime=1794820000)
+    # Contiguous 1..13 timeline where the player holds lvl 11, hits lvl 12 and takes Ult rank 2 (5006)
+    # first (index 10 -> level 12), then immediately spends the held point on 7314 (index 11 -> level 11).
+    row["ability_learn_ids"][0] = [
+        5003,
+        5004,
+        5003,
+        5004,
+        5003,
+        5006,  # lvl 6: Ult rank 1 (slot 3)
+        5003,
+        5004,
+        5004,
+        7314,  # lvl 10: slot 2
+        5006,  # 11th skill: Ult rank 2 -> jumps to lvl 12 (idx 11)
+        7314,  # 12th skill: held point -> must land at lvl 11 (idx 10), not overwrite Ult at lvl 12
+        7314,  # 13th skill: lvl 13 (idx 12)
+    ]
+    row["ability_learn_levels"][0] = list(range(1, 14))
+    row["ability_learn_times"][0] = [60 * k for k in range(1, 14)]
+    row["ability_learn_ranks"][0] = [1] * 13
+    row["ability_learn_is_talent"][0] = [False] * 13
+
+    sample = DotaDraftDataset([row], vidx)[0]
+    assert sample["skill_targets"][0, 11].item() == 3  # Level 12 Ultimate preserved
+    assert sample["skill_targets"][0, 10].item() == 2  # Held point placed at Level 11
+    assert sample["skill_targets"][0, 12].item() == 2  # Level 13 unaffected
+
+
+def test_phase1_early_stop_resume_unsmoothed_val_loss_weight_decay_and_roc_auc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sample_vocab: dict[str, Any]
+) -> None:
+    import training.train as train_mod
+
+    vidx = VocabIndex(sample_vocab)
+    rows = [
+        _make_training_row(
+            match_id=99400 + i,
+            start_datetime=1794830000 + i * 60,
+            radiant_win=(i % 2 == 0),
+        )
+        for i in range(40)
+    ]
+    train_rows, val_rows = split_rows_train_val(rows, val_split=0.25, seed=42)
+
+    # 1. Weight decay splits exclude 1D LayerNorm/biases, scalar biases, and relative attention biases.
+    spec = build_model_spec(
+        vidx,
+        TrainingConfig(
+            d_model=32,
+            nhead=4,
+            num_encoder_layers=1,
+            stage2_num_layers=1,
+            num_decoder_layers=1,
+            dim_feedforward=64,
+            max_item_len=8,
+        ),
+    )
+    model = D2OracleModel(
+        spec, vidx.build_skill_mask(), skill_rank_caps=vidx.build_skill_rank_caps()
+    )
+    s1_groups = _build_stage1_param_groups(
+        model, base_lr=1e-3, fm_lr=1e-3, weight_decay=3e-2, include_stage2=False
+    )
+    decayed_ids = {id(p) for g in s1_groups if g["weight_decay"] > 0.0 for p in g["params"]}
+    no_decay_ids = {id(p) for g in s1_groups if g["weight_decay"] == 0.0 for p in g["params"]}
+    assert id(model.encoder.final_norm.weight) in no_decay_ids
+    assert id(model.encoder.s1_same_team_bias) in no_decay_ids
+    assert id(model.encoder.s1_same_lane_ally_bias) in no_decay_ids
+    assert id(model.encoder.s1_same_lane_opp_bias) in no_decay_ids
+    assert id(model.encoder.cls_token) in no_decay_ids
+    assert id(model.encoder.rad_win_bias) in no_decay_ids
+    assert model.encoder.fm_lane_cnt_a is not None and model.encoder.fm_lane_cnt_b is not None
+    assert id(model.encoder.fm_lane_cnt_a.weight) in no_decay_ids
+    assert id(model.encoder.fm_lane_cnt_b.weight) in no_decay_ids
+    assert id(model.encoder.hero_emb.weight) in decayed_ids
+    assert id(model.encoder.layers[0].self_attn.q_proj.weight) in decayed_ids
+
+    model.set_stage1_frozen(True)
+    s2_groups = split_weight_decay_params(
+        [p for p in model.parameters() if p.requires_grad], lr=1e-3, weight_decay=3e-2
+    )
+    s2_no_decay = {id(p) for g in s2_groups if g["weight_decay"] == 0.0 for p in g["params"]}
+    s2_decay = {id(p) for g in s2_groups if g["weight_decay"] > 0.0 for p in g["params"]}
+    assert not hasattr(model.encoder, "stage2_norm")
+    assert id(model.encoder.s2_same_team_bias) in s2_no_decay
+    assert id(model.encoder.s2_same_lane_ally_bias) in s2_no_decay
+    assert id(model.encoder.s2_same_lane_opp_bias) in s2_no_decay
+    assert id(model.encoder.stage2_mod_norm.weight) in s2_no_decay
+    assert id(model.encoder.stage2_post_norm.weight) in s2_no_decay
+    assert id(model.item_decoder.item_head.bias) in s2_no_decay
+    assert id(model.item_decoder.item_head.weight) in s2_decay
+    model.set_stage1_frozen(False)
+
+    # 2. Validation _run_epoch disables win_label_smoothing & item_label_smoothing (is_train=False).
+    val_ds = DotaDraftDataset(val_rows, vidx, max_item_len=8)
+    val_loader = TensorBatchLoader(val_ds, batch_size=5, shuffle=False)
+    cfg_smooth = TrainingConfig(
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=1,
+        stage2_num_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        max_item_len=8,
+        win_label_smoothing=0.15,
+        item_label_smoothing=0.15,
+        use_amp=False,
+    )
+    cfg_plain = copy.deepcopy(cfg_smooth)
+    cfg_plain.win_label_smoothing = 0.0
+    cfg_plain.item_label_smoothing = 0.0
+    val_smooth = _run_epoch(model, val_loader, cfg_smooth, torch.device("cpu"), stage_mode="all")
+    val_plain = _run_epoch(model, val_loader, cfg_plain, torch.device("cpu"), stage_mode="all")
+    assert val_smooth["loss_win"] == pytest.approx(val_plain["loss_win"], abs=1e-6)
+    assert val_smooth["loss_item_ce"] == pytest.approx(val_plain["loss_item_ce"], abs=1e-6)
+
+    # 3. Vectorized _binary_roc_auc matches exact pairwise definition including ties.
+    y_true = np.array([0, 1, 1, 0, 1, 0, 1, 0], dtype=np.float64)
+    y_score = np.array([0.2, 0.5, 0.5, 0.5, 0.8, 0.2, 0.9, 0.5], dtype=np.float64)
+    pos_scores = y_score[y_true > 0.5]
+    neg_scores = y_score[y_true <= 0.5]
+    pairwise = (pos_scores[:, None] > neg_scores[None, :]).astype(np.float64) + 0.5 * (
+        pos_scores[:, None] == neg_scores[None, :]
+    )
+    assert _binary_roc_auc(y_true, y_score) == pytest.approx(float(pairwise.mean()), abs=1e-12)
+
+    # 4. Phase-1 early-stop persists phase1_done=True so resuming skips re-entering Phase 1.
+    s1_calls = 0
+
+    def _worsening_s1(_metrics: dict[str, float]) -> float:
+        nonlocal s1_calls
+        s1_calls += 1
+        return float(s1_calls)
+
+    monkeypatch.setattr(train_mod, "compute_stage1_val_score", _worsening_s1)
+    orig_fit_temp = train_mod.fit_win_temperature
+
+    def _crash_before_p2(*_args: Any, **_kwargs: Any) -> float:
+        raise RuntimeError("simulated_crash_after_p1_early_stop")
+
+    monkeypatch.setattr(train_mod, "fit_win_temperature", _crash_before_p2)
+
+    ckpt_dir = tmp_path / "ckpt_p1_resume"
+    cfg_run = TrainingConfig(
+        checkpoint_dir=ckpt_dir,
+        data_dir=tmp_path / "data",
+        export_dir=tmp_path / "export",
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=1,
+        stage2_num_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        max_item_len=8,
+        batch_size=10,
+        epochs=6,
+        two_phase=True,
+        stage1_epochs=5,
+        stage1_patience=2,
+        stage2_patience=0,
+        fit_win_temperature=True,
+        tune_eos_by_pos=False,
+        use_amp=False,
+        resume=True,
+    )
+    with pytest.raises(RuntimeError, match="simulated_crash_after_p1_early_stop"):
+        train_from_rows(train_rows, val_rows, sample_vocab, cfg_run)
+
+    last_ckpt = torch.load(ckpt_dir / "last.pt", map_location="cpu", weights_only=True)
+    assert last_ckpt["epoch"] == 3
+    assert last_ckpt["phase"] == 1
+    assert last_ckpt["phase1_done"] is True
+    assert last_ckpt["no_improve"] == 2
+
+    monkeypatch.setattr(train_mod, "fit_win_temperature", orig_fit_temp)
+    res_resumed = train_from_rows(train_rows, val_rows, sample_vocab, cfg_run)
+    assert [h["phase"] for h in res_resumed["history"]] == [1, 1, 1, 2, 2, 2]
+    assert [h["epoch"] for h in res_resumed["history"]] == [1, 2, 3, 4, 5, 6]
+    # Phase-2 frozen-Stage-1 training skips redundant train win_auc while keeping val win_auc.
+    assert "win_auc" not in res_resumed["history"][-1]["train"]
+    assert "win_auc" in res_resumed["history"][-1]["val"]
+
+    # 5. Single-phase mode (two_phase=False) also invokes fit_win_temperature when enabled.
+    temp_calls = 0
+
+    def _track_fit_temp(*args: Any, **kwargs: Any) -> float:
+        nonlocal temp_calls
+        temp_calls += 1
+        return orig_fit_temp(*args, **kwargs)
+
+    monkeypatch.setattr(train_mod, "fit_win_temperature", _track_fit_temp)
+    cfg_single = copy.deepcopy(cfg_run)
+    cfg_single.checkpoint_dir = tmp_path / "ckpt_single_cal"
+    cfg_single.two_phase = False
+    cfg_single.epochs = 1
+    cfg_single.resume = False
+    train_from_rows(train_rows, val_rows, sample_vocab, cfg_single)
+    assert temp_calls == 1
+
+
+def test_diagnostics_item_set_f1_econ_coverage_masked_timelines_and_curve_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sample_vocab: dict[str, Any]
+) -> None:
+    vidx = VocabIndex(sample_vocab)
+    rows = [
+        _make_training_row(
+            match_id=99600 + i,
+            start_datetime=1794840000 + i * 60,
+            radiant_win=(i % 2 == 0),
+        )
+        for i in range(6)
+    ]
+    cfg = TrainingConfig(
+        checkpoint_dir=tmp_path / "ckpt_diag_new",
+        data_dir=tmp_path / "data",
+        export_dir=tmp_path / "export_diag_new",
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=1,
+        stage2_num_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        dropout=0.0,
+        max_item_len=8,
+        use_amp=False,
+    )
+    spec = build_model_spec(vidx, cfg)
+    model = D2OracleModel(
+        spec, vidx.build_skill_mask(), skill_rank_caps=vidx.build_skill_rank_caps()
+    )
+    ds_clean = DotaDraftDataset(rows, vidx, max_item_len=8)
+
+    diag_clean = collect_validation_diagnostics(
+        model, ds_clean, vidx, cfg, max_eval_matches=6, max_decode_matches=6
+    )
+    idec = diag_clean["item_decode_stats"]
+    for key in ("item_set_f1", "item_set_precision", "item_set_recall"):
+        assert idec[key] is not None and 0.0 <= idec[key] <= 1.0
+
+    econ_cov = diag_clean["econ_coverage"]
+    assert set(econ_cov.keys()) == {"gpm", "xpm", "kills", "deaths", "assists"}
+    for feat_name, cov in econ_cov.items():
+        assert cov is not None, feat_name
+        total_rate = cov["below_p25_rate"] + cov["within_p25_p75_rate"] + cov["above_p75_rate"]
+        assert total_rate == pytest.approx(1.0, abs=1e-3)
+        assert cov["avg_iqr"] >= 0.0 and cov["p50_mae"] >= 0.0
+
+    # Appending masked incomplete item timelines must not change avg_true_len_by_pos or item_set_f1.
+    mixed_tensors = {k: torch.cat([v, v[:2].clone()], dim=0) for k, v in ds_clean._tensors.items()}
+    mixed_tensors["item_target_ids"][6:] = PAD_ITEM_ID
+    ds_mixed = DotaDraftDataset.from_tensors(mixed_tensors, vidx, max_item_len=8)
+    diag_mixed = collect_validation_diagnostics(
+        model, ds_mixed, vidx, cfg, max_eval_matches=8, max_decode_matches=8
+    )
+    assert diag_mixed["item_decode_stats"]["avg_true_len_by_pos"] == idec["avg_true_len_by_pos"]
+    assert diag_mixed["item_decode_stats"]["item_set_f1"] == idec["item_set_f1"]
+
+    # write_training_report renders both Item set F1/P/R and Econ coverage table in summary.md.
+    report_dir = tmp_path / "report_diag_new"
+    written = write_training_report(
+        report_dir,
+        train_result={"history": [], "spec": spec},
+        cfg=cfg,
+        vocab=sample_vocab,
+        diagnostics=diag_clean,
+    )
+    md = written["summary_md"].read_text(encoding="utf-8")
+    assert "Item set (non-empty valid): F1=" in md
+    assert "## Econ & KDA Interval Coverage ([p25, p75])" in md
+    assert "| gpm |" in md and "| assists |" in md
+
+    # Verify plot_training_curves splits Phase-1 and Phase-2 loss_total without bridging the boundary.
+    class _FakeAx:
+        def __init__(self) -> None:
+            self.series: list[tuple[list[Any], list[Any], str | None]] = []
+
+        def plot(self, xs: list[Any], ys: list[Any], **kwargs: Any) -> None:
+            self.series.append((list(xs), list(ys), kwargs.get("label")))
+
+        def axvline(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def set_title(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def set_xlabel(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def grid(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def get_legend_handles_labels(self) -> tuple[list[Any], list[str]]:
+            labels = [s[2] for s in self.series if s[2] is not None]
+            return labels, labels
+
+        def legend(self) -> None:
+            pass
+
+    class _FakeFig:
+        def savefig(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+    axes_flat = [_FakeAx() for _ in range(12)]
+    fake_axes = types.SimpleNamespace(flat=axes_flat)
+    fake_plt: Any = types.ModuleType("matplotlib.pyplot")
+    fake_plt.subplots = lambda *_a, **_kw: (_FakeFig(), fake_axes)
+    fake_plt.tight_layout = lambda: None
+    fake_plt.close = lambda *_a, **_kw: None
+    fake_mpl: Any = types.ModuleType("matplotlib")
+    fake_mpl.pyplot = fake_plt
+    monkeypatch.setitem(sys.modules, "matplotlib", fake_mpl)
+    monkeypatch.setitem(sys.modules, "matplotlib.pyplot", fake_plt)
+
+    two_phase_history = [
+        {"epoch": 1, "phase": 1, "train": {"loss_total": 3.0}, "val": {"loss_total": 3.2}},
+        {"epoch": 2, "phase": 1, "train": {"loss_total": 2.5}, "val": {"loss_total": 2.8}},
+        {"epoch": 3, "phase": 2, "train": {"loss_total": 9.0}, "val": {"loss_total": 8.5}},
+        {"epoch": 4, "phase": 2, "train": {"loss_total": 7.5}, "val": {"loss_total": 7.2}},
+    ]
+    plot_training_curves(two_phase_history, out_path=None, show=False)
+    panel0_series = axes_flat[0].series
+    labels = [lbl for _, _, lbl in panel0_series]
+    assert labels == ["P1 train", "P1 val", "P2 train", "P2 val"]
+    for xs, _, lbl in panel0_series:
+        if lbl and lbl.startswith("P1"):
+            assert xs == [1, 2]
+        else:
+            assert xs == [3, 4]
+
+
+def test_v6_lane_rel_bias_lane_fm_equivariance_and_l2(
+    sample_vocab: dict[str, Any],
+) -> None:
+    torch.manual_seed(29)
+    vocab = copy.deepcopy(sample_vocab)
+    base_hero = copy.deepcopy(vocab["heroes"]["by_id"]["1"])
+    vocab["heroes"]["num_heroes"] = 14
+    vocab["heroes"]["id_to_idx"] = {str(i): i for i in range(1, 15)}
+    vocab["heroes"]["idx_to_id"] = [None, *list(range(1, 15))]
+    vocab["heroes"]["by_id"] = {}
+    for hid in range(1, 15):
+        hm = copy.deepcopy(base_hero)
+        hm["id"] = hid
+        hm["idx"] = hid
+        hm["short_name"] = f"hero_{hid}"
+        hm["display_name"] = f"Hero {hid}"
+        vocab["heroes"]["by_id"][str(hid)] = hm
+
+    vidx = VocabIndex(vocab)
+    cfg = TrainingConfig(
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=2,
+        stage2_num_layers=2,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        dropout=0.0,
+        stage1_pair_dim=8,
+        stage1_lane_pair_dim=8,
+        stage1_pair_dropout=0.0,
+        max_item_len=8,
+    )
+    spec = build_model_spec(vidx, cfg)
+    model = D2OracleModel(
+        spec, vidx.build_skill_mask(), skill_rank_caps=vidx.build_skill_rank_caps()
+    )
+    enc = model.encoder
+    assert enc.fm_lane_cnt_a is not None and enc.fm_lane_cnt_b is not None
+
+    # Verify exact lane mask structure
+    ally_pairs = {
+        (int(i), int(j)) for i, j in torch.nonzero(enc.same_lane_ally_mask > 0.5, as_tuple=False)
+    }
+    assert ally_pairs == {(0, 4), (4, 0), (2, 3), (3, 2), (5, 9), (9, 5), (7, 8), (8, 7)}
+    opp_pairs = {
+        (int(i), int(j)) for i, j in torch.nonzero(enc.same_lane_opp_mask > 0.5, as_tuple=False)
+    }
+    expected_opp = {
+        (0, 7),
+        (0, 8),
+        (4, 7),
+        (4, 8),
+        (7, 0),
+        (8, 0),
+        (7, 4),
+        (8, 4),
+        (1, 6),
+        (6, 1),
+        (2, 5),
+        (2, 9),
+        (3, 5),
+        (3, 9),
+        (5, 2),
+        (9, 2),
+        (5, 3),
+        (9, 3),
+    }
+    assert opp_pairs == expected_opp
+
+    with torch.no_grad():
+        for bias_p in (
+            enc.s1_same_team_bias,
+            enc.s1_opp_team_bias,
+            enc.s1_self_bias,
+            enc.s1_same_lane_ally_bias,
+            enc.s1_same_lane_opp_bias,
+            enc.s2_same_team_bias,
+            enc.s2_opp_team_bias,
+            enc.s2_self_bias,
+            enc.s2_same_lane_ally_bias,
+            enc.s2_same_lane_opp_bias,
+        ):
+            torch.nn.init.normal_(bias_p, std=0.4)
+        torch.nn.init.normal_(enc.fm_h_bias.weight, std=0.3)
+        torch.nn.init.normal_(enc.fm_hp_bias.weight, std=0.3)
+        torch.nn.init.normal_(enc.fm_lane_cnt_a.weight, std=0.5)
+        torch.nn.init.normal_(enc.fm_lane_cnt_b.weight, std=0.5)
+        enc.fm_lane_cnt_a.weight[0].zero_()
+        enc.fm_lane_cnt_b.weight[0].zero_()
+        if enc.win_res_mlp is not None:
+            torch.nn.init.normal_(enc.win_res_mlp[-1].weight, std=0.15)
+        enc.rad_win_bias.zero_()
+        enc.win_temperature.fill_(1.35)
+        enc.lane_temperature.fill_(1.75)
+
+    model.eval()
+    hero_a = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]], dtype=torch.long)
+    rad = torch.tensor([[1, 1, 1, 1, 1, 0, 0, 0, 0, 0]], dtype=torch.long)
+    pos_a = torch.tensor([[0, 1, 2, 3, 4, 0, 1, 2, 3, 4]], dtype=torch.long)
+    hero_b = torch.cat([hero_a[:, 5:], hero_a[:, :5]], dim=1)
+    pos_b = torch.cat([pos_a[:, 5:], pos_a[:, :5]], dim=1)
+    items_a = torch.full((1, 10, 4), BOS_ITEM_ID, dtype=torch.long)
+    items_a[:, :5, 1] = 3
+    items_a[:, 5:, 1] = 4
+    items_b = torch.cat([items_a[:, 5:], items_a[:, :5]], dim=1)
+
+    with torch.no_grad():
+        out_a = model(hero_a, rad, pos_a, items_a)
+        out_b = model(hero_b, rad, pos_b, items_b)
+        decomp_a = enc.decompose_win_logit(hero_a, rad, pos_a)
+        decomp_b = enc.decompose_win_logit(hero_b, rad, pos_b)
+
+    # Exact decomposition identity and Stage-1 equivariance
+    reconstructed = (
+        decomp_a["fm_linear"]
+        + decomp_a["fm_syn"]
+        + decomp_a["fm_cnt"]
+        + enc.rad_win_bias.squeeze(-1)
+        + decomp_a["win_res"]
+    )
+    assert torch.allclose(reconstructed, decomp_a["win_logit"], atol=1e-5)
+    assert torch.allclose(decomp_a["fm_cnt"], -decomp_b["fm_cnt"], atol=1e-5)
+    assert torch.allclose(out_a["win_logit"], -out_b["win_logit"], atol=1e-5)
+    assert torch.allclose(out_a["win_prob"], 1.0 - out_b["win_prob"], atol=1e-5)
+    assert torch.allclose(out_a["duration_quantiles"], out_b["duration_quantiles"], atol=1e-5)
+    assert torch.allclose(out_a["lead10"], -out_b["lead10"], atol=1e-4)
+    assert torch.allclose(
+        out_b["lane_probs"][:, 0], out_a["lane_probs"][:, 2, [2, 1, 0]], atol=1e-5
+    )
+    assert torch.allclose(
+        out_b["lane_probs"][:, 1], out_a["lane_probs"][:, 1, [2, 1, 0]], atol=1e-5
+    )
+    assert torch.allclose(
+        out_b["lane_probs"][:, 2], out_a["lane_probs"][:, 0, [2, 1, 0]], atol=1e-5
+    )
+
+    # Exact Stage-2 equivariance with non-zero lane relative attention biases & lane_temperature
+    for key in (
+        "combat_rates",
+        "econ_kda_quantiles",
+        "skill_logits",
+        "talent_logits",
+        "slot_memory",
+        "item_logits",
+        "item_minutes",
+    ):
+        swapped_a = torch.cat([out_a[key][:, 5:], out_a[key][:, :5]], dim=1)
+        assert torch.allclose(out_b[key], swapped_a, atol=1e-4), f"Equivariance failed on {key}"
+    swapped_shares = torch.cat(
+        [out_a["combat_shares"][:, 1:2], out_a["combat_shares"][:, 0:1]], dim=1
+    )
+    assert torch.allclose(out_b["combat_shares"], swapped_shares, atol=1e-5)
+
+    # Direct-lane-only FM isolation: cross-lane pair (slot 0 vs slot 5) yields 0; direct pair (0 vs 7) yields non-zero
+    cfg_lane_only = copy.deepcopy(cfg)
+    cfg_lane_only.stage1_pair_dim = 0
+    cfg_lane_only.stage1_lane_pair_dim = 8
+    enc_lo = D2OracleEncoder(build_model_spec(vidx, cfg_lane_only), vidx.build_skill_mask())
+    enc_lo.eval()
+    assert enc_lo.fm_lane_cnt_a is not None and enc_lo.fm_lane_cnt_b is not None
+    with torch.no_grad():
+        torch.nn.init.normal_(enc_lo.fm_lane_cnt_a.weight, std=0.5)
+        torch.nn.init.normal_(enc_lo.fm_lane_cnt_b.weight, std=0.5)
+        enc_lo.fm_lane_cnt_a.weight[0].zero_()
+        enc_lo.fm_lane_cnt_b.weight[0].zero_()
+        cross_lane = torch.tensor([[1, 0, 0, 0, 0, 2, 0, 0, 0, 0]], dtype=torch.long)
+        direct_lane = torch.tensor([[1, 0, 0, 0, 0, 0, 0, 2, 0, 0]], dtype=torch.long)
+        _, _, cnt_cross = enc_lo.compute_fm_win_components(cross_lane, rad, pos_a)
+        _, _, cnt_direct = enc_lo.compute_fm_win_components(direct_lane, rad, pos_a)
+        assert float(cnt_cross.abs().item()) == 0.0
+        assert float(cnt_direct.abs().item()) > 1e-4
+
+    # Active-batch L2 regularization must touch ONLY active heroes in fm_lane_cnt_a/b
+    enc.zero_grad(set_to_none=True)
+    enc.fm_l2(hero_a, pos_a, pair_l2_scale=0.4).backward()
+    assert enc.fm_lane_cnt_a.weight.grad is not None and enc.fm_lane_cnt_b.weight.grad is not None
+    assert float(enc.fm_lane_cnt_a.weight.grad[11:].abs().max().item()) == 0.0
+    assert float(enc.fm_lane_cnt_b.weight.grad[11:].abs().max().item()) == 0.0
+    assert float(enc.fm_lane_cnt_a.weight.grad[0].abs().max().item()) == 0.0
+    assert float(enc.fm_lane_cnt_a.weight.grad[1:11].abs().max().item()) > 0.0
+    assert float(enc.fm_lane_cnt_b.weight.grad[1:11].abs().max().item()) > 0.0
+
+
+def test_v6_smooth_sigmoid_lower_quantiles_nonzero_gradients(
+    sample_vocab: dict[str, Any],
+) -> None:
+    vidx = VocabIndex(sample_vocab)
+    cfg = TrainingConfig(
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=1,
+        stage2_num_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        dropout=0.0,
+        max_item_len=8,
+    )
+    spec = build_model_spec(vidx, cfg)
+    enc = D2OracleEncoder(spec, vidx.build_skill_mask())
+    hero_idx = torch.tensor([[1, 2, 1, 2, 1, 2, 1, 2, 1, 2]], dtype=torch.long)
+    is_rad = torch.tensor([[1, 1, 1, 1, 1, 0, 0, 0, 0, 0]], dtype=torch.long)
+    pos_idx = torch.tensor([[0, 1, 2, 3, 4, 0, 1, 2, 3, 4]], dtype=torch.long)
+
+    for extreme_val in (-8.0, 8.0):
+        with torch.no_grad():
+            enc.duration_head[-1].weight.zero_()
+            enc.duration_head[-1].bias.copy_(torch.tensor([20.0, extreme_val, 0.0]))
+            enc.econ_kda_head[-1].weight.zero_()
+            econ_bias = torch.zeros(18, dtype=torch.float32)
+            econ_bias[0::3] = 5.0
+            econ_bias[1::3] = extreme_val
+            enc.econ_kda_head[-1].bias.copy_(econ_bias)
+
+        enc.zero_grad(set_to_none=True)
+        out = enc.forward_with_logits(hero_idx, is_rad, pos_idx)
+        dur_q = out["duration_quantiles"]
+        econ_q = out["econ_kda_quantiles"]
+
+        assert torch.all(dur_q[:, 0] >= 15.0)
+        assert torch.all(dur_q[:, 0] <= dur_q[:, 1])
+        assert torch.all(dur_q[:, 1] <= dur_q[:, 2])
+        assert torch.all(econ_q[..., 0] >= 0.0)
+        assert torch.all(econ_q[..., 0] <= econ_q[..., 1])
+        assert torch.all(econ_q[..., 1] <= econ_q[..., 2])
+
+        (dur_q[:, 0].sum() + econ_q[..., 0].sum()).backward()
+        assert enc.duration_head[-1].bias.grad is not None
+        assert enc.econ_kda_head[-1].bias.grad is not None
+        assert float(enc.duration_head[-1].bias.grad[1].abs().item()) > 0.0
+        assert bool((enc.econ_kda_head[-1].bias.grad[1::3].abs() > 0.0).all().item())
+
+
+def test_v6_fit_lane_temperature_calibration_diagnostics_and_onnx_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sample_vocab: dict[str, Any]
+) -> None:
+    import training.train as train_mod
+
+    vidx = VocabIndex(sample_vocab)
+    outcomes = ("RADIANT_VICTORY", "TIE", "DIRE_VICTORY")
+    rows = []
+    for i in range(48):
+        r = _make_training_row(
+            match_id=99700 + i,
+            start_datetime=1794850000 + i * 60,
+            radiant_win=(i % 2 == 0),
+            top_lane_outcome=outcomes[i % 3],
+            mid_lane_outcome=outcomes[(i + 1) % 3],
+            bottom_lane_outcome=None if (i % 4 == 0) else outcomes[(i + 2) % 3],
+        )
+        rows.append(r)
+
+    ds = DotaDraftDataset(rows, vidx, max_item_len=8)
+    s1_loader = TensorBatchLoader(ds, batch_size=16, shuffle=False, keys=STAGE1_BATCH_KEYS)
+
+    cfg = TrainingConfig(
+        checkpoint_dir=tmp_path / "ckpt_lane_cal",
+        data_dir=tmp_path / "data",
+        export_dir=tmp_path / "exp_lane_cal",
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=1,
+        stage2_num_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        dropout=0.0,
+        max_item_len=8,
+        batch_size=16,
+        epochs=2,
+        two_phase=False,
+        fit_win_temperature=True,
+        fit_lane_temperature=True,
+        use_amp=False,
+        resume=False,
+    )
+    spec = build_model_spec(vidx, cfg)
+    model = D2OracleModel(
+        spec, vidx.build_skill_mask(), skill_rank_caps=vidx.build_skill_rank_caps()
+    )
+    # Inject strongly overconfident lane logits against balanced 3-class targets -> optimal T > 1.5
+    with torch.no_grad():
+        model.encoder.sidelane_head[-1].weight.zero_()
+        model.encoder.sidelane_head[-1].bias.copy_(torch.tensor([5.0, 2.0, -3.0, -4.0, -4.0]))
+        model.encoder.mid_sym_head[-1].weight.zero_()
+        model.encoder.mid_sym_head[-1].bias.copy_(torch.tensor([4.0, 2.0, -4.0]))
+        model.encoder.lane_temperature.fill_(1.0)
+
+    def _masked_lane_nll() -> float:
+        model.eval()
+        tot_nll = 0.0
+        tot_cnt = 0
+        with torch.no_grad():
+            for b in s1_loader:
+                s1 = model.forward_stage1(b["hero_idx"], b["is_radiant"], b["pos_idx"])
+                valid = b["lane_targets"] != IGNORE_INDEX
+                nll = torch.nn.functional.nll_loss(
+                    s1["lane_logits"][valid], b["lane_targets"][valid], reduction="sum"
+                )
+                tot_nll += float(nll.item())
+                tot_cnt += int(valid.sum().item())
+        return tot_nll / max(1, tot_cnt)
+
+    nll_before = _masked_lane_nll()
+    fitted_t = fit_lane_temperature(model, s1_loader, torch.device("cpu"), min_samples=64)
+    nll_after = _masked_lane_nll()
+    assert fitted_t > 1.5
+    assert float(model.encoder.lane_temperature.item()) == pytest.approx(fitted_t, abs=1e-6)
+    assert nll_after < nll_before - 0.5
+
+    # Export with calibrated lane_temperature and confirm ONNX parity + diagnostics reporting
+    cfg.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = cfg.checkpoint_dir / "lane_cal.pt"
+    (cfg.checkpoint_dir / "vocab.json").write_text(json.dumps(sample_vocab), encoding="utf-8")
+    torch.save(
+        {"epoch": 1, "spec": spec.to_dict(), "model_state_dict": model.state_dict()}, ckpt_path
+    )
+    export_to_onnx(ckpt_path, cfg.export_dir)
+    parity = verify_onnx_parity(ckpt_path, cfg.export_dir, atol=1e-4)
+    assert parity["passed"] is True
+
+    diag = collect_validation_diagnostics(
+        ckpt_path, ds, vidx, cfg, max_eval_matches=16, max_decode_matches=4
+    )
+    assert diag["stage1_breakdown"]["lanes"]["temperature"] == pytest.approx(
+        round(fitted_t, 4), abs=1e-4
+    )
+    report_dir = tmp_path / "report_lane_cal"
+    written = write_training_report(
+        report_dir,
+        train_result={"history": [], "spec": spec},
+        cfg=cfg,
+        vocab=sample_vocab,
+        diagnostics=diag,
+    )
+    md = written["summary_md"].read_text(encoding="utf-8")
+    assert f"Lanes (T={round(fitted_t, 4)})" in md
+
+    # Verify both single-phase and two-phase training invoke fit_lane_temperature when enabled
+    lane_cal_calls = 0
+    orig_fit_lane = train_mod.fit_lane_temperature
+
+    def _track_lane_cal(*args: Any, **kwargs: Any) -> float:
+        nonlocal lane_cal_calls
+        lane_cal_calls += 1
+        return orig_fit_lane(*args, **kwargs)
+
+    monkeypatch.setattr(train_mod, "fit_lane_temperature", _track_lane_cal)
+    train_rows, val_rows = split_rows_train_val(rows, val_split=0.25, seed=42)
+
+    cfg_single = copy.deepcopy(cfg)
+    cfg_single.checkpoint_dir = tmp_path / "ckpt_lane_single"
+    cfg_single.two_phase = False
+    cfg_single.epochs = 1
+    cfg_single.tune_eos_by_pos = False
+    train_from_rows(train_rows, val_rows, sample_vocab, cfg_single)
+    assert lane_cal_calls == 1
+
+    cfg_two = copy.deepcopy(cfg_single)
+    cfg_two.checkpoint_dir = tmp_path / "ckpt_lane_two"
+    cfg_two.two_phase = True
+    cfg_two.epochs = 2
+    cfg_two.stage1_epochs = 1
+    train_from_rows(train_rows, val_rows, sample_vocab, cfg_two)
+    assert lane_cal_calls == 2
+
+
+def test_v6_decoder_forward_shared_memory_matches_standard_forward(
+    sample_vocab: dict[str, Any],
+) -> None:
+    torch.manual_seed(31)
+    vidx = VocabIndex(sample_vocab)
+    cfg = TrainingConfig(
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=1,
+        stage2_num_layers=1,
+        num_decoder_layers=2,
+        dim_feedforward=64,
+        dropout=0.0,
+        max_item_len=10,
+    )
+    spec = build_model_spec(vidx, cfg)
+    model = D2OracleModel(
+        spec, vidx.build_skill_mask(), skill_rank_caps=vidx.build_skill_rank_caps()
+    )
+    model.eval()
+    dec = model.item_decoder
+
+    for bsz in (1, 3):
+        for seq_len in (1, 5, 10):
+            slot_memory = torch.randn((bsz, 10, spec.d_model), dtype=torch.float32)
+            # Zero empty slots on the last batch item to verify partial-draft key-padding parity
+            slot_memory[-1, 6:, :] = 0.0
+            items = torch.full((bsz, 10, seq_len), BOS_ITEM_ID, dtype=torch.long)
+            if seq_len > 1:
+                items[:, :, 1:] = torch.randint(
+                    3, spec.item_vocab_size, (bsz, 10, seq_len - 1), dtype=torch.long
+                )
+
+            with torch.no_grad():
+                fast_logits, fast_mins = dec.forward_shared_memory(items, slot_memory)
+
+                expanded = (
+                    slot_memory.unsqueeze(1)
+                    .expand(bsz, 10, 10, spec.d_model)
+                    .reshape(bsz * 10, 10, spec.d_model)
+                )
+                target_slots = (
+                    torch.arange(10, dtype=torch.long).unsqueeze(0).expand(bsz, 10).reshape(-1)
+                )
+                ref_logits_flat, ref_mins_flat = dec(
+                    expanded, target_slots, items.reshape(bsz * 10, seq_len)
+                )
+                ref_logits = ref_logits_flat.view(bsz, 10, seq_len, spec.item_vocab_size)
+                ref_mins = ref_mins_flat.view(bsz, 10, seq_len, spec.item_vocab_size)
+
+            assert torch.allclose(fast_logits, ref_logits, atol=1e-5)
+            assert torch.allclose(fast_mins, ref_mins, atol=1e-5)
+
+    # Gradient parity between forward_shared_memory and standard forward
+    slot_mem_a = torch.randn((2, 10, spec.d_model), requires_grad=True)
+    slot_mem_b = slot_mem_a.detach().clone().requires_grad_(True)
+    items_g = torch.full((2, 10, 4), BOS_ITEM_ID, dtype=torch.long)
+    items_g[:, :, 1:] = 3
+
+    dec.zero_grad(set_to_none=True)
+    fl, fm = dec.forward_shared_memory(items_g, slot_mem_a)
+    (fl.sum() + fm.sum()).backward()
+    fast_grads = {name: p.grad.clone() for name, p in dec.named_parameters() if p.grad is not None}
+    assert slot_mem_a.grad is not None
+    fast_mem_grad = slot_mem_a.grad.clone()
+
+    dec.zero_grad(set_to_none=True)
+    exp_b = slot_mem_b.unsqueeze(1).expand(2, 10, 10, spec.d_model).reshape(20, 10, spec.d_model)
+    ts = torch.arange(10, dtype=torch.long).unsqueeze(0).expand(2, 10).reshape(-1)
+    rl, rm = dec(exp_b, ts, items_g.reshape(20, 4))
+    (rl.sum() + rm.sum()).backward()
+    assert slot_mem_b.grad is not None
+    assert torch.allclose(fast_mem_grad, slot_mem_b.grad, atol=1e-4)
+    for name, p in dec.named_parameters():
+        if name in fast_grads:
+            assert p.grad is not None
+            assert torch.allclose(fast_grads[name], p.grad, atol=1e-4), f"Grad mismatch on {name}"
+
+
+def test_v6_phase2_ema_trains_selects_best_and_preserves_checkpoint_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sample_vocab: dict[str, Any]
+) -> None:
+    import training.train as train_mod
+
+    rows = [
+        _make_training_row(
+            match_id=99850 + i,
+            start_datetime=1794860000 + i * 60,
+            radiant_win=(i % 2 == 0),
+        )
+        for i in range(16)
+    ]
+    train_rows, val_rows = split_rows_train_val(rows, val_split=0.25, seed=42)
+
+    # Force EMA validation pass (2nd call per Phase-2 epoch) to score strictly lower than raw pass
+    s2_eval_idx = 0
+
+    def _ema_wins_score(_metrics: dict[str, float]) -> float:
+        nonlocal s2_eval_idx
+        s2_eval_idx += 1
+        return 2.0 if (s2_eval_idx % 2 == 1) else 1.0
+
+    monkeypatch.setattr(train_mod, "compute_stage2_val_score", _ema_wins_score)
+
+    ckpt_dir = tmp_path / "ckpt_ema"
+    export_dir = tmp_path / "exp_ema"
+    cfg = TrainingConfig(
+        checkpoint_dir=ckpt_dir,
+        data_dir=tmp_path / "data",
+        export_dir=export_dir,
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=1,
+        stage2_num_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        dropout=0.0,
+        max_item_len=8,
+        batch_size=4,
+        epochs=3,
+        two_phase=True,
+        stage1_epochs=1,
+        stage2_ema_decay=0.95,
+        lr=1e-2,
+        tune_eos_by_pos=False,
+        use_amp=False,
+        resume=False,
+    )
+    res = train_from_rows(train_rows, val_rows, sample_vocab, cfg)
+    assert s2_eval_idx == 4  # 2 Phase-2 epochs x (raw + EMA)
+    assert res["best_val_metrics"] is not None
+    assert res["best_val_metrics"]["val_selection_score"] == pytest.approx(1.0)
+
+    best_ckpt = torch.load(ckpt_dir / "best.pt", map_location="cpu", weights_only=True)
+    last_ckpt = torch.load(ckpt_dir / "last.pt", map_location="cpu", weights_only=True)
+    # Checkpoint schema remains identical; best.pt holds EMA weights while last.pt holds raw weights
+    assert set(best_ckpt.keys()) == {
+        "model_state_dict",
+        "spec",
+        "epoch",
+        "metrics",
+        "best_stage1_score",
+        "phase",
+    }
+    assert "ema_state_dict" not in last_ckpt
+    assert not torch.allclose(
+        best_ckpt["model_state_dict"]["item_decoder.item_head.weight"],
+        last_ckpt["model_state_dict"]["item_decoder.item_head.weight"],
+        atol=1e-7,
+    )
+
+    # Export EMA best.pt and verify full ONNX parity
+    export_to_onnx(ckpt_dir / "best.pt", export_dir)
+    parity = verify_onnx_parity(ckpt_dir / "best.pt", export_dir, atol=1e-4)
+    assert parity["passed"] is True
+
+    # Resume Phase 2 cleanly from last.pt for one more epoch
+    cfg_resume = copy.deepcopy(cfg)
+    cfg_resume.epochs = 4
+    cfg_resume.resume = True
+    res2 = train_from_rows(train_rows, val_rows, sample_vocab, cfg_resume)
+    assert [h["epoch"] for h in res2["history"]] == [1, 2, 3, 4]
+    assert [h["phase"] for h in res2["history"]] == [1, 2, 2, 2]

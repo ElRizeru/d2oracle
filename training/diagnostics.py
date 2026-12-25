@@ -244,6 +244,7 @@ def collect_validation_diagnostics(
     fm_cnt_l: list[torch.Tensor] = []
     win_res_l: list[torch.Tensor] = []
     win_tot_l: list[torch.Tensor] = []
+    rad_win_bias = model.encoder.rad_win_bias.to(torch.float32)
 
     for start in range(0, n_val, batch_size):
         idx_t = torch.from_numpy(all_val_indices[start : start + batch_size]).long()
@@ -264,7 +265,11 @@ def collect_validation_diagnostics(
         b = {k: v.to(device) for k, v in raw_b.items()}
         with torch.amp.autocast(device_type=device.type, enabled=amp_enabled):
             s1_out = model.forward_stage1(b["hero_idx"], b["is_radiant"], b["pos_idx"])
-            decomp = model.encoder.decompose_win_logit(b["hero_idx"], b["is_radiant"], b["pos_idx"])
+            fm_lin, fm_syn, fm_cnt = model.encoder.compute_fm_win_components(
+                b["hero_idx"], b["is_radiant"], b["pos_idx"]
+            )
+        win_logit_f = s1_out["win_logit"].float()
+        win_res = win_logit_f - (fm_lin + fm_syn + fm_cnt + rad_win_bias)
         full_win_probs_l.append(s1_out["win_prob"].squeeze(-1).float().cpu())
         full_win_targets_l.append(b["radiant_win"].float().cpu())
         full_is_pro_l.append(b["is_pro_meta"].bool().cpu())
@@ -276,11 +281,11 @@ def collect_validation_diagnostics(
         full_lead_pred_l.append(s1_out["lead10"].float().cpu())
         full_lead_true_l.append(b["lead10_targets"].float().cpu())
         full_lead_mask_l.append((b["lead10_mask"] > 0).cpu())
-        fm_lin_l.append(decomp["fm_linear"].float().cpu())
-        fm_syn_l.append(decomp["fm_syn"].float().cpu())
-        fm_cnt_l.append(decomp["fm_cnt"].float().cpu())
-        win_res_l.append(decomp["win_res"].float().cpu())
-        win_tot_l.append(decomp["win_logit"].float().cpu())
+        fm_lin_l.append(fm_lin.squeeze(-1).float().cpu())
+        fm_syn_l.append(fm_syn.squeeze(-1).float().cpu())
+        fm_cnt_l.append(fm_cnt.squeeze(-1).float().cpu())
+        win_res_l.append(win_res.squeeze(-1).float().cpu())
+        win_tot_l.append(win_logit_f.squeeze(-1).cpu())
 
     win_probs = torch.cat(full_win_probs_l).numpy()
     win_targets = torch.cat(full_win_targets_l).numpy()
@@ -315,9 +320,9 @@ def collect_validation_diagnostics(
     hero_idx_l: list[torch.Tensor] = []
     is_rad_l: list[torch.Tensor] = []
     pos_idx_l: list[torch.Tensor] = []
-    gpm_pred_l: list[torch.Tensor] = []
-    gpm_true_l: list[torch.Tensor] = []
-    gpm_mask_l: list[torch.Tensor] = []
+    econ_q_l: list[torch.Tensor] = []
+    econ_true_l: list[torch.Tensor] = []
+    econ_mask_l: list[torch.Tensor] = []
     hdpm_pred_l: list[torch.Tensor] = []
     hdpm_true_l: list[torch.Tensor] = []
     hdpm_mask_l: list[torch.Tensor] = []
@@ -352,9 +357,9 @@ def collect_validation_diagnostics(
         hero_idx_l.append(b["hero_idx"].cpu())
         is_rad_l.append(b["is_radiant"].cpu())
         pos_idx_l.append(b["pos_idx"].cpu())
-        gpm_pred_l.append(out["econ_kda_quantiles"][:, :, 0, 1].float().cpu())
-        gpm_true_l.append(b["econ_kda_targets"][:, :, 0].float().cpu())
-        gpm_mask_l.append((b["econ_kda_mask"][:, :, 0] > 0).cpu())
+        econ_q_l.append(out["econ_kda_quantiles"].float().cpu())
+        econ_true_l.append(b["econ_kda_targets"].float().cpu())
+        econ_mask_l.append((b["econ_kda_mask"] > 0).cpu())
         hdpm_pred_l.append(out["combat_rates"][:, :, 0].float().cpu())
         hdpm_true_l.append(b["combat_rates"][:, :, 0].float().cpu())
         hdpm_mask_l.append((b["combat_rate_mask"][:, :, 0] > 0).cpu())
@@ -435,6 +440,7 @@ def collect_validation_diagnostics(
         },
         "lanes": {
             **lane_accs,
+            "temperature": round(float(model.encoder.lane_temperature.item()), 4),
             "logloss": lane_logloss,
             "brier": lane_brier,
             "mean_pred_prob": lane_mean_pred_prob,
@@ -470,9 +476,12 @@ def collect_validation_diagnostics(
     hero_idx_all = torch.cat(hero_idx_l)
     is_rad_all = torch.cat(is_rad_l)
     pos_idx_all = torch.cat(pos_idx_l)
-    gpm_pred_all = torch.cat(gpm_pred_l)
-    gpm_true_all = torch.cat(gpm_true_l)
-    gpm_mask_all = torch.cat(gpm_mask_l)
+    econ_q_all = torch.cat(econ_q_l)
+    econ_true_all = torch.cat(econ_true_l)
+    econ_mask_all = torch.cat(econ_mask_l)
+    gpm_pred_all = econ_q_all[:, :, 0, 1]
+    gpm_true_all = econ_true_all[:, :, 0]
+    gpm_mask_all = econ_mask_all[:, :, 0]
     hdpm_pred_all = torch.cat(hdpm_pred_l)
     hdpm_true_all = torch.cat(hdpm_true_l)
     hdpm_mask_all = torch.cat(hdpm_mask_l)
@@ -491,6 +500,32 @@ def collect_validation_diagnostics(
     skill_pred_all = skill_logits_all.argmax(dim=-1)
     talent_pred_all = torch.cat(talent_pred_l)
     talent_true_all = torch.cat(talent_true_l)
+
+    econ_coverage: dict[str, dict[str, float] | None] = {}
+    for feat_name, feat_idx in (
+        ("gpm", 0),
+        ("xpm", 1),
+        ("kills", 3),
+        ("deaths", 4),
+        ("assists", 5),
+    ):
+        fm = econ_mask_all[:, :, feat_idx]
+        if fm.any():
+            t_val = econ_true_all[:, :, feat_idx][fm]
+            p25 = econ_q_all[:, :, feat_idx, 0][fm]
+            p50 = econ_q_all[:, :, feat_idx, 1][fm]
+            p75 = econ_q_all[:, :, feat_idx, 2][fm]
+            econ_coverage[feat_name] = {
+                "below_p25_rate": round(float((t_val < p25).float().mean().item()), 4),
+                "within_p25_p75_rate": round(
+                    float(((t_val >= p25) & (t_val <= p75)).float().mean().item()), 4
+                ),
+                "above_p75_rate": round(float((t_val > p75).float().mean().item()), 4),
+                "avg_iqr": round(float((p75 - p25).mean().item()), 2),
+                "p50_mae": round(float(torch.abs(p50 - t_val).mean().item()), 2),
+            }
+        else:
+            econ_coverage[feat_name] = None
 
     per_position: dict[str, dict[str, Any]] = {}
     for p_idx in range(5):
@@ -592,6 +627,9 @@ def collect_validation_diagnostics(
         true_counts: Counter[int] = Counter()
         pred_lens_by_pos: list[list[int]] = [[] for _ in range(5)]
         true_lens_by_pos: list[list[int]] = [[] for _ in range(5)]
+        item_set_precs: list[float] = []
+        item_set_recs: list[float] = []
+        item_set_f1s: list[float] = []
         empty_builds = 0
         max_len_hits = 0
         total_slots = 0
@@ -693,17 +731,30 @@ def collect_validation_diagnostics(
                             break
                         if ti >= 3:
                             p_toks.append(ti)
-                    t_toks = [int(t) for t in t_items[i, s] if t >= 3]
-                    pred_lens_by_pos[p].append(len(p_toks))
-                    true_lens_by_pos[p].append(len(t_toks))
                     if len(p_toks) == 0:
                         empty_builds += 1
                     if len(p_toks) >= max_steps:
                         max_len_hits += 1
                     total_slots += 1
-                    pred_counts.update(p_toks)
-                    true_counts.update(t_toks)
                     item_lens["auto"].append(float(len(p_toks)))
+
+                    if int(t_items[i, s, 0]) != PAD_ITEM_ID:
+                        t_toks = [int(t) for t in t_items[i, s] if t >= 3]
+                        if 0 <= p < 5:
+                            pred_lens_by_pos[p].append(len(p_toks))
+                            true_lens_by_pos[p].append(len(t_toks))
+                        pred_counts.update(p_toks)
+                        true_counts.update(t_toks)
+                        if t_toks:
+                            p_set = set(p_toks)
+                            t_set = set(t_toks)
+                            hits = len(p_set & t_set)
+                            prec = hits / len(p_set) if p_set else 0.0
+                            rec = hits / len(t_set)
+                            f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
+                            item_set_precs.append(prec)
+                            item_set_recs.append(rec)
+                            item_set_f1s.append(f1)
 
                     l25 = 0
                     for step_k, t25 in enumerate(dec_25_cpu[i, s]):
@@ -740,6 +791,11 @@ def collect_validation_diagnostics(
                 else 0.0
                 for p in range(5)
             },
+            "item_set_f1": round(float(np.mean(item_set_f1s)), 4) if item_set_f1s else None,
+            "item_set_precision": round(float(np.mean(item_set_precs)), 4)
+            if item_set_precs
+            else None,
+            "item_set_recall": round(float(np.mean(item_set_recs)), 4) if item_set_recs else None,
             "empty_build_rate": round(empty_builds / max(1, total_slots), 4),
             "max_len_hit_rate": round(max_len_hits / max(1, total_slots), 4),
             "top_predicted_items": [
@@ -782,6 +838,7 @@ def collect_validation_diagnostics(
         "win_logit_decomposition": win_logit_decomposition,
         "stage1_breakdown": stage1_breakdown,
         "per_position": per_position,
+        "econ_coverage": econ_coverage,
         "winner_vs_loser_builds": winner_vs_loser,
         "skill_legality": skill_legality,
         "item_decode_stats": item_decode_stats,
@@ -975,12 +1032,44 @@ def plot_training_curves(
     phase_split = min(p2_epochs) - 0.5 if p2_epochs else None
 
     for ax, (key, title) in zip(axes.flat, plots, strict=True):
-        tr_pts = [(h["epoch"], h["train"][key]) for h in history if key in h.get("train", {})]
-        va_pts = [(h["epoch"], h["val"][key]) for h in history if key in h.get("val", {})]
-        if tr_pts:
-            ax.plot([p[0] for p in tr_pts], [p[1] for p in tr_pts], label="train")
-        if va_pts:
-            ax.plot([p[0] for p in va_pts], [p[1] for p in va_pts], label="val")
+        if key == "loss_total" and phase_split is not None:
+            for ph, ph_lbl, tr_col, va_col in (
+                (1, "P1", "tab:blue", "tab:orange"),
+                (2, "P2", "tab:green", "tab:red"),
+            ):
+                p_tr = [
+                    (h["epoch"], h["train"][key])
+                    for h in history
+                    if h.get("phase") == ph and key in h.get("train", {})
+                ]
+                p_va = [
+                    (h["epoch"], h["val"][key])
+                    for h in history
+                    if h.get("phase") == ph and key in h.get("val", {})
+                ]
+                if p_tr:
+                    ax.plot(
+                        [p[0] for p in p_tr],
+                        [p[1] for p in p_tr],
+                        color=tr_col,
+                        marker="o" if len(p_tr) == 1 else None,
+                        label=f"{ph_lbl} train",
+                    )
+                if p_va:
+                    ax.plot(
+                        [p[0] for p in p_va],
+                        [p[1] for p in p_va],
+                        color=va_col,
+                        marker="o" if len(p_va) == 1 else None,
+                        label=f"{ph_lbl} val",
+                    )
+        else:
+            tr_pts = [(h["epoch"], h["train"][key]) for h in history if key in h.get("train", {})]
+            va_pts = [(h["epoch"], h["val"][key]) for h in history if key in h.get("val", {})]
+            if tr_pts:
+                ax.plot([p[0] for p in tr_pts], [p[1] for p in tr_pts], label="train")
+            if va_pts:
+                ax.plot([p[0] for p in va_pts], [p[1] for p in va_pts], label="val")
         if key == "win_auc":
             pro_pts = [
                 (h["epoch"], h["val"]["pro_win_auc"])
@@ -999,7 +1088,8 @@ def plot_training_curves(
         ax.set_title(title)
         ax.set_xlabel("Epoch")
         ax.grid(alpha=0.3)
-        ax.legend()
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend()
 
     plt.tight_layout()
     if out_path is not None:
@@ -1072,7 +1162,7 @@ def _format_summary_markdown(summary: dict[str, Any]) -> str:
                 "",
                 "## Duration, Lanes & @10m",
                 f"- Duration p50 MAE={dur.get('p50_mae_min')}m, bias={dur.get('p50_bias_min')}m, IQR={dur.get('avg_iqr_min')}m | inside [p25,p75]={dur.get('within_p25_p75_rate')} (<p25={dur.get('below_p25_rate')}, >p75={dur.get('above_p75_rate')})",
-                f"- Lanes acc: top={ln.get('top_acc')}, mid={ln.get('mid_acc')}, bot={ln.get('bot_acc')} | logloss={ln.get('logloss')}, brier={ln.get('brier')} | mean_prob={ln.get('mean_pred_prob')} | pred={ln.get('pred_class_share')} | true={ln.get('true_class_share')}",
+                f"- Lanes (T={ln.get('temperature', 1.0)}) acc: top={ln.get('top_acc')}, mid={ln.get('mid_acc')}, bot={ln.get('bot_acc')} | logloss={ln.get('logloss')}, brier={ln.get('brier')} | mean_prob={ln.get('mean_pred_prob')} | pred={ln.get('pred_class_share')} | true={ln.get('true_class_share')}",
                 f"- @10m leads: gold_mae={l10.get('gold_mae')} (bias={l10.get('gold_bias')}), xp_mae={l10.get('xp_mae')} (bias={l10.get('xp_bias')})",
             ]
         )
@@ -1091,6 +1181,25 @@ def _format_summary_markdown(summary: dict[str, Any]) -> str:
             row = pos_map.get(p) or {}
             lines.append(
                 f"| {p} | {row.get('gpm_p50_mae')} | {row.get('gpm_p50_bias')} | {row.get('hero_dpm_mae')} | {row.get('item_acc')} | {row.get('item_min_mae')} | {row.get('skill_acc')} | {row.get('talent_acc')} |"
+            )
+
+    econ_cov = diag.get("econ_coverage") or {}
+    if econ_cov:
+        lines.extend(
+            [
+                "",
+                "## Econ & KDA Interval Coverage ([p25, p75])",
+                "| Metric | Inside [p25,p75] | <p25 | >p75 | Avg IQR | p50 MAE |",
+                "|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for feat_name in ("gpm", "xpm", "kills", "deaths", "assists"):
+            row = econ_cov.get(feat_name)
+            if not row:
+                continue
+            lines.append(
+                f"| {feat_name} | {row.get('within_p25_p75_rate')} | {row.get('below_p25_rate')} | "
+                f"{row.get('above_p75_rate')} | {row.get('avg_iqr')} | {row.get('p50_mae')} |"
             )
 
     wvl = diag.get("winner_vs_loser_builds") or {}
@@ -1115,6 +1224,7 @@ def _format_summary_markdown(summary: dict[str, Any]) -> str:
                 f"## Item Greedy Decode (n={idec.get('num_decoded_matches')} matches)",
                 f"- Avg pred len: {idec.get('avg_pred_len_by_pos')}",
                 f"- Avg true len: {idec.get('avg_true_len_by_pos')}",
+                f"- Item set (non-empty valid): F1={idec.get('item_set_f1')} | P={idec.get('item_set_precision')} | R={idec.get('item_set_recall')}",
                 f"- Empty builds: {idec.get('empty_build_rate')} | Max-len hits: {idec.get('max_len_hit_rate')}",
                 f"- Duration override check: {diag.get('duration_override_check')}",
                 "",

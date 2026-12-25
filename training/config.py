@@ -9,7 +9,7 @@ from typing import Any
 from shared.constants import PARQUET_SCHEMA_VERSION, VOCAB_SCHEMA_VERSION
 
 MODEL_SCHEMA_VERSION = 2
-ENCODER_ARCH_VERSION = 5
+ENCODER_ARCH_VERSION = 6
 
 # Normalization scales used by Stage-1/Stage-2 heads, scenario conditioning, and losses.
 DURATION_CENTER_MIN = 35.0
@@ -60,6 +60,7 @@ class TrainingConfig:
     dropout: float = 0.1
     max_item_len: int = 12  # <BOS> + up to 11 items / <EOS>
     stage1_pair_dim: int = 28
+    stage1_lane_pair_dim: int = 12
     stage1_pair_dropout: float = 0.22
     fm_l2_weight: float = 5e-3
     fm_pair_l2_scale: float = 0.40
@@ -80,6 +81,8 @@ class TrainingConfig:
     auto_schedule: bool = False
     target_stage2_steps: int = 14000
     fit_win_temperature: bool = True
+    fit_lane_temperature: bool = True
+    stage2_ema_decay: float = 0.999
     mirror_augment_stage2: bool = True
     lr: float = 3e-4
     stage1_lr: float | None = None
@@ -151,9 +154,10 @@ class ModelSpec:
     num_decoder_layers: int
     dim_feedforward: int
     dropout: float
-    stage2_num_layers: int = 2
+    stage2_num_layers: int = 3
     stage1_pair_dim: int = 28
-    stage1_pair_dropout: float = 0.15
+    stage1_lane_pair_dim: int = 12
+    stage1_pair_dropout: float = 0.22
     stage1_win_trunk_scale: float = 0.50
     use_stage2_block: bool = True
     eos_logit_penalty: float = 0.0
@@ -181,8 +185,9 @@ class ModelSpec:
         if arch_ver != ENCODER_ARCH_VERSION:
             raise ValueError(
                 f"Incompatible encoder_arch_version={arch_ver!r}; expected {ENCODER_ARCH_VERSION}. "
-                "Old encoder checkpoints cannot resume against v5 side-equivariant Stage-2 / "
-                "factorized Stage-1 heads; start fresh or set resume=False."
+                f"Old encoder checkpoints cannot resume against v{ENCODER_ARCH_VERSION} "
+                "side-equivariant Stage-2 / lane-aware Stage-1 heads; "
+                "start fresh or set resume=False."
             )
         parquet_ver = data.get("parquet_schema_version")
         if parquet_ver != PARQUET_SCHEMA_VERSION:
@@ -195,4 +200,5 @@ class ModelSpec:
             raise ValueError(
                 f"Incompatible vocab_schema_version={vocab_ver!r}; expected {VOCAB_SCHEMA_VERSION}."
             )
-        return cls(**data)
+        cleaned = {k: v for k, v in data.items() if k != "model_summary"}
+        return cls(**cleaned)

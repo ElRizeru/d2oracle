@@ -16,6 +16,35 @@ from training.config import (
 )
 from training.dataset import IGNORE_INDEX, PAD_ITEM_ID
 
+_LOSS_CONST_CACHE: dict[
+    tuple[torch.device, torch.dtype],
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+] = {}
+
+
+def _get_loss_constants(
+    device: torch.device,
+    dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return cached read-only loss scale tensors for (device, dtype) without per-step allocation."""
+    key = (device, dtype)
+    cached = _LOSS_CONST_CACHE.get(key)
+    if cached is not None:
+        return cached
+    quantiles = torch.tensor([0.25, 0.50, 0.75], device=device, dtype=dtype)
+    combat_scale = torch.tensor(COMBAT_RATE_LOSS_SCALES, device=device, dtype=dtype).view(1, 1, 4)
+    # Wider quadratic zone (beta=2.0) on right-skewed / zero-inflated tower_dpm & hero_hpm
+    # avoids collapsing conditional healing/building rates toward 0 median.
+    combat_beta = torch.tensor((0.8, 2.0, 0.8, 2.0), device=device, dtype=dtype).view(1, 1, 4)
+    econ_scale = torch.tensor(
+        [GPM_XPM_SCALE, GPM_XPM_SCALE, CS_PER_MIN_SCALE, 1.0, 1.0, 1.0],
+        device=device,
+        dtype=dtype,
+    ).view(1, 1, 6, 1)
+    cached = (quantiles, combat_scale, combat_beta, econ_scale)
+    _LOSS_CONST_CACHE[key] = cached
+    return cached
+
 
 def _weighted_masked_mean(
     values: torch.Tensor,
@@ -44,7 +73,7 @@ def build_masked_item_target_distribution(
     - <EOS> (2) targets remain unsmoothed (exact 1.0 on <EOS>) and item targets never leak mass to <EOS>.
     """
     v_size = int(vocab_size)
-    safe_targets = item_targets.clamp(min=0, max=max(0, v_size - 1))
+    safe_targets = item_targets.long().clamp(min=0, max=max(0, v_size - 1))
     one_hot = F.one_hot(safe_targets, num_classes=v_size).to(torch.float32)
     eps = min(0.25, max(0.0, float(label_smoothing)))
     valid_mask = (item_targets != PAD_ITEM_ID).to(torch.float32).unsqueeze(-1)
@@ -54,9 +83,9 @@ def build_masked_item_target_distribution(
     allowed = torch.zeros_like(one_hot)
     allowed[..., 3:] = 1.0
     if item_input_ids is not None:
-        in_oh = F.one_hot(item_input_ids.clamp(min=0, max=v_size - 1), num_classes=v_size).to(
-            torch.float32
-        )
+        in_oh = F.one_hot(
+            item_input_ids.long().clamp(min=0, max=v_size - 1), num_classes=v_size
+        ).to(torch.float32)
         already_bought = (in_oh.cumsum(dim=2) > 0.5).to(torch.float32)
         allowed = allowed * (1.0 - already_bought)
 
@@ -74,6 +103,7 @@ def compute_multitask_loss_tensors(
     *,
     stage_mode: str = "all",
     skill_rank_caps: torch.Tensor | None = None,
+    is_train: bool = True,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute weighted multi-task loss and detached tensor scalars without CPU-GPU sync."""
     if stage_mode not in ("all", "stage1", "stage2"):
@@ -90,16 +120,17 @@ def compute_multitask_loss_tensors(
     else:
         sample_weight = sample_weight.float()
 
+    quantiles, combat_scale, combat_beta, econ_scale = _get_loss_constants(device, torch.float32)
+
     with torch.amp.autocast(device_type=device.type, enabled=False):
         # ---- Stage 1 losses (computed in float32 for AMP stability) ----
         win_target = batch["radiant_win"].float()
-        win_smooth = float(cfg.win_label_smoothing)
+        win_smooth = float(cfg.win_label_smoothing) if is_train else 0.0
         if win_smooth > 0.0:
             win_target = win_target * (1.0 - win_smooth) + 0.5 * win_smooth
         win_loss_vec = F.binary_cross_entropy_with_logits(win_logit, win_target, reduction="none")
         loss_win = _weighted_masked_mean(win_loss_vec, torch.ones_like(win_loss_vec), sample_weight)
 
-        quantiles = torch.tensor([0.25, 0.50, 0.75], device=device, dtype=torch.float32)
         dur_err_norm = (
             batch["duration_min"].float().unsqueeze(-1) - outputs["duration_quantiles"].float()
         ) / DURATION_SCALE_MIN
@@ -109,7 +140,7 @@ def compute_multitask_loss_tensors(
         )
 
         lane_logits = outputs["lane_logits"].float()
-        lane_targets = batch["lane_targets"]
+        lane_targets = batch["lane_targets"].long()
         lane_mask = (lane_targets != IGNORE_INDEX).to(torch.float32)
         safe_lanes = torch.where(
             lane_targets != IGNORE_INDEX,
@@ -135,10 +166,11 @@ def compute_multitask_loss_tensors(
 
         lane5_targets = batch.get("lane5_targets")
         if lane_logits5 is not None and lane5_targets is not None:
-            valid5 = (lane_targets != IGNORE_INDEX) & (lane5_targets != IGNORE_INDEX)
+            lane5_targets_l = lane5_targets.long()
+            valid5 = (lane_targets != IGNORE_INDEX) & (lane5_targets_l != IGNORE_INDEX)
             safe_lanes5 = torch.where(
                 valid5,
-                torch.clamp(lane5_targets, min=0, max=4),
+                torch.clamp(lane5_targets_l, min=0, max=4),
                 IGNORE_INDEX,
             )
             lane_ce5 = F.cross_entropy(
@@ -153,7 +185,7 @@ def compute_multitask_loss_tensors(
                 probs5 = F.softmax(lane_logits5.float(), dim=-1)
                 cdf_pred = probs5.cumsum(dim=-1)[..., :4]
                 target5_oh = F.one_hot(
-                    torch.where(valid5, torch.clamp(lane5_targets, min=0, max=4), 0),
+                    torch.where(valid5, torch.clamp(lane5_targets_l, min=0, max=4), 0),
                     num_classes=5,
                 ).to(torch.float32)
                 cdf_true = target5_oh.cumsum(dim=-1)[..., :4]
@@ -208,14 +240,6 @@ def compute_multitask_loss_tensors(
             return stage1_total, scalars
 
         # ---- Stage 2 losses ----
-        combat_scale = torch.tensor(
-            COMBAT_RATE_LOSS_SCALES, device=device, dtype=torch.float32
-        ).view(1, 1, 4)
-        # Wider quadratic zone (beta=2.0) on right-skewed / zero-inflated tower_dpm & hero_hpm
-        # avoids collapsing conditional healing/building rates toward 0 median.
-        combat_beta = torch.tensor((0.8, 2.0, 0.8, 2.0), device=device, dtype=torch.float32).view(
-            1, 1, 4
-        )
         combat_diff = (
             outputs["combat_rates"].float() - batch["combat_rates"].float()
         ) / combat_scale
@@ -243,11 +267,6 @@ def compute_multitask_loss_tensors(
             kl_team, batch["combat_share_mask"].float(), sample_weight
         )
 
-        econ_scale = torch.tensor(
-            [GPM_XPM_SCALE, GPM_XPM_SCALE, CS_PER_MIN_SCALE, 1.0, 1.0, 1.0],
-            device=device,
-            dtype=torch.float32,
-        ).view(1, 1, 6, 1)
         econ_err_norm = (
             batch["econ_kda_targets"].float().unsqueeze(-1) - outputs["econ_kda_quantiles"].float()
         ) / econ_scale
@@ -267,9 +286,9 @@ def compute_multitask_loss_tensors(
         ) * sample_weight.view(bsz, 1)  # [B, 10]
 
         item_logits = outputs["item_logits"].float()
-        item_targets = batch["item_target_ids"]
+        item_targets = batch["item_target_ids"].long()
         valid_items = item_targets != PAD_ITEM_ID
-        item_smooth = min(0.25, max(0.0, float(cfg.item_label_smoothing)))
+        item_smooth = min(0.25, max(0.0, float(cfg.item_label_smoothing))) if is_train else 0.0
         if item_smooth > 0.0:
             item_target_dist = build_masked_item_target_distribution(
                 item_targets,
@@ -292,7 +311,7 @@ def compute_multitask_loss_tensors(
         pred_item_minutes = torch.gather(
             outputs["item_minutes"].float(),
             dim=-1,
-            index=batch["item_target_ids"].clamp(min=0).unsqueeze(-1),
+            index=item_targets.clamp(min=0).unsqueeze(-1),
         ).squeeze(-1)
         item_time_diff = (
             pred_item_minutes - batch["item_target_minutes"].float()
@@ -313,7 +332,7 @@ def compute_multitask_loss_tensors(
             )
 
         skill_logits = outputs["skill_logits"].float()
-        skill_targets = batch["skill_targets"]
+        skill_targets = batch["skill_targets"].long()
         valid_skills = skill_targets != IGNORE_INDEX
         skill_ce = F.cross_entropy(
             skill_logits.reshape(-1, skill_logits.shape[-1]),
@@ -341,7 +360,7 @@ def compute_multitask_loss_tensors(
                 lvl_caps = raw_caps.to(device=device, dtype=torch.float32)
             elif skill_rank_caps is not None:
                 caps_t = skill_rank_caps.to(device=device, dtype=torch.float32)
-                lvl_caps = caps_t[batch["hero_idx"]] if caps_t.ndim == 3 else caps_t
+                lvl_caps = caps_t[batch["hero_idx"].long()] if caps_t.ndim == 3 else caps_t
             else:
                 raise ValueError(
                     "skill_rank_caps must be provided in outputs or as an argument when w_skill_rank_penalty > 0."
@@ -354,7 +373,7 @@ def compute_multitask_loss_tensors(
             loss_skill = loss_skill + w_rank_pen * loss_skill_rank
 
         talent_logits = outputs["talent_logits"].float()
-        talent_targets = batch["talent_targets"]
+        talent_targets = batch["talent_targets"].long()
         valid_talents = talent_targets != IGNORE_INDEX
         talent_ce = F.cross_entropy(
             talent_logits.reshape(-1, 2),
@@ -401,10 +420,16 @@ def compute_multitask_loss(
     *,
     stage_mode: str = "all",
     skill_rank_caps: torch.Tensor | None = None,
+    is_train: bool = True,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute normalized weighted multi-task training loss across Stage-1 and Stage-2 heads."""
     total, t_scalars = compute_multitask_loss_tensors(
-        outputs, batch, cfg, stage_mode=stage_mode, skill_rank_caps=skill_rank_caps
+        outputs,
+        batch,
+        cfg,
+        stage_mode=stage_mode,
+        skill_rank_caps=skill_rank_caps,
+        is_train=is_train,
     )
     stacked = torch.stack(list(t_scalars.values())).cpu().tolist()
     scalars = dict(zip(t_scalars.keys(), (float(x) for x in stacked), strict=True))
@@ -452,7 +477,7 @@ def compute_batch_metric_tensors(
     lane_pred = outputs["lane_probs"].argmax(dim=-1)
     metrics["lane_acc"] = _masked_sum_count(lane_pred == lane_targets, lane_mask)
 
-    lead_mask = batch["lead10_mask"] > 0
+    lead_mask = batch["lead10_mask"].bool()
     lead_abs = torch.abs(outputs["lead10"] - batch["lead10_targets"])
     for idx_l, name_l in enumerate(("lead10_gold_mae", "lead10_xp_mae")):
         metrics[name_l] = _masked_sum_count(lead_abs[:, idx_l], lead_mask[:, idx_l])
@@ -460,32 +485,33 @@ def compute_batch_metric_tensors(
     if "combat_rates" not in outputs:
         return metrics
 
-    crate_mask = batch["combat_rate_mask"] > 0
+    crate_mask = batch["combat_rate_mask"].bool()
     crate_abs = torch.abs(outputs["combat_rates"] - batch["combat_rates"])
     for idx_c, name_c in enumerate(
         ("hero_dpm_mae", "tower_dpm_mae", "dmg_taken_dpm_mae", "hero_hpm_mae")
     ):
         metrics[name_c] = _masked_sum_count(crate_abs[:, :, idx_c], crate_mask[:, :, idx_c])
 
-    cshare_mask = (batch["combat_share_mask"] > 0).unsqueeze(2).expand(-1, -1, 5, -1)
+    cshare_mask = batch["combat_share_mask"].bool().unsqueeze(2).expand(-1, -1, 5, -1)
     share_abs = torch.abs(outputs["combat_shares"] - batch["combat_shares"])
     metrics["combat_share_mae"] = _masked_sum_count(share_abs, cshare_mask)
 
-    econ_mask = batch["econ_kda_mask"] > 0
+    econ_mask = batch["econ_kda_mask"].bool()
     econ_p50_abs = torch.abs(outputs["econ_kda_quantiles"][:, :, :, 1] - batch["econ_kda_targets"])
     for idx_e, name_e in enumerate(("gpm_p50_mae", "xpm_p50_mae", "cs_min_p50_mae")):
         metrics[name_e] = _masked_sum_count(econ_p50_abs[:, :, idx_e], econ_mask[:, :, idx_e])
     metrics["kda_10m_p50_mae"] = _masked_sum_count(econ_p50_abs[:, :, 3:6], econ_mask[:, :, 3:6])
 
-    item_mask = batch["item_target_ids"] != PAD_ITEM_ID
+    item_targets_eval = batch["item_target_ids"].long()
+    item_mask = item_targets_eval != PAD_ITEM_ID
     item_pred = outputs["item_logits"].argmax(dim=-1)
-    metrics["item_acc"] = _masked_sum_count(item_pred == batch["item_target_ids"], item_mask)
+    metrics["item_acc"] = _masked_sum_count(item_pred == item_targets_eval, item_mask)
 
-    time_mask = batch["item_time_mask"] > 0
+    time_mask = batch["item_time_mask"].bool()
     pred_item_minutes_eval = torch.gather(
         outputs["item_minutes"].float(),
         dim=-1,
-        index=batch["item_target_ids"].clamp(min=0).unsqueeze(-1),
+        index=item_targets_eval.clamp(min=0).unsqueeze(-1),
     ).squeeze(-1)
     time_abs = torch.abs(pred_item_minutes_eval - batch["item_target_minutes"].float())
     metrics["item_min_mae"] = _masked_sum_count(time_abs, time_mask)
