@@ -545,39 +545,39 @@ _LEAD_COLS: tuple[str, str] = ("radiant_gold_lead_10m", "radiant_xp_lead_10m")
 
 
 def _allocate_dataset_tensors(n: int, max_item_len: int) -> dict[str, torch.Tensor]:
-    """Allocate contiguous compact PyTorch tensors (int16 discrete indices, float32 targets) for n matches."""
+    """Allocate contiguous compact PyTorch tensors (int8/int16 indices, bool masks, float32 targets)."""
     T = int(max_item_len)
     return {
         "hero_idx": torch.zeros((n, 10), dtype=torch.int16),
-        "is_radiant": torch.zeros((n, 10), dtype=torch.int16),
-        "pos_idx": torch.zeros((n, 10), dtype=torch.int16),
+        "is_radiant": torch.zeros((n, 10), dtype=torch.int8),
+        "pos_idx": torch.zeros((n, 10), dtype=torch.int8),
         "radiant_win": torch.zeros((n,), dtype=torch.float32),
         "duration_min": torch.zeros((n,), dtype=torch.float32),
-        "lane_targets": torch.full((n, 3), IGNORE_INDEX, dtype=torch.int16),
-        "lane5_targets": torch.full((n, 3), IGNORE_INDEX, dtype=torch.int16),
+        "lane_targets": torch.full((n, 3), IGNORE_INDEX, dtype=torch.int8),
+        "lane5_targets": torch.full((n, 3), IGNORE_INDEX, dtype=torch.int8),
         "lead10_targets": torch.zeros((n, 2), dtype=torch.float32),
-        "lead10_mask": torch.zeros((n, 2), dtype=torch.float32),
+        "lead10_mask": torch.zeros((n, 2), dtype=torch.bool),
         "combat_rates": torch.zeros((n, 10, 4), dtype=torch.float32),
-        "combat_rate_mask": torch.zeros((n, 10, 4), dtype=torch.float32),
+        "combat_rate_mask": torch.zeros((n, 10, 4), dtype=torch.bool),
         "combat_shares": torch.full((n, 2, 5, 4), 0.2, dtype=torch.float32),
-        "combat_share_mask": torch.zeros((n, 2, 4), dtype=torch.float32),
+        "combat_share_mask": torch.zeros((n, 2, 4), dtype=torch.bool),
         "econ_kda_targets": torch.zeros((n, 10, 6), dtype=torch.float32),
-        "econ_kda_mask": torch.zeros((n, 10, 6), dtype=torch.float32),
+        "econ_kda_mask": torch.zeros((n, 10, 6), dtype=torch.bool),
         "item_input_ids": torch.full((n, 10, T), PAD_ITEM_ID, dtype=torch.int16),
         "item_target_ids": torch.full((n, 10, T), PAD_ITEM_ID, dtype=torch.int16),
         "item_target_minutes": torch.zeros((n, 10, T), dtype=torch.float32),
-        "item_time_mask": torch.zeros((n, 10, T), dtype=torch.float32),
-        "skill_targets": torch.full((n, 10, 18), IGNORE_INDEX, dtype=torch.int16),
-        "talent_targets": torch.full((n, 10, 4), IGNORE_INDEX, dtype=torch.int16),
+        "item_time_mask": torch.zeros((n, 10, T), dtype=torch.bool),
+        "skill_targets": torch.full((n, 10, 18), IGNORE_INDEX, dtype=torch.int8),
+        "talent_targets": torch.full((n, 10, 4), IGNORE_INDEX, dtype=torch.int8),
         # Strictly metadata / optional loss weight — never fed to the neural network
         "sample_weight": torch.ones((n,), dtype=torch.float32),
         "is_pro_meta": torch.zeros((n,), dtype=torch.bool),
     }
 
 
-def _cast_int16_to_long(batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Promote compact int16 storage tensors back to int64 on per-sample / mini-batch yield."""
-    return {k: (v.long() if v.dtype == torch.int16 else v) for k, v in batch.items()}
+def _cast_compact_to_long(batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Promote compact int8/int16 storage tensors back to int64 on per-sample / mini-batch yield."""
+    return {k: (v.long() if v.dtype in (torch.int8, torch.int16) else v) for k, v in batch.items()}
 
 
 def _tensors_to_numpy_views(tensors: dict[str, torch.Tensor]) -> dict[str, np.ndarray]:
@@ -679,7 +679,7 @@ def _encode_match_row_into_arrays(
                     minute = 180.0
                 item_target_ids[idx, p_i, step] = item_tok
                 item_target_minutes[idx, p_i, step] = minute
-                item_time_mask[idx, p_i, step] = 1.0
+                item_time_mask[idx, p_i, step] = True
                 step += 1
                 if step < T:
                     item_input_ids[idx, p_i, step] = item_tok
@@ -760,8 +760,17 @@ def _encode_match_row_into_arrays(
                     skill_idx += 1
                 else:
                     target_lvl = lvl
-                if 1 <= target_lvl <= 18 and hero_skill_mask[target_lvl - 1][skill_target_slot]:
-                    skill_vals[target_lvl - 1] = skill_target_slot
+                if 1 <= target_lvl <= 18:
+                    if skill_vals[target_lvl - 1] == IGNORE_INDEX:
+                        if hero_skill_mask[target_lvl - 1][skill_target_slot]:
+                            skill_vals[target_lvl - 1] = skill_target_slot
+                    elif (
+                        target_lvl >= 2
+                        and skill_vals[target_lvl - 2] == IGNORE_INDEX
+                        and hero_skill_mask[target_lvl - 2][skill_target_slot]
+                    ):
+                        # Held skill point spent right after an ultimate level jump (e.g. 11 -> 12).
+                        skill_vals[target_lvl - 2] = skill_target_slot
 
         talent_targets[idx, p_i] = talent_vals
         skill_targets[idx, p_i] = skill_vals
@@ -805,7 +814,7 @@ def _encode_match_row_into_arrays(
         raw_lead = row.get(col)
         if raw_lead is not None:
             lead10_targets[idx, lead_idx] = float(raw_lead)
-            lead10_mask[idx, lead_idx] = 1.0
+            lead10_mask[idx, lead_idx] = True
 
     # Combat DPM/HPM rates & Radiant/Dire team shares
     combat_rates = arrays["combat_rates"]
@@ -841,7 +850,7 @@ def _encode_match_row_into_arrays(
                     dire_ok = False
                 continue
             combat_rates[idx, p_i, stat_idx] = fv / dur_min
-            combat_rate_mask[idx, p_i, stat_idx] = 1.0
+            combat_rate_mask[idx, p_i, stat_idx] = True
             if p_i < 5:
                 rad_vals[p_i] = fv
             else:
@@ -854,14 +863,14 @@ def _encode_match_row_into_arrays(
                 inv_sum = 1.0 / r_sum
                 for slot_i in range(5):
                     combat_shares[idx, 0, slot_i, stat_idx] = rad_vals[slot_i] * inv_sum
-                combat_share_mask[idx, 0, stat_idx] = 1.0
+                combat_share_mask[idx, 0, stat_idx] = True
         if dire_ok:
             d_sum = dire_vals[0] + dire_vals[1] + dire_vals[2] + dire_vals[3] + dire_vals[4]
             if (d_sum >= HEAL_SHARE_MIN_TEAM_SUM) if is_heal else (d_sum > 0.0):
                 inv_sum = 1.0 / d_sum
                 for slot_i in range(5):
                     combat_shares[idx, 1, slot_i, stat_idx] = dire_vals[slot_i] * inv_sum
-                combat_share_mask[idx, 1, stat_idx] = 1.0
+                combat_share_mask[idx, 1, stat_idx] = True
 
     # Econ/KDA rates: [GPM, XPM, CS/min, Kills/10m, Deaths/10m, Assists/10m]
     econ_kda_targets = arrays["econ_kda_targets"]
@@ -884,7 +893,7 @@ def _encode_match_row_into_arrays(
             fv = float(raw_v)
             if fv != missing and fv >= 0.0:
                 econ_kda_targets[idx, p_i, feat_idx] = fv * inv_div
-                econ_kda_mask[idx, p_i, feat_idx] = 1.0
+                econ_kda_mask[idx, p_i, feat_idx] = True
 
     is_pro_flag = bool(row.get("is_pro", False))
     arrays["sample_weight"][idx] = pro_sample_weight if is_pro_flag else 1.0
@@ -1009,7 +1018,7 @@ class DotaDraftDataset(Dataset[dict[str, torch.Tensor]]):
         return self._num_samples
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
-        return _cast_int16_to_long({k: tensor[idx] for k, tensor in self._tensors.items()})
+        return _cast_compact_to_long({k: tensor[idx] for k, tensor in self._tensors.items()})
 
     def get_batch(
         self,
@@ -1019,8 +1028,10 @@ class DotaDraftDataset(Dataset[dict[str, torch.Tensor]]):
     ) -> dict[str, torch.Tensor]:
         """Gather a mini-batch directly from pre-allocated tensors (optionally pruned to keys)."""
         if keys is None:
-            return _cast_int16_to_long({k: tensor[indices] for k, tensor in self._tensors.items()})
-        return _cast_int16_to_long(
+            return _cast_compact_to_long(
+                {k: tensor[indices] for k, tensor in self._tensors.items()}
+            )
+        return _cast_compact_to_long(
             {k: self._tensors[k][indices] for k in keys if k in self._tensors}
         )
 
@@ -1049,8 +1060,9 @@ class TensorBatchLoader:
         self.batch_size = int(batch_size)
         self.shuffle = bool(shuffle)
         self.drop_last = bool(drop_last)
+        self._seed = int(seed)
         self._rng = torch.Generator()
-        self._rng.manual_seed(int(seed))
+        self._rng.manual_seed(self._seed)
         self._keys: tuple[str, ...] = (
             tuple(k for k in keys if k in dataset._tensors)
             if keys is not None
@@ -1073,6 +1085,10 @@ class TensorBatchLoader:
                 self._device = torch.device("cpu")
         else:
             self._device = torch.device("cpu")
+
+    def set_epoch(self, epoch: int) -> None:
+        """Seed shuffling deterministically for a given epoch (resume-safe)."""
+        self._rng.manual_seed(self._seed + int(epoch))
 
     def release(self) -> None:
         """Drop any cached GPU tensor references cleanly."""
@@ -1099,11 +1115,11 @@ class TensorBatchLoader:
                 perm = perm.to(self._device)
             for start in range(0, limit, bs):
                 idx = perm[start : min(start + bs, limit)]
-                yield _cast_int16_to_long({k: t[idx] for k, t in src.items()})
+                yield _cast_compact_to_long({k: t[idx] for k, t in src.items()})
         else:
             for start in range(0, limit, bs):
                 sl = slice(start, min(start + bs, limit))
-                yield _cast_int16_to_long({k: t[sl] for k, t in src.items()})
+                yield _cast_compact_to_long({k: t[sl] for k, t in src.items()})
 
 
 @dataclass
@@ -1209,38 +1225,51 @@ def build_streaming_datasets(
         va_assign = val_by_shard.get(shard_idx) or []
         if not tr_assign and not va_assign:
             continue
-        tbl = pq.read_table(path, columns=shard_schema_cols[shard_idx])
-        shard_rows = tbl.to_pylist()
-        del tbl
-
-        if sample_target is not None and sample_target[0] == shard_idx:
-            sample_match = dict(shard_rows[sample_target[1]])
-
-        for ridx, dst_idx in tr_assign:
-            _encode_match_row_into_arrays(
-                train_arrays,
-                dst_idx,
-                shard_rows[ridx],
-                vocab_index,
-                max_item_len=max_item_len,
-                pro_sample_weight=pro_sample_weight,
-                skill_mask_py=skill_mask_py,
-                zero_tier_lookup=zero_talent_tiers,
-            )
-        if val_arrays is not None:
-            for ridx, dst_idx in va_assign:
-                _encode_match_row_into_arrays(
-                    val_arrays,
-                    dst_idx,
-                    shard_rows[ridx],
-                    vocab_index,
-                    max_item_len=max_item_len,
-                    pro_sample_weight=1.0,
-                    skill_mask_py=skill_mask_py,
-                    zero_tier_lookup=zero_talent_tiers,
-                )
-        del shard_rows
-        gc.collect()
+        tr_map = dict(tr_assign)
+        va_map = dict(va_assign)
+        sample_ridx = (
+            sample_target[1]
+            if (sample_target is not None and sample_target[0] == shard_idx)
+            else None
+        )
+        pf = pq.ParquetFile(path)
+        row_offset = 0
+        for rec_batch in pf.iter_batches(batch_size=1024, columns=shard_schema_cols[shard_idx]):
+            batch_rows = rec_batch.to_pylist()
+            for local_i, row in enumerate(batch_rows):
+                ridx = row_offset + local_i
+                if sample_ridx is not None and ridx == sample_ridx:
+                    sample_match = dict(row)
+                dst_tr = tr_map.get(ridx)
+                if dst_tr is not None:
+                    _encode_match_row_into_arrays(
+                        train_arrays,
+                        dst_tr,
+                        row,
+                        vocab_index,
+                        max_item_len=max_item_len,
+                        pro_sample_weight=pro_sample_weight,
+                        skill_mask_py=skill_mask_py,
+                        zero_tier_lookup=zero_talent_tiers,
+                    )
+                elif val_arrays is not None:
+                    dst_va = va_map.get(ridx)
+                    if dst_va is not None:
+                        _encode_match_row_into_arrays(
+                            val_arrays,
+                            dst_va,
+                            row,
+                            vocab_index,
+                            max_item_len=max_item_len,
+                            pro_sample_weight=1.0,
+                            skill_mask_py=skill_mask_py,
+                            zero_tier_lookup=zero_talent_tiers,
+                        )
+            row_offset += len(batch_rows)
+            del batch_rows, rec_batch
+        if (shard_idx + 1) % 10 == 0:
+            gc.collect()
+    gc.collect()
 
     if n_train > 0 and 0.0 < float(recency_min_weight) < 1.0:
         rec_w = compute_recency_weights(

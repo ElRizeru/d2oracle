@@ -17,9 +17,10 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from training.calibration import fit_win_temperature, tune_eos_stop_prob_by_pos
-from training.checkpointing import (
-    _CHECKPOINT_COMPAT_KEYS as _CHECKPOINT_COMPAT_KEYS,
+from training.calibration import (
+    fit_lane_temperature,
+    fit_win_temperature,
+    tune_eos_stop_prob_by_pos,
 )
 from training.checkpointing import (
     _build_adamw_cosine,
@@ -30,6 +31,7 @@ from training.checkpointing import (
     build_model_spec,
     resolve_adaptive_training_schedule,
     save_checkpoint,
+    split_weight_decay_params,
 )
 from training.config import TrainingConfig
 from training.dataset import (
@@ -84,18 +86,18 @@ def _binary_roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float | None:
     if n_pos == 0 or n_neg == 0:
         return None
     order = np.argsort(y_score, kind="mergesort")
-    ranks = np.empty_like(order, dtype=np.float64)
     sorted_scores = y_score[order]
     n = int(sorted_scores.size)
-    i = 0
-    while i < n:
-        j = i + 1
-        while j < n and sorted_scores[j] == sorted_scores[i]:
-            j += 1
-        avg_rank = 0.5 * (i + 1 + j)
-        ranks[order[i:j]] = avg_rank
-        i = j
-    sum_ranks_pos = float(ranks[pos].sum())
+    change = np.flatnonzero(sorted_scores[1:] != sorted_scores[:-1]) + 1
+    bounds = np.empty(change.size + 2, dtype=np.int64)
+    bounds[0] = 0
+    bounds[1:-1] = change
+    bounds[-1] = n
+    starts = bounds[:-1]
+    ends = bounds[1:]
+    avg_ranks = 0.5 * (starts + 1 + ends)
+    sorted_ranks = np.repeat(avg_ranks, ends - starts)
+    sum_ranks_pos = float(sorted_ranks[pos[order]].sum())
     return float((sum_ranks_pos - n_pos * (n_pos + 1) * 0.5) / (n_pos * n_neg))
 
 
@@ -156,6 +158,36 @@ def compute_stage2_val_score(metrics: dict[str, float]) -> float:
         + 0.45 * metrics.get("loss_skill", 0.0)
         + 0.35 * metrics.get("loss_talent", 0.0)
     )
+
+
+class _ParamEMA:
+    """Exponential moving average shadow copy for Phase-2 trainable parameters."""
+
+    def __init__(self, params: list[torch.nn.Parameter], decay: float) -> None:
+        self.decay = float(decay)
+        self.params = params
+        self.shadow = [p.detach().clone().float() for p in params]
+        self.num_updates = 0
+
+    @torch.no_grad()
+    def update(self) -> None:
+        self.num_updates += 1
+        eff_decay = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
+        one_minus = 1.0 - eff_decay
+        for s, p in zip(self.shadow, self.params, strict=True):
+            s.mul_(eff_decay).add_(p.detach().float(), alpha=one_minus)
+
+    @torch.no_grad()
+    def swap_in(self) -> list[torch.Tensor]:
+        backup = [p.detach().clone() for p in self.params]
+        for p, s in zip(self.params, self.shadow, strict=True):
+            p.copy_(s.to(dtype=p.dtype, device=p.device))
+        return backup
+
+    @torch.no_grad()
+    def restore(self, backup: list[torch.Tensor]) -> None:
+        for p, b in zip(self.params, backup, strict=True):
+            p.copy_(b)
 
 
 def _optimizer_step(
@@ -219,8 +251,8 @@ def mirror_batch_radiant_dire(
         flip_mask = torch.rand((bsz,), device=device) < 0.5
     else:
         flip_mask = flip_mask.to(device=device, dtype=torch.bool)
-    if not bool(flip_mask.any().item()):
-        return batch
+        if not bool(flip_mask.any().item()):
+            return batch
 
     out = dict(batch)
     f1 = flip_mask  # [B]
@@ -283,6 +315,7 @@ def _run_epoch(
     optimizer: torch.optim.Optimizer | None = None,
     scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
     scaler: torch.amp.GradScaler | None = None,
+    ema: _ParamEMA | None = None,
 ) -> dict[str, float]:
     is_train = optimizer is not None
     model.train(is_train)
@@ -291,10 +324,11 @@ def _run_epoch(
 
     loss_sums: dict[str, torch.Tensor] = {}
     metric_totals: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    compute_win_auc = not (is_train and stage_mode == "stage2" and model.encoder._stage1_frozen)
     win_probs_all: list[torch.Tensor] = []
     win_targets_all: list[torch.Tensor] = []
     pro_flags_all: list[torch.Tensor] = []
-    steps = 0
+    total_samples = 0
 
     for raw_batch in loader:
         batch = {
@@ -329,7 +363,7 @@ def _run_epoch(
                         duration_mix=duration_mix if is_train else 0.0,
                     )
                 loss, scalars = compute_multitask_loss_tensors(
-                    outputs, batch, cfg, stage_mode=stage_mode
+                    outputs, batch, cfg, stage_mode=stage_mode, is_train=is_train
                 )
                 if is_train and stage_mode in ("stage1", "all") and cfg.fm_l2_weight > 0.0:
                     loss = loss + float(cfg.fm_l2_weight) * model.encoder.fm_l2(
@@ -339,7 +373,7 @@ def _run_epoch(
                     )
 
             if is_train:
-                _optimizer_step(
+                stepped = _optimizer_step(
                     trainable_params,
                     loss,
                     optimizer,
@@ -348,15 +382,20 @@ def _run_epoch(
                     cfg.grad_clip,
                     use_scaler=amp_enabled,
                 )
+                if stepped and ema is not None:
+                    ema.update()
 
-        steps += 1
+        bsz = int(batch["hero_idx"].shape[0])
+        total_samples += bsz
         for k, v in scalars.items():
-            loss_sums[k] = loss_sums[k] + v if k in loss_sums else v
+            weighted = v * bsz
+            loss_sums[k] = loss_sums[k] + weighted if k in loss_sums else weighted
 
-        win_probs_all.append(outputs["win_prob"].squeeze(-1).detach())
-        win_targets_all.append(batch["radiant_win"].detach())
-        if "is_pro_meta" in batch:
-            pro_flags_all.append(batch["is_pro_meta"].detach().bool())
+        if compute_win_auc:
+            win_probs_all.append(outputs["win_prob"].squeeze(-1).detach())
+            win_targets_all.append(batch["radiant_win"].detach())
+            if "is_pro_meta" in batch:
+                pro_flags_all.append(batch["is_pro_meta"].detach().bool())
 
         batch_metrics = compute_batch_metric_tensors(outputs, batch)
         for k, (num_t, den_t) in batch_metrics.items():
@@ -369,7 +408,7 @@ def _run_epoch(
     if loss_sums:
         l_keys = list(loss_sums.keys())
         l_vals = torch.stack([loss_sums[k] for k in l_keys]).cpu().tolist()
-        summary = {k: float(v) / max(1, steps) for k, v in zip(l_keys, l_vals, strict=True)}
+        summary = {k: float(v) / max(1, total_samples) for k, v in zip(l_keys, l_vals, strict=True)}
     else:
         summary = {}
     summary.update(_aggregate_metric_tensors(metric_totals))
@@ -532,13 +571,14 @@ def train_from_datasets(
     history: list[dict[str, Any]] = []
     start_epoch = 1
     resume_phase: int | None = None
+    phase1_done = False
     ckpt: dict[str, Any] | None = None
     train_start = time.monotonic()
 
     has_val = val_ds is not None and len(val_ds) > 0
 
     if cfg.resume and last_path.exists():
-        ckpt = _load_resume_checkpoint(last_path, model, spec, cfg)
+        ckpt = _load_resume_checkpoint(last_path, model, spec)
         if cfg.auto_schedule:
             saved_sched = ckpt.get("schedule_config")
             if isinstance(saved_sched, dict):
@@ -575,10 +615,14 @@ def train_from_datasets(
         best_score = float(ckpt.get("best_val_score", best_score))
         best_loss = float(ckpt.get("best_val_loss", best_loss))
         best_stage1_score = float(ckpt.get("best_stage1_score", best_stage1_score))
+        raw_best_epoch = ckpt.get("best_epoch")
+        if raw_best_epoch is not None:
+            best_epoch = int(raw_best_epoch)
         history = list(ckpt.get("history") or [])
         start_epoch = int(ckpt.get("epoch", 0)) + 1
         raw_phase = ckpt.get("phase")
         resume_phase = int(raw_phase) if raw_phase is not None else None
+        phase1_done = bool(ckpt.get("phase1_done", resume_phase == 2))
         logger.info("Resumed training from %s at epoch %d/%d", last_path, start_epoch, cfg.epochs)
 
     s1_epochs = _resolve_stage1_epochs(cfg)
@@ -644,6 +688,8 @@ def train_from_datasets(
 
             for epoch in range(start_epoch, cfg.epochs + 1):
                 t_ep = time.monotonic()
+                if isinstance(train_loader, TensorBatchLoader):
+                    train_loader.set_epoch(epoch)
                 mix_p = _scheduled_scenario_mix(cfg, epoch)
                 train_stats = _run_epoch(
                     model,
@@ -711,6 +757,7 @@ def train_from_datasets(
                     scaler=scaler if amp_cuda else None,
                     best_val_score=best_score,
                     best_val_loss=best_loss,
+                    best_epoch=best_epoch,
                     phase=0,
                     history=history,
                     schedule_config=schedule_cfg,
@@ -725,8 +772,12 @@ def train_from_datasets(
                 val_loader.release()
     else:
         # ---- Two-phase training: Phase 1 (Stage-1) -> Calibrate & Freeze -> Phase 2 (Stage-2) ----
-        phase1_last_epoch = s1_epochs
-        if start_epoch <= s1_epochs and resume_phase != 2:
+        phase1_last_epoch = (
+            int(ckpt.get("epoch", s1_epochs)) if (ckpt is not None and phase1_done) else s1_epochs
+        )
+        ran_phase1 = False
+        if not phase1_done and start_epoch <= s1_epochs and resume_phase != 2:
+            ran_phase1 = True
             s1_train_loader = _build_batch_loader(
                 train_ds,
                 batch_size=cfg.batch_size,
@@ -776,10 +827,16 @@ def train_from_datasets(
                     if "scaler_state_dict" in ckpt and amp_cuda:
                         scaler1.load_state_dict(ckpt["scaler_state_dict"])
 
-                no_improve = 0
+                no_improve = (
+                    int(ckpt.get("no_improve", 0))
+                    if (ckpt is not None and resume_phase == 1)
+                    else 0
+                )
                 min_s1_epochs = min(s1_epochs, max(3, int(cfg.stage1_patience)))
                 for epoch in range(start_epoch, s1_epochs + 1):
                     t_ep = time.monotonic()
+                    if isinstance(s1_train_loader, TensorBatchLoader):
+                        s1_train_loader.set_epoch(epoch)
                     train_stats = _run_epoch(
                         model,
                         s1_train_loader,
@@ -835,6 +892,16 @@ def train_from_datasets(
                     else:
                         no_improve += 1
 
+                    hit_s1_early_stop = (
+                        cfg.stage1_patience > 0
+                        and epoch >= min_s1_epochs
+                        and epoch < s1_epochs
+                        and no_improve >= cfg.stage1_patience
+                    )
+                    phase1_completed = hit_s1_early_stop or (epoch == s1_epochs)
+                    if phase1_completed:
+                        phase1_done = True
+
                     save_checkpoint(
                         last_path,
                         model,
@@ -847,7 +914,10 @@ def train_from_datasets(
                         best_val_score=best_score,
                         best_val_loss=best_loss,
                         best_stage1_score=best_stage1_score,
+                        best_epoch=best_epoch,
                         phase=1,
+                        phase1_done=phase1_completed,
+                        no_improve=no_improve,
                         history=history,
                         schedule_config=schedule_cfg,
                     )
@@ -856,12 +926,7 @@ def train_from_datasets(
                     )
                     phase1_last_epoch = epoch
 
-                    if (
-                        cfg.stage1_patience > 0
-                        and epoch >= min_s1_epochs
-                        and epoch < s1_epochs
-                        and no_improve >= cfg.stage1_patience
-                    ):
+                    if hit_s1_early_stop:
                         logger.info(
                             "Phase 1 early stopping at epoch %d (best=%s, s1_score=%.4f)",
                             epoch,
@@ -880,9 +945,12 @@ def train_from_datasets(
         if resume_phase == 2 and ckpt is not None:
             s2_start = start_epoch
             s2_origin_epoch = int(ckpt.get("stage2_start_epoch") or (s1_epochs + 1))
-        elif start_epoch <= s1_epochs:
+        elif ran_phase1:
             s2_start = phase1_last_epoch + 1
             s2_origin_epoch = s2_start
+        elif phase1_done:
+            s2_start = start_epoch
+            s2_origin_epoch = start_epoch
         else:
             s2_start = start_epoch
             s2_origin_epoch = s1_epochs + 1
@@ -900,7 +968,11 @@ def train_from_datasets(
                     s1_ckpt.get("epoch"),
                     float(s1_ckpt.get("best_stage1_score", best_stage1_score)),
                 )
-                if cfg.fit_win_temperature and has_val and val_ds is not None:
+                if (
+                    (cfg.fit_win_temperature or cfg.fit_lane_temperature)
+                    and has_val
+                    and val_ds is not None
+                ):
                     cal_loader = _build_batch_loader(
                         val_ds,
                         batch_size=cfg.batch_size,
@@ -912,7 +984,10 @@ def train_from_datasets(
                         device=device,
                     )
                     try:
-                        fit_win_temperature(model, cal_loader, device)
+                        if cfg.fit_win_temperature:
+                            fit_win_temperature(model, cal_loader, device)
+                        if cfg.fit_lane_temperature:
+                            fit_lane_temperature(model, cal_loader, device)
                         save_checkpoint(
                             best_stage1_path,
                             model,
@@ -928,6 +1003,10 @@ def train_from_datasets(
 
             model.set_stage1_frozen(True)
             s2_params = [p for p in model.parameters() if p.requires_grad]
+            s2_lr = float(cfg.stage2_lr if cfg.stage2_lr is not None else cfg.lr)
+            s2_groups = split_weight_decay_params(
+                s2_params, lr=s2_lr, weight_decay=cfg.weight_decay
+            )
             s2_total_epochs = max(1, cfg.epochs - s2_origin_epoch + 1)
 
             s2_train_loader = _build_batch_loader(
@@ -954,8 +1033,8 @@ def train_from_datasets(
             )
             try:
                 opt2, sched2, scaler2 = _build_adamw_cosine(
-                    s2_params,
-                    lr=float(cfg.stage2_lr if cfg.stage2_lr is not None else cfg.lr),
+                    s2_groups,
+                    lr=s2_lr,
                     weight_decay=cfg.weight_decay,
                     total_steps=max(1, s2_total_epochs * steps_per_epoch),
                     warmup_ratio=cfg.warmup_ratio,
@@ -969,10 +1048,21 @@ def train_from_datasets(
                     if "scaler_state_dict" in ckpt and amp_cuda:
                         scaler2.load_state_dict(ckpt["scaler_state_dict"])
 
-                no_improve_s2 = 0
+                no_improve_s2 = (
+                    int(ckpt.get("no_improve_s2", 0))
+                    if (ckpt is not None and resume_phase == 2)
+                    else 0
+                )
+                ema = (
+                    _ParamEMA(s2_params, cfg.stage2_ema_decay)
+                    if cfg.stage2_ema_decay > 0.0
+                    else None
+                )
                 min_s2_epochs = min(s2_total_epochs, max(4, s2_total_epochs // 2))
                 for epoch in range(s2_start, cfg.epochs + 1):
                     t_ep = time.monotonic()
+                    if isinstance(s2_train_loader, TensorBatchLoader):
+                        s2_train_loader.set_epoch(epoch)
                     phase2_ep = epoch - s2_origin_epoch + 1
                     mix_p = _scheduled_scenario_mix(
                         cfg, phase2_ep, total_phase_epochs=s2_total_epochs
@@ -988,8 +1078,9 @@ def train_from_datasets(
                         optimizer=opt2,
                         scheduler=sched2,
                         scaler=scaler2,
+                        ema=ema,
                     )
-                    val_stats = (
+                    raw_val_stats = (
                         _run_epoch(
                             model,
                             s2_val_loader,
@@ -1002,8 +1093,69 @@ def train_from_datasets(
                         if s2_val_loader is not None
                         else dict(train_stats)
                     )
-                    val_score = compute_stage2_val_score(val_stats)
+                    raw_val_score = compute_stage2_val_score(raw_val_stats)
+                    val_stats = raw_val_stats
+                    val_score = raw_val_score
+                    used_ema = False
+
+                    if ema is not None and s2_val_loader is not None and ema.num_updates > 0:
+                        backup = ema.swap_in()
+                        try:
+                            ema_val_stats = _run_epoch(
+                                model,
+                                s2_val_loader,
+                                cfg,
+                                device,
+                                stage_mode="stage2",
+                                scenario_mix=0.0,
+                                duration_mix=0.0,
+                            )
+                            ema_val_score = compute_stage2_val_score(ema_val_stats)
+                            if ema_val_score < raw_val_score:
+                                val_stats = ema_val_stats
+                                val_score = ema_val_score
+                                val_stats["val_selection_score"] = val_score
+                                used_ema = True
+                                if val_score <= best_score:
+                                    best_score = val_score
+                                    best_loss = val_stats["loss_total"]
+                                    best_epoch = epoch
+                                    best_val_metrics = dict(val_stats)
+                                    no_improve_s2 = 0
+                                    save_checkpoint(
+                                        best_path,
+                                        model,
+                                        spec,
+                                        epoch,
+                                        val_stats,
+                                        best_stage1_score=best_stage1_score,
+                                        phase=2,
+                                    )
+                                else:
+                                    no_improve_s2 += 1
+                        finally:
+                            ema.restore(backup)
+
                     val_stats["val_selection_score"] = val_score
+                    if not used_ema:
+                        if val_score <= best_score:
+                            best_score = val_score
+                            best_loss = val_stats["loss_total"]
+                            best_epoch = epoch
+                            best_val_metrics = dict(val_stats)
+                            no_improve_s2 = 0
+                            save_checkpoint(
+                                best_path,
+                                model,
+                                spec,
+                                epoch,
+                                val_stats,
+                                best_stage1_score=best_stage1_score,
+                                phase=2,
+                            )
+                        else:
+                            no_improve_s2 += 1
+
                     ep_sec = time.monotonic() - t_ep
                     history.append(
                         {
@@ -1018,30 +1170,13 @@ def train_from_datasets(
                     _log_epoch_summary(
                         epoch,
                         cfg.epochs,
-                        phase_label="Phase 2",
+                        phase_label="Phase 2/EMA" if used_ema else "Phase 2",
                         mix_p=mix_p,
                         train_stats=train_stats,
                         val_stats=val_stats,
                         val_score=val_score,
                         elapsed_sec=ep_sec,
                     )
-                    if val_score <= best_score:
-                        best_score = val_score
-                        best_loss = val_stats["loss_total"]
-                        best_epoch = epoch
-                        best_val_metrics = dict(val_stats)
-                        no_improve_s2 = 0
-                        save_checkpoint(
-                            best_path,
-                            model,
-                            spec,
-                            epoch,
-                            val_stats,
-                            best_stage1_score=best_stage1_score,
-                            phase=2,
-                        )
-                    else:
-                        no_improve_s2 += 1
 
                     save_checkpoint(
                         last_path,
@@ -1055,7 +1190,10 @@ def train_from_datasets(
                         best_val_score=best_score,
                         best_val_loss=best_loss,
                         best_stage1_score=best_stage1_score,
+                        best_epoch=best_epoch,
                         phase=2,
+                        phase1_done=True,
+                        no_improve_s2=no_improve_s2,
                         stage2_start_epoch=s2_origin_epoch,
                         history=history,
                         schedule_config=schedule_cfg,
@@ -1090,11 +1228,23 @@ def train_from_datasets(
         save_checkpoint(best_path, model, spec, best_epoch, best_val_metrics)
 
     b_ckpt: dict[str, Any] | None = None
+    need_single_phase_temp_cal = (
+        s1_epochs == 0
+        and (cfg.fit_win_temperature or cfg.fit_lane_temperature)
+        and has_val
+        and val_ds is not None
+    )
     need_eos_tune = cfg.tune_eos_by_pos and has_val and val_ds is not None
-    if best_path.exists() and (best_epoch is None or need_eos_tune):
+    if best_path.exists() and (
+        best_epoch is None
+        or best_val_metrics is None
+        or need_single_phase_temp_cal
+        or need_eos_tune
+    ):
         b_ckpt = torch.load(best_path, map_location="cpu", weights_only=True)
         if best_epoch is None:
             best_epoch = int(b_ckpt.get("epoch", 0)) or None
+        if best_val_metrics is None:
             best_val_metrics = dict(b_ckpt.get("metrics") or {}) or None
 
     if best_stage1_path.exists() and best_stage1_epoch is None:
@@ -1102,23 +1252,50 @@ def train_from_datasets(
         best_stage1_epoch = int(s1_ckpt.get("epoch", 0)) or None
         best_stage1_metrics = dict(s1_ckpt.get("metrics") or {}) or None
 
-    if cfg.tune_eos_by_pos and has_val and val_ds is not None and b_ckpt is not None:
+    if b_ckpt is not None and (need_single_phase_temp_cal or need_eos_tune):
         model.load_state_dict(b_ckpt["model_state_dict"], strict=True)
-        tuned_by_pos, tuned_scalar = tune_eos_stop_prob_by_pos(
-            model,
-            val_ds,
-            device,
-            max_item_len=spec.max_item_len,
-            eos_penalty=spec.eos_logit_penalty,
-            fallback_prob=spec.eos_stop_prob,
-        )
-        spec.eos_stop_prob_by_pos = tuned_by_pos
-        spec.eos_stop_prob = tuned_scalar
-        b_ckpt["spec"] = spec.to_dict()
-        torch.save(b_ckpt, best_path)
-        (cfg.checkpoint_dir / "model_config.json").write_text(
-            json.dumps(spec.to_dict(), indent=2), encoding="utf-8"
-        )
+        b_ckpt_dirty = False
+        if need_single_phase_temp_cal and val_ds is not None:
+            cal_loader = _build_batch_loader(
+                val_ds,
+                batch_size=cfg.batch_size,
+                shuffle=False,
+                num_workers=cfg.num_workers,
+                seed=cfg.seed,
+                pin_memory=device.type == "cuda",
+                keys=STAGE1_BATCH_KEYS,
+                device=device,
+            )
+            try:
+                if cfg.fit_win_temperature:
+                    fit_win_temperature(model, cal_loader, device)
+                if cfg.fit_lane_temperature:
+                    fit_lane_temperature(model, cal_loader, device)
+            finally:
+                if isinstance(cal_loader, TensorBatchLoader):
+                    cal_loader.release()
+            b_ckpt["model_state_dict"] = {
+                k: v.detach().cpu() for k, v in model.state_dict().items()
+            }
+            b_ckpt_dirty = True
+        if need_eos_tune and val_ds is not None:
+            tuned_by_pos, tuned_scalar = tune_eos_stop_prob_by_pos(
+                model,
+                val_ds,
+                device,
+                max_item_len=spec.max_item_len,
+                eos_penalty=spec.eos_logit_penalty,
+                fallback_prob=spec.eos_stop_prob,
+            )
+            spec.eos_stop_prob_by_pos = tuned_by_pos
+            spec.eos_stop_prob = tuned_scalar
+            b_ckpt["spec"] = spec.to_dict()
+            (cfg.checkpoint_dir / "model_config.json").write_text(
+                json.dumps(spec.to_dict(), indent=2), encoding="utf-8"
+            )
+            b_ckpt_dirty = True
+        if b_ckpt_dirty:
+            torch.save(b_ckpt, best_path)
 
     result: dict[str, Any] = {
         "best_checkpoint": best_path,

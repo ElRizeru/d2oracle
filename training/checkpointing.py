@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ def build_model_spec(vidx: VocabIndex, cfg: TrainingConfig) -> ModelSpec:
         dim_feedforward=cfg.dim_feedforward,
         dropout=cfg.dropout,
         stage1_pair_dim=cfg.stage1_pair_dim,
+        stage1_lane_pair_dim=cfg.stage1_lane_pair_dim,
         stage1_pair_dropout=cfg.stage1_pair_dropout,
         stage1_win_trunk_scale=cfg.stage1_win_trunk_scale,
         use_stage2_block=cfg.use_stage2_block,
@@ -55,7 +57,11 @@ def save_checkpoint(
     best_val_score: float | None = None,
     best_val_loss: float | None = None,
     best_stage1_score: float | None = None,
+    best_epoch: int | None = None,
     phase: int | None = None,
+    phase1_done: bool | None = None,
+    no_improve: int | None = None,
+    no_improve_s2: int | None = None,
     stage2_start_epoch: int | None = None,
     history: list[dict[str, Any]] | None = None,
     schedule_config: dict[str, Any] | None = None,
@@ -79,8 +85,16 @@ def save_checkpoint(
         payload["best_val_loss"] = float(best_val_loss)
     if best_stage1_score is not None:
         payload["best_stage1_score"] = float(best_stage1_score)
+    if best_epoch is not None:
+        payload["best_epoch"] = int(best_epoch)
     if phase is not None:
         payload["phase"] = int(phase)
+    if phase1_done is not None:
+        payload["phase1_done"] = bool(phase1_done)
+    if no_improve is not None:
+        payload["no_improve"] = int(no_improve)
+    if no_improve_s2 is not None:
+        payload["no_improve_s2"] = int(no_improve_s2)
     if stage2_start_epoch is not None:
         payload["stage2_start_epoch"] = int(stage2_start_epoch)
     if history is not None:
@@ -163,6 +177,38 @@ def _build_adamw_cosine(
     return optimizer, scheduler, scaler
 
 
+def _exclude_from_weight_decay(param: torch.nn.Parameter) -> bool:
+    """Exclude 1D LayerNorm/bias vectors, scalar biases, and singleton-shaped bias/CLS tokens."""
+    if param.ndim < 2 or param.numel() <= 1:
+        return True
+    # Relative attention biases (1, nhead, 1, 1) and cls_token (1, 1, d) have <= 1 non-unit axis.
+    return param.ndim > 2 and sum(dim > 1 for dim in param.shape) <= 1
+
+
+def split_weight_decay_params(
+    params: Iterable[torch.nn.Parameter],
+    *,
+    lr: float,
+    weight_decay: float,
+) -> list[dict[str, Any]]:
+    """Split trainable parameters into decayed 2D matrices and non-decayed 1D/norm/bias tensors."""
+    decay: list[torch.nn.Parameter] = []
+    no_decay: list[torch.nn.Parameter] = []
+    for p in params:
+        if not p.requires_grad:
+            continue
+        if _exclude_from_weight_decay(p):
+            no_decay.append(p)
+        else:
+            decay.append(p)
+    groups: list[dict[str, Any]] = []
+    if decay:
+        groups.append({"params": decay, "lr": lr, "weight_decay": weight_decay})
+    if no_decay:
+        groups.append({"params": no_decay, "lr": lr, "weight_decay": 0.0})
+    return groups
+
+
 def _build_stage1_param_groups(
     model: D2OracleModel,
     *,
@@ -178,8 +224,7 @@ def _build_stage1_param_groups(
     groups: list[dict[str, Any]] = []
     if fm_params:
         groups.append({"params": fm_params, "lr": fm_lr, "weight_decay": 0.0})
-    if other_params:
-        groups.append({"params": other_params, "lr": base_lr, "weight_decay": weight_decay})
+    groups.extend(split_weight_decay_params(other_params, lr=base_lr, weight_decay=weight_decay))
     return groups
 
 
@@ -200,6 +245,7 @@ _CHECKPOINT_COMPAT_KEYS: tuple[str, ...] = (
     "dim_feedforward",
     "max_item_len",
     "stage1_pair_dim",
+    "stage1_lane_pair_dim",
     "stage1_win_trunk_scale",
     "use_stage2_block",
 )
@@ -223,9 +269,8 @@ def _load_resume_checkpoint(
     last_path: Path,
     model: D2OracleModel,
     spec: ModelSpec,
-    cfg: TrainingConfig,
 ) -> dict[str, Any]:
-    ckpt = torch.load(last_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(last_path, map_location="cpu", weights_only=True)
     _validate_checkpoint_spec(ckpt.get("spec") or {}, spec, last_path)
     try:
         model.load_state_dict(ckpt["model_state_dict"], strict=True)

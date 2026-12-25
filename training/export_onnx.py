@@ -116,7 +116,9 @@ def export_to_onnx(
         )
     }
 
-    dummy_mem = torch.zeros((2, 10, spec.d_model), dtype=torch.float32)
+    # Mix active (non-zero) and empty (zero) slots so TorchScript trace does not constant-fold mem_active.
+    dummy_mem = torch.full((2, 10, spec.d_model), 0.1, dtype=torch.float32)
+    dummy_mem[1, 6:, :] = 0.0
     dummy_slot = torch.tensor([0, 5], dtype=torch.long)
     dummy_seq = torch.tensor([[1, 3, 4], [1, 3, 0]], dtype=torch.long)
 
