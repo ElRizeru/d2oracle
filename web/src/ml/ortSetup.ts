@@ -3,7 +3,16 @@ import type { Env } from "onnxruntime-web";
 export function normalizeModelBaseUrl(input: string): string {
   const trimmed = input.trim();
   const base = trimmed.length > 0 ? trimmed : "./models";
-  if (typeof window !== "undefined" && !/^https?:\/\//i.test(base)) {
+  if (/^https?:\/\//i.test(base)) {
+    try {
+      const parsed = new URL(base);
+      parsed.pathname = parsed.pathname.replace(/\/+$/, "") || "/";
+      return parsed.toString().replace(/\/+$/, "");
+    } catch {
+      return base.replace(/\/+$/, "");
+    }
+  }
+  if (typeof window !== "undefined") {
     const clean = base.replace(/\/+$/, "") + "/";
     return new URL(clean, window.location.href).toString().replace(/\/+$/, "");
   }

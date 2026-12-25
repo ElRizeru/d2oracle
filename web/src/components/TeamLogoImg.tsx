@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { FactionEmblem } from "./DotaIcons";
 
@@ -9,11 +9,8 @@ interface TeamLogoImgProps {
 }
 
 export function TeamLogoImg({ src, side, size = 16 }: TeamLogoImgProps) {
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    setFailed(false);
-  }, [src]);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const failed = Boolean(src && failedSrc === src);
 
   if (!src || failed) {
     return <FactionEmblem side={side} size={size} />;
@@ -30,7 +27,7 @@ export function TeamLogoImg({ src, side, size = 16 }: TeamLogoImgProps) {
       loading="lazy"
       decoding="async"
       aria-hidden="true"
-      onError={() => setFailed(true)}
+      onError={() => setFailedSrc(src)}
     />
   );
 }

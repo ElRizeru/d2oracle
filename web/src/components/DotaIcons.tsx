@@ -34,7 +34,7 @@ export function RoleIcon({
       width={size}
       height={size}
       aria-hidden="true"
-      className={`role-img role-img--pos${position}`}
+      className="role-img"
     />
   );
 }

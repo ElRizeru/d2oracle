@@ -28,6 +28,8 @@
   --container: 1440px;
   --gutter: 28px;
 
+  --z-popover: 40;
+  --z-ticker: 60;
   --z-sticky-nav: 300;
   --z-tooltip: 600;
 
@@ -42,8 +44,8 @@
 
   --color-ink: rgba(255, 255, 255, 0.94);
   --color-ink-2: rgba(255, 255, 255, 0.78);
-  --color-muted: rgba(255, 255, 255, 0.56);
-  --color-dim: rgba(255, 255, 255, 0.34);
+  --color-muted: rgba(255, 255, 255, 0.58);
+  --color-dim: rgba(255, 255, 255, 0.48);
 
   --color-rule: rgba(255, 255, 255, 0.08);
   --color-rule-2: rgba(255, 255, 255, 0.15);
@@ -51,7 +53,22 @@
   /* Gold / Economy / Milestones / Talents */
   --color-accent: #f2b749;
   --color-accent-soft: rgba(242, 183, 73, 0.14);
+  --color-accent-border: rgba(242, 183, 73, 0.34);
   --color-focus: #f2b749;
+
+  /* Shared faction header gradients */
+  --grad-head-radiant: linear-gradient(
+    90deg,
+    rgba(41, 204, 82, 0.15) 0%,
+    rgba(41, 204, 82, 0.03) 70%,
+    transparent 100%
+  );
+  --grad-head-dire: linear-gradient(
+    90deg,
+    rgba(239, 35, 60, 0.15) 0%,
+    rgba(239, 35, 60, 0.03) 70%,
+    transparent 100%
+  );
 
   /* Cool / XP / Utility */
   --color-cool: #4db8ff;

@@ -75,50 +75,54 @@
   box-shadow: var(--shadow-card);
 }
 
+.match-banner--radiant {
+  border-top: 2px solid var(--color-ok);
+}
+
+.match-banner--dire {
+  border-top: 2px solid var(--color-bad);
+}
+
+.match-banner--even {
+  border-top: 2px solid var(--color-rule-2);
+}
+
 .match-banner.is-updating {
   opacity: 0.68;
 }
 
 .match-banner--radiant .match-banner__hero {
-  background: radial-gradient(
-      620px 260px at 14% 35%,
-      rgba(41, 204, 82, 0.2),
-      transparent 72%
-    ),
-    radial-gradient(
-      420px 220px at 88% 45%,
-      rgba(239, 35, 60, 0.06),
-      transparent 70%
-    ),
-    rgba(255, 255, 255, 0.015);
+  background: linear-gradient(
+    90deg,
+    rgba(41, 204, 82, 0.09) 0%,
+    rgba(255, 255, 255, 0.01) 38%,
+    rgba(255, 255, 255, 0.01) 100%
+  );
 }
 
 .match-banner--dire .match-banner__hero {
-  background: radial-gradient(
-      620px 260px at 86% 35%,
-      rgba(239, 35, 60, 0.2),
-      transparent 72%
-    ),
-    radial-gradient(
-      420px 220px at 12% 45%,
-      rgba(41, 204, 82, 0.06),
-      transparent 70%
-    ),
-    rgba(255, 255, 255, 0.015);
+  background: linear-gradient(
+    270deg,
+    rgba(239, 35, 60, 0.09) 0%,
+    rgba(255, 255, 255, 0.01) 38%,
+    rgba(255, 255, 255, 0.01) 100%
+  );
 }
 
 .match-banner--even .match-banner__hero {
-  background: radial-gradient(
-      480px 220px at 18% 45%,
-      rgba(41, 204, 82, 0.12),
-      transparent 70%
-    ),
-    radial-gradient(
-      480px 220px at 82% 45%,
-      rgba(239, 35, 60, 0.12),
-      transparent 70%
-    ),
-    rgba(255, 255, 255, 0.015);
+  background: linear-gradient(
+    90deg,
+    rgba(41, 204, 82, 0.05) 0%,
+    rgba(255, 255, 255, 0.01) 50%,
+    rgba(239, 35, 60, 0.05) 100%
+  );
+}
+
+.skeleton-box--crest {
+  width: 48px;
+  height: 48px;
+  border-radius: var(--radius-card);
+  flex-shrink: 0;
 }
 
 .match-banner__hero {
@@ -132,6 +136,7 @@
 @media (max-width: 58rem) {
   .match-banner__hero {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
     gap: var(--space-sm) var(--space-md);
     padding: var(--space-md);
   }
@@ -205,15 +210,27 @@
 }
 
 .banner-team__name {
-  font-size: 1.25rem;
+  font-size: 1.2rem;
   font-weight: 700;
   letter-spacing: -0.025em;
   line-height: 1.1;
   color: var(--color-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 14rem;
+}
+
+.banner-team__faction {
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  color: var(--color-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
 
 .banner-team__odds {
-  font-size: clamp(1.5rem, 2.5vw, 2rem);
+  font-size: clamp(1.65rem, 2.7vw, 2.25rem);
   font-weight: 600;
   line-height: 1;
 }
@@ -262,26 +279,50 @@
 }
 
 @media (max-width: 34rem) {
+  .banner-team {
+    gap: 8px;
+    align-items: flex-start;
+  }
+
   .banner-team__crest {
     width: 36px;
     height: 36px;
+    margin-top: 2px;
   }
 
-  .banner-team {
-    gap: 8px;
+  .banner-team__info {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
   }
 
   .banner-team__title-row {
-    gap: 5px;
+    display: contents;
   }
 
   .banner-team__name {
+    order: 1;
     font-size: 0.95rem;
+    max-width: 7.5rem;
   }
 
-  .banner-pill {
+  .banner-team__faction {
+    display: none;
+  }
+
+  .banner-team__odds {
+    order: 2;
+  }
+
+  .banner-team .banner-pill {
+    order: 3;
     padding: 2px 6px;
     font-size: 10px;
+    align-self: flex-start;
+  }
+
+  .banner-team__info--dire .banner-pill {
+    align-self: flex-end;
   }
 }
 
@@ -304,6 +345,13 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.banner-clock-box__badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .banner-clock-box__label {
@@ -468,6 +516,23 @@
   z-index: 2;
 }
 
+.banner-winbar__tick {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  width: 1px;
+  background: rgba(255, 255, 255, 0.28);
+  z-index: 2;
+}
+
+.banner-winbar__tick--q1 {
+  left: 25%;
+}
+
+.banner-winbar__tick--q3 {
+  left: 75%;
+}
+
 /* Laning Strip inside Banner */
 .banner-laning {
   padding: 12px var(--space-lg) 14px;
@@ -542,6 +607,42 @@
   border-color: var(--color-bad-border);
   background: var(--color-bad-soft);
   color: var(--color-bad-bright);
+}
+
+.lead10m-meter {
+  position: relative;
+  display: inline-block;
+  width: 30px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--surface-3);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.lead10m-meter__center {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(255, 255, 255, 0.35);
+}
+
+.lead10m-meter__fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+
+.lead10m-meter__fill--radiant {
+  right: 50%;
+  background: var(--color-ok);
+}
+
+.lead10m-meter__fill--dire {
+  left: 50%;
+  background: var(--color-bad);
 }
 
 .laning-grid {
@@ -652,8 +753,8 @@
 }
 
 .lane-hero-chip {
-  width: 30px;
-  height: 17px;
+  width: 34px;
+  height: 19px;
   border-radius: 2px;
   overflow: hidden;
   border: var(--rule-hair) solid var(--color-rule-2);

@@ -116,6 +116,7 @@ export function BuildsTimelineView({
                         vocab={vocab}
                         sharePcts={getSharePcts(hp.slotIdx)}
                         bindTip={bindTip}
+                        compact
                       />
                     </div>
                   ) : null}
