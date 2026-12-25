@@ -21,8 +21,6 @@ class CollectorDB:
         "opendota_pro_backfill_done",
         "opendota_pro_backfill_cursor",
         "leaderboard_cursors",
-        "repaired_shards",
-        "stratz_checked_shards",
     )
 
     _UPSERT_PLAYERS_SQL = (
@@ -109,11 +107,8 @@ class CollectorDB:
 
                 DROP INDEX IF EXISTS idx_match_queue_status_updated;
 
-                CREATE TABLE IF NOT EXISTS repaired_matches (
-                    match_id INTEGER PRIMARY KEY,
-                    status TEXT NOT NULL,
-                    updated_at INTEGER NOT NULL
-                );
+                DROP TABLE IF EXISTS repaired_matches;
+                DELETE FROM meta WHERE key IN ('repaired_shards', 'stratz_checked_shards');
                 """
             )
             cols = {
@@ -692,71 +687,8 @@ class CollectorDB:
         self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
         self._conn.execute("PRAGMA incremental_vacuum(500);")
 
-    def get_repaired_match_statuses(
-        self, match_ids: list[int], *, chunk_size: int = 500
-    ) -> dict[int, str]:
-        """Return {match_id: status} for match_ids recorded in repaired_matches."""
-        if not match_ids:
-            return {}
-        step = max(1, min(500, int(chunk_size)))
-        clean_ids = [int(mid) for mid in match_ids]
-        found: dict[int, str] = {}
-        for i in range(0, len(clean_ids), step):
-            batch = clean_ids[i : i + step]
-            placeholders = ",".join("?" for _ in batch)
-            rows = self._conn.execute(
-                f"SELECT match_id, status FROM repaired_matches WHERE match_id IN ({placeholders})",
-                batch,
-            ).fetchall()
-            for r in rows:
-                found[int(r["match_id"])] = str(r["status"])
-        return found
-
-    def get_repaired_match_ids(self, match_ids: list[int], *, chunk_size: int = 500) -> set[int]:
-        """Return subset of match_ids already processed by historical shard repair."""
-        return set(self.get_repaired_match_statuses(match_ids, chunk_size=chunk_size).keys())
-
-    def mark_repaired_matches(self, entries: list[tuple[int, str]]) -> None:
-        """Record match_ids processed by shard repair ('repaired', 'unrecoverable', or 'stratz_checked')."""
-        if not entries:
-            return
-        now = int(time.time())
-        rows = [(int(mid), str(status), now) for mid, status in entries]
-        with self._conn:
-            self._conn.executemany(
-                "INSERT INTO repaired_matches (match_id, status, updated_at) "
-                "VALUES (?, ?, ?) "
-                "ON CONFLICT(match_id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at",
-                rows,
-            )
-
-    def _get_shard_meta_set(self, key: str) -> set[str]:
-        raw = self.get_meta(key)
-        if not raw:
-            return set()
-        data = json.loads(raw)
-        return {str(x) for x in data} if isinstance(data, list) else set()
-
-    def _add_shard_meta_set(self, key: str, shard_path: str) -> None:
-        shards = self._get_shard_meta_set(key)
-        shards.add(str(shard_path))
-        self.set_meta(key, json.dumps(sorted(shards)))
-
-    def get_repaired_shards(self) -> set[str]:
-        return self._get_shard_meta_set("repaired_shards")
-
-    def mark_shard_repaired(self, shard_path: str) -> None:
-        self._add_shard_meta_set("repaired_shards", shard_path)
-
-    def get_stratz_checked_shards(self) -> set[str]:
-        return self._get_shard_meta_set("stratz_checked_shards")
-
-    def mark_shard_stratz_checked(self, shard_path: str) -> None:
-        self._add_shard_meta_set("stratz_checked_shards", shard_path)
-
     def _reset_for_new_patch_in_tx(self) -> None:
         self._conn.execute("DELETE FROM match_queue")
-        self._conn.execute("DELETE FROM repaired_matches")
         self._conn.execute("DELETE FROM players_queue WHERE priority <= 1")
         self._conn.execute(
             "UPDATE players_queue SET last_fetched_at = NULL, last_match_id = NULL, "
