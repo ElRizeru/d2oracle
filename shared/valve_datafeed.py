@@ -17,8 +17,11 @@ from tenacity import (
 )
 
 from shared.constants import DOTA2_DATAFEED_BASE_URL
+from shared.dotaconstants import atomic_write_text
 
 logger = logging.getLogger(__name__)
+_MAX_PARTIAL_MISSING_RATIO = 0.15
+_MIN_PARTIAL_MISSING_COUNT = 5
 
 
 class ValveDatafeedTransientError(RuntimeError):
@@ -69,8 +72,7 @@ async def _get_datafeed_json(
 def _write_cache_json(cache_subdir: Path | None, filename: str, data: Any) -> None:
     if cache_subdir is None:
         return
-    cache_subdir.mkdir(parents=True, exist_ok=True)
-    (cache_subdir / filename).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    atomic_write_text(cache_subdir / filename, json.dumps(data, ensure_ascii=False))
 
 
 def _read_cache_json(cache_subdir: Path | None, filename: str) -> Any | None:
@@ -80,6 +82,14 @@ def _read_cache_json(cache_subdir: Path | None, filename: str) -> Any | None:
     if not path.exists():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _read_cache_dict_safe(cache_subdir: Path | None, filename: str) -> dict[str, Any]:
+    try:
+        cached = _read_cache_json(cache_subdir, filename)
+    except (OSError, ValueError):
+        return {}
+    return cached if isinstance(cached, dict) else {}
 
 
 def _extract_result_data(payload: dict[str, Any], endpoint: str) -> dict[str, Any]:
@@ -196,17 +206,30 @@ async def fetch_valve_hero_list(
     return await _fetch_hero_list(client, cache_subdir, base_url)
 
 
+async def fetch_valve_item_list(
+    client: httpx.AsyncClient,
+    *,
+    cache_dir: Path | None = None,
+    base_url: str = DOTA2_DATAFEED_BASE_URL,
+) -> list[dict[str, Any]]:
+    """Fetch official Dota 2 item list (lightweight single-request catalog check)."""
+    cache_subdir = cache_dir / "valve_datafeed" if cache_dir is not None else None
+    return await _fetch_item_list(client, cache_subdir, base_url)
+
+
 async def _fetch_all_herodata(
     client: httpx.AsyncClient,
     hero_list: list[dict[str, Any]],
     cache_subdir: Path | None,
     base_url: str,
     max_concurrency: int,
+    *,
+    sem: asyncio.Semaphore | None = None,
 ) -> list[dict[str, Any]]:
-    sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+    gate = sem if sem is not None else asyncio.Semaphore(max(1, int(max_concurrency)))
 
     async def _one(hero_id: int) -> dict[str, Any] | None:
-        async with sem:
+        async with gate:
             payload = await _get_datafeed_json(
                 client,
                 "herodata",
@@ -220,55 +243,81 @@ async def _fetch_all_herodata(
                 )
             return heroes[0] if heroes and isinstance(heroes[0], dict) else None
 
-    try:
-        hero_ids = [int(h["id"]) for h in hero_list]
-        raw_results = await asyncio.gather(
-            *(_one(hid) for hid in hero_ids),
+    hero_ids = [int(h["id"]) for h in hero_list]
+    existing_cache = _read_cache_dict_safe(cache_subdir, "herodata_by_id.json")
+
+    raw_results = await asyncio.gather(
+        *(_one(hid) for hid in hero_ids),
+        return_exceptions=True,
+    )
+    by_id_int: dict[int, dict[str, Any]] = {}
+    failed_ids: list[int] = []
+    for hid, res in zip(hero_ids, raw_results, strict=True):
+        if isinstance(res, BaseException):
+            if not isinstance(res, Exception):
+                raise res
+            logger.warning(
+                "Valve herodata fetch failed for hero_id=%d (%s); retrying once",
+                hid,
+                res,
+            )
+            failed_ids.append(hid)
+        elif res is not None and res.get("id") is not None:
+            by_id_int[int(res["id"])] = res
+
+    still_failed_ids: list[int] = []
+    if failed_ids:
+        retry_results = await asyncio.gather(
+            *(_one(hid) for hid in failed_ids),
             return_exceptions=True,
         )
-        heroes_out: list[dict[str, Any]] = []
-        failed_ids: list[int] = []
-        for hid, res in zip(hero_ids, raw_results, strict=True):
+        for hid, res in zip(failed_ids, retry_results, strict=True):
             if isinstance(res, BaseException):
-                if isinstance(res, asyncio.CancelledError):
+                if not isinstance(res, Exception):
                     raise res
                 logger.warning(
-                    "Valve herodata fetch failed for hero_id=%d (%s); retrying once",
+                    "Valve herodata retry failed for hero_id=%d (%s)",
                     hid,
                     res,
                 )
-                failed_ids.append(hid)
+                still_failed_ids.append(hid)
             elif res is not None and res.get("id") is not None:
-                heroes_out.append(res)
+                by_id_int[int(res["id"])] = res
 
-        if failed_ids:
-            retry_results = await asyncio.gather(
-                *(_one(hid) for hid in failed_ids),
-                return_exceptions=True,
-            )
-            for hid, res in zip(failed_ids, retry_results, strict=True):
-                if isinstance(res, BaseException):
-                    if isinstance(res, asyncio.CancelledError):
-                        raise res
-                    logger.warning(
-                        "Valve herodata retry failed for hero_id=%d (%s); skipping entry",
-                        hid,
-                        res,
-                    )
-                elif res is not None and res.get("id") is not None:
-                    heroes_out.append(res)
+    fresh_count = len(by_id_int)
+    backfilled = 0
+    unresolved_ids: list[int] = []
+    for hid in still_failed_ids:
+        cached_entry = existing_cache.get(str(hid))
+        if isinstance(cached_entry, dict) and cached_entry.get("id") is not None:
+            by_id_int[int(cached_entry["id"])] = cached_entry
+            backfilled += 1
+        else:
+            unresolved_ids.append(hid)
+    if backfilled:
+        logger.warning(
+            "Backfilled %d failed Valve herodata entries from cached herodata_by_id.json",
+            backfilled,
+        )
 
-        if not heroes_out:
-            raise ValueError("Valve herodata returned zero hero records")
-        by_id = {str(int(h["id"])): h for h in heroes_out}
-        _write_cache_json(cache_subdir, "herodata_by_id.json", by_id)
-        return sorted(heroes_out, key=lambda h: int(h["id"]))
-    except DATAFEED_FETCH_ERRORS as exc:
-        cached = _read_cache_json(cache_subdir, "herodata_by_id.json")
-        if isinstance(cached, dict) and cached:
-            logger.warning("Failed to fetch Valve herodata (%s); using cache", exc)
-            return sorted(cached.values(), key=lambda h: int(h["id"]))
-        raise
+    if (
+        hero_ids
+        and len(unresolved_ids) >= _MIN_PARTIAL_MISSING_COUNT
+        and (len(unresolved_ids) / len(hero_ids)) > _MAX_PARTIAL_MISSING_RATIO
+    ):
+        raise ValveDatafeedTransientError(
+            f"Valve herodata missing {len(unresolved_ids)}/{len(hero_ids)} heroes after retry and cache backfill"
+        )
+    if not by_id_int:
+        raise ValueError("Valve herodata returned zero hero records")
+
+    if fresh_count > 0:
+        _write_cache_json(
+            cache_subdir,
+            "herodata_by_id.json",
+            {str(k): v for k, v in sorted(by_id_int.items())},
+        )
+    return [by_id_int[k] for k in sorted(by_id_int)]
 
 
 async def _fetch_item_list(
@@ -300,6 +349,8 @@ async def _fetch_all_itemdata(
     cache_subdir: Path | None,
     base_url: str,
     max_concurrency: int,
+    *,
+    sem: asyncio.Semaphore | None = None,
 ) -> dict[int, dict[str, Any]]:
     candidates = [
         it
@@ -307,10 +358,10 @@ async def _fetch_all_itemdata(
         if not str(it.get("name") or "").startswith("item_recipe_")
         and int(it.get("neutral_item_tier", -1)) == -1
     ]
-    sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+    gate = sem if sem is not None else asyncio.Semaphore(max(1, int(max_concurrency)))
 
     async def _one(item_id: int) -> dict[str, Any] | None:
-        async with sem:
+        async with gate:
             payload = await _get_datafeed_json(
                 client,
                 "itemdata",
@@ -324,58 +375,81 @@ async def _fetch_all_itemdata(
                 )
             return items[0] if items and isinstance(items[0], dict) else None
 
-    try:
-        item_ids = [int(it["id"]) for it in candidates]
-        raw_results = await asyncio.gather(
-            *(_one(iid) for iid in item_ids),
+    item_ids = [int(it["id"]) for it in candidates]
+    existing_cache = _read_cache_dict_safe(cache_subdir, "itemdata_by_id.json")
+
+    raw_results = await asyncio.gather(
+        *(_one(iid) for iid in item_ids),
+        return_exceptions=True,
+    )
+    by_id_int: dict[int, dict[str, Any]] = {}
+    failed_ids: list[int] = []
+    for iid, res in zip(item_ids, raw_results, strict=True):
+        if isinstance(res, BaseException):
+            if not isinstance(res, Exception):
+                raise res
+            logger.warning(
+                "Valve itemdata fetch failed for item_id=%d (%s); retrying once",
+                iid,
+                res,
+            )
+            failed_ids.append(iid)
+        elif res is not None and res.get("id") is not None:
+            by_id_int[int(res["id"])] = res
+
+    still_failed_ids: list[int] = []
+    if failed_ids:
+        retry_results = await asyncio.gather(
+            *(_one(iid) for iid in failed_ids),
             return_exceptions=True,
         )
-        by_id_int: dict[int, dict[str, Any]] = {}
-        failed_ids: list[int] = []
-        for iid, res in zip(item_ids, raw_results, strict=True):
+        for iid, res in zip(failed_ids, retry_results, strict=True):
             if isinstance(res, BaseException):
-                if isinstance(res, asyncio.CancelledError):
+                if not isinstance(res, Exception):
                     raise res
                 logger.warning(
-                    "Valve itemdata fetch failed for item_id=%d (%s); retrying once",
+                    "Valve itemdata retry failed for item_id=%d (%s)",
                     iid,
                     res,
                 )
-                failed_ids.append(iid)
+                still_failed_ids.append(iid)
             elif res is not None and res.get("id") is not None:
                 by_id_int[int(res["id"])] = res
 
-        if failed_ids:
-            retry_results = await asyncio.gather(
-                *(_one(iid) for iid in failed_ids),
-                return_exceptions=True,
-            )
-            for iid, res in zip(failed_ids, retry_results, strict=True):
-                if isinstance(res, BaseException):
-                    if isinstance(res, asyncio.CancelledError):
-                        raise res
-                    logger.warning(
-                        "Valve itemdata retry failed for item_id=%d (%s); skipping entry",
-                        iid,
-                        res,
-                    )
-                elif res is not None and res.get("id") is not None:
-                    by_id_int[int(res["id"])] = res
+    fresh_count = len(by_id_int)
+    backfilled = 0
+    unresolved_ids: list[int] = []
+    for iid in still_failed_ids:
+        cached_entry = existing_cache.get(str(iid))
+        if isinstance(cached_entry, dict) and cached_entry.get("id") is not None:
+            by_id_int[int(cached_entry["id"])] = cached_entry
+            backfilled += 1
+        else:
+            unresolved_ids.append(iid)
+    if backfilled:
+        logger.warning(
+            "Backfilled %d failed Valve itemdata entries from cached itemdata_by_id.json",
+            backfilled,
+        )
 
-        if candidates and not by_id_int:
-            raise ValueError("Valve itemdata returned zero item records")
+    if (
+        item_ids
+        and len(unresolved_ids) >= _MIN_PARTIAL_MISSING_COUNT
+        and (len(unresolved_ids) / len(item_ids)) > _MAX_PARTIAL_MISSING_RATIO
+    ):
+        raise ValveDatafeedTransientError(
+            f"Valve itemdata missing {len(unresolved_ids)}/{len(item_ids)} items after retry and cache backfill"
+        )
+    if candidates and not by_id_int:
+        raise ValueError("Valve itemdata returned zero item records")
+
+    if fresh_count > 0:
         _write_cache_json(
             cache_subdir,
             "itemdata_by_id.json",
             {str(k): v for k, v in sorted(by_id_int.items())},
         )
-        return by_id_int
-    except DATAFEED_FETCH_ERRORS as exc:
-        cached = _read_cache_json(cache_subdir, "itemdata_by_id.json")
-        if isinstance(cached, dict) and cached:
-            logger.warning("Failed to fetch Valve itemdata (%s); using cache", exc)
-            return {int(k): v for k, v in cached.items()}
-        raise
+    return by_id_int
 
 
 async def _fetch_ability_list(
@@ -418,9 +492,14 @@ async def fetch_valve_constants(
         _fetch_ability_list(client, cache_subdir, base_url),
     )
 
+    shared_sem = asyncio.Semaphore(max(1, int(max_concurrency)))
     heroes, itemdata = await asyncio.gather(
-        _fetch_all_herodata(client, hero_list, cache_subdir, base_url, max_concurrency),
-        _fetch_all_itemdata(client, item_list, cache_subdir, base_url, max_concurrency),
+        _fetch_all_herodata(
+            client, hero_list, cache_subdir, base_url, max_concurrency, sem=shared_sem
+        ),
+        _fetch_all_itemdata(
+            client, item_list, cache_subdir, base_url, max_concurrency, sem=shared_sem
+        ),
     )
 
     patch_item_ids: list[int] = []
