@@ -2,6 +2,8 @@
 Description=d2oracle Dota 2 Immortal & Pro Match Collector
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -9,6 +11,7 @@ User=d2oracle
 Group=d2oracle
 WorkingDirectory=/opt/d2oracle
 Environment="HF_HOME=/opt/d2oracle/data/hf_cache"
+Environment="PYTHONUNBUFFERED=1"
 EnvironmentFile=/opt/d2oracle/.env
 ExecStart=/opt/d2oracle/.venv/bin/d2oracle-collector
 Restart=always
@@ -18,12 +21,27 @@ StandardError=journal
 
 # Hardening & resource bounds
 MemoryHigh=700M
-MemoryMax=850M
+MemoryMax=768M
+UMask=0027
 NoNewPrivileges=true
+CapabilityBoundingSet=
 PrivateTmp=true
+PrivateDevices=true
 ProtectHome=true
 ProtectSystem=strict
-ReadWritePaths=/opt/d2oracle/data
+ReadWritePaths=-/opt/d2oracle/data
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target

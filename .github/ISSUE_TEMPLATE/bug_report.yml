@@ -34,6 +34,6 @@ body:
     id: patch
     attributes:
       label: Patch shown in UI / logs
-      placeholder: e.g. 7.42a
+      placeholder: Copy from the top-left header badge
     validations:
       required: false

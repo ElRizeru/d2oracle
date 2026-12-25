@@ -20,12 +20,13 @@ __pycache__/
 *$py.class
 *.egg-info/
 .eggs/
-build/
-dist/
+/build/
+/dist/
 .venv/
 venv/
 .pytest_cache/
 .ruff_cache/
+.ipynb_checkpoints/
 .coverage
 htmlcov/
 
@@ -34,8 +35,9 @@ htmlcov/
 *.pth
 *.ckpt
 *.onnx
-web/public/models/*.onnx
 *.onnx.data
+web/public/models/*.tmp
+d2oracle_exports*.zip
 checkpoints/
 /exports/
 

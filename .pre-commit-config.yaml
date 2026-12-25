@@ -4,11 +4,12 @@ repos:
     hooks:
       - id: check-merge-conflict
       - id: check-yaml
+      - id: check-json
       - id: check-toml
+      - id: debug-statements
       - id: detect-private-key
       - id: check-added-large-files
         args: ["--maxkb=1024"]
-        exclude: ^web/public/models/.*\.onnx$
       - id: end-of-file-fixer
         exclude: ^web/public/models/
 

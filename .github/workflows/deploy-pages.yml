@@ -14,11 +14,12 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -34,13 +35,20 @@ jobs:
         working-directory: web
         run: npm ci
 
+      - name: Cache ONNX weights
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: web/public/models/*.onnx
+          key: onnx-weights-${{ hashFiles('web/public/models/weights-manifest.json') }}
+
       - name: Fetch ONNX weights
         working-directory: web
         run: npm run fetch-models
 
+      # postinstall already runs sync-ort.mjs and ci.yml already runs tsc --noEmit.
       - name: Production build
         working-directory: web
-        run: npm run build
+        run: npx vite build
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
@@ -56,6 +64,7 @@ jobs:
       pages: write
       id-token: write
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: build
     steps:
       - name: Deploy to GitHub Pages

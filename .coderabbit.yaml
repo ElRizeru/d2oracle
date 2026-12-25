@@ -14,7 +14,6 @@ reviews:
     base_branches:
       - main
   path_filters:
-    - "!web/public/models/*.onnx"
     - "!web/public/models/vocab.json"
     - "!web/public/ort/**"
     - "!web/dist/**"
@@ -26,33 +25,43 @@ reviews:
   path_instructions:
     - path: "shared/**"
       instructions: >-
-        Single source of truth for schemas, URLs, and vocab generation.
+        Single source of truth for schemas, URLs, Valve Datafeed/dotaconstants sync, and vocab.json generation.
         Check that changes to PARQUET_ARROW_SCHEMA or vocab.json bump PARQUET_SCHEMA_VERSION or VOCAB_SCHEMA_VERSION.
         Never allow player PII (steam_account_id, nicknames) in PARQUET_ARROW_SCHEMA.
         Do not hardcode Dota 2 patch names or game version IDs.
+        Preserve NON_LEVELABLE_ABILITY_NAMES and LINKED_ABILITY_NAME_ALIASES.
     - path: "collector/**"
       instructions: >-
-        Check API quota safety (Steam, STRATZ, OpenDota) and header-based rate-limit updates.
-        Secrets must come from SecretStr/headers (x-webapi-key for Steam) and stay redacted in logs/exceptions.
-        Keep Ranked and league Pro filtering strict, with no static MMR thresholds.
+        Check API quota safety (Steam <=5 rps/240 rpm/90k rpd, STRATZ <=6 rps/130 rpm/1350 rph/14k rpd, OpenDota free tier 60/m and 3k/d) and header-based rate-limit updates.
+        Always use Steam GetMatchHistoryBySequenceNum/v1/ (never GetMatchDetails/v1/, which returns HTTP 500 for Dota 2 matches).
+        Secrets must come from SecretStr/headers (x-webapi-key for Steam, never query strings) and stay redacted in logs/exceptions.
+        Keep Ranked (ALL_PICK_RANKED/CAPTAINS_MODE) and league Pro (CAPTAINS_MODE with leagueId) filtering strict, with no static MMR thresholds.
+        Keep code inside the split domain modules (collector/cli.py, collector/ingestion.py, collector/validator_common.py, collector/validator_opendota.py) instead of regrowing monoliths.
         Avoid broad except Exception blocks that hide parser or logic bugs.
     - path: "training/**"
       instructions: >-
         Verify no train/validation match_id leakage and strict slot ordering (Radiant 0..4, Dire 5..9).
         Do not add is_pro/pro_emb as model input or ONNX tensor.
         Continuous forecast heads must stay unweighted by match result; discrete build heads may weight winners higher.
-        Keep ONNX exports opset-17 safe (no fused attention fastpaths or recurrent Scan/GRU ops).
-        Check MODEL_SCHEMA_VERSION and ENCODER_ARCH_VERSION bumps on signature or architecture changes.
+        Preserve dataset sanitation (ability_id == 0 talent inference from train data only, level 27-30 secondary picks excluded from tier 10/15/20/25 choices, out-of-order delayed skill points masked to IGNORE_INDEX).
+        Keep ONNX exports opset-17 safe (explicit projections/matrix ops, no fused attention fastpaths or recurrent Scan/GRU ops) and keep dynamo=False with torch<2.16.0 until migrated to torch.export.
+        Keep code inside the split modules (training/calibration.py, training/checkpointing.py) and check MODEL_SCHEMA_VERSION / ENCODER_ARCH_VERSION bumps on signature or architecture changes.
     - path: "web/**"
       instructions: >-
-        Keep inference 100% client-side with single-threaded WASM compatibility (no COOP/COEP requirement).
-        Flag any ML or developer jargon in user-facing UI copy (quantiles, p25/p50/p75, softmax, WASM, onnxruntime, latency badges).
-        Do not introduce pub/pro mode toggles, manual Swap/Recalculate buttons, or hardcoded patch names.
-        Avoid appending large unrelated sections to app.css or BuildInspector.tsx.
-        Check for NaN, Infinity, -0, or rounded percentages that do not sum sensibly.
+        Keep inference 100% client-side with single-threaded WASM compatibility (no COOP/COEP requirement) and model payload around 15-25 MB max.
+        Flag any ML or developer jargon in user-facing UI copy (quantiles, p25/p50/p75, softmax, WASM, onnxruntime, latency badges, "Empty draft ready").
+        Do not introduce pub/pro mode toggles, P1..P5 role codes, manual Swap/Recalculate buttons, or hardcoded patch names.
+        Keep styles in split web/src/styles/*.css modules and flat components in web/src/components/ (never create web/src/components/build/, per the AGENTS.md build/ convention).
+        Check for NaN, Infinity, -0, rounded percentages that do not sum sensibly, and horizontal overflow at 375px, 1040px, and 1440px.
+    - path: "deploy/**"
+      instructions: >-
+        Keep deployment targeted at a ~1 GB RAM VPS (768m memory/swap limits, non-root d2oracle user, read-only rootfs with /app/data volume and /tmp tmpfs).
+        Never bake .env, secrets, or local data into images or commit VPS IPs/credentials.
+        Preserve the collector_data volume mount at /app/data and systemd sandboxing directives.
     - path: ".github/**"
       instructions: >-
-        Require full commit SHA pinning on GitHub Actions, minimal permissions, and no duplicated test/build work.
+        Require full commit SHA pinning on GitHub Actions, minimal permissions, timeouts, and no duplicated test/build work.
+        Keep required CI job names (Python Lint & Tests (3.11), Python Lint & Tests (3.12), Web Typecheck & Tests) and the torch >=2.16.0 Dependabot ignore rule intact.
 
 chat:
   auto_reply: true
