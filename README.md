@@ -6,7 +6,7 @@
 
 <p align="center">
   Dota 2 draft analysis on Immortal and pro matches from the current patch.<br>
-  Pick ten heroes and get lanes, game length, odds and a build for every hero. Runs entirely in your browser.
+  Pick ten heroes and get lanes, game length, win odds, and a build for every hero. Runs entirely in your browser.
 </p>
 
 <p align="center">
@@ -34,11 +34,11 @@
 Put heroes into the ten slots (Radiant and Dire, positions 1–5). The forecast updates every time you change a pick:
 
 - **Win odds** for both teams.
-- **Lanes**: who is favoured on top, mid and bot, plus the expected gold and XP difference at 10:00.
+- **Lanes**: who is favored on top, mid, and bot, plus the expected gold and XP difference at 10:00.
 - **Game length**: a typical window, e.g. "around 38 minutes, usually 33–44".
 - **For each hero**: expected GPM, XPM, last hits, K/D/A, hero and tower damage, damage taken, healing, and that hero's share of the team total.
 - **Build**: key items in order with the minute you'd usually finish them, skills for levels 1–18, and talents at 10/15/20/25.
-- **Match pace**: switch between Auto, 25, 35 and 50 minutes to see how builds and stats change if the game turns out faster or slower than expected.
+- **Match pace**: switch between Auto, 25, 35, and 50 minutes to see how builds and stats change if the game turns out faster or slower than expected.
 
 ## Why it exists
 
@@ -69,23 +69,23 @@ The collector is an async Python service. It runs on its own, finds new matches,
 
 **Where matches come from.** It combines Steam, OpenDota, and STRATZ discovery sources:
 
-1. **Steam & OpenDota live games (`GetTopLiveGame` / `GetLiveLeagueGames` and OpenDota `/live`)**: discovers active Immortal and tournament players directly from live lobbies.
-2. **OpenDota `proMatches` & `/explorer`**: league games, including SQL Explorer pro discovery and backfill to the start of the patch.
-3. **OpenDota `publicMatches`**: recent ranked games with an average rank of Immortal, looking 1–3 hours back so replays have time to parse.
-4. **Snowball through players.** Every accepted match adds its ten players to a local queue. In batches of ten, the collector polls STRATZ (with Steam `GetMatchHistory` as a fallback) for those players' recent games from the current patch.
-5. **Leaderboard fallback.** If the queue runs dry, it seeds players from the regional leaderboards (Europe, Americas, SEA, China) and restarts the snowball.
+1. **Steam & OpenDota live games (`GetTopLiveGame` / `GetLiveLeagueGames` and OpenDota `/live`)**: discovers active Immortal and tournament players along with delayed match IDs directly from live lobbies.
+2. **OpenDota `proMatches` & `/explorer`**: fetches league games, including SQL Explorer pro discovery and backfill to the start of the patch.
+3. **OpenDota `publicMatches`**: pulls recent ranked games with an Immortal average rank, looking 1–3 hours back so replays have time to parse.
+4. **Snowball through players**: adds all ten players from each accepted match to a local queue, then polls STRATZ in batches of ten (falling back to Steam `GetMatchHistory`) for their recent games from the current patch.
+5. **Leaderboard fallback**: seeds players from the regional leaderboards (Europe, Americas, SEA, China) whenever the queue runs dry and restarts the snowball.
 
 There is no fixed MMR threshold anywhere. MMR inflates over time, so the collector relies on the Immortal bracket flag and league IDs instead.
 
-**Combining Steam, STRATZ, and OpenDota.** By default (`COLLECTOR_BACKEND=hybrid`), match details are fetched in batches of 20 from STRATZ GraphQL and enriched by Steam `GetMatchHistoryBySequenceNum` (coalescing adjacent sequence numbers). An OpenDota-only fallback backend (`COLLECTOR_BACKEND=opendota`) and an optional `OPENDOTA_API_KEY` are also supported:
+**Combining Steam, STRATZ, and OpenDota.** By default (`COLLECTOR_BACKEND=hybrid`), match details are fetched in batches of 20 from STRATZ GraphQL and enriched by Steam `GetMatchHistoryBySequenceNum` (coalescing adjacent sequence numbers). An OpenDota fallback backend (`COLLECTOR_BACKEND=opendota`, still enriched by Steam when `STEAM_API_KEY` is set) and an optional `OPENDOTA_API_KEY` are also supported:
 
 - **Steam Web API** supplies match and player stats (K/D/A, GPM, XPM, damage, final items) and complete `ability_upgrades` (fixing STRATZ's missing talent IDs on newer heroes and level truncation).
 - **STRATZ** supplies replay-parsed signals: Immortal bracket verification, player roles (1–5), lane verdicts, `@10m` gold/XP leads, damage received, and purchase timestamps.
-- **OpenDota `/matches/{id}`** supplements purchase timestamps on demand (within spare daily/minute quota) for pro and pub matches holding key items from Steam inventories that STRATZ omitted. With `ENABLE_SHARD_REPAIR=true` (default), `collector/repair.py` also repairs historical Hugging Face shards in the background using spare STRATZ and OpenDota quota.
+- **OpenDota `/matches/{id}`** supplements purchase timestamps on demand (within spare daily/minute quota) for pro and pub matches where final Steam inventories include key items that STRATZ missed. With `ENABLE_SHARD_REPAIR=true` (default), `collector/repair.py` also repairs historical Hugging Face shards in the background using spare STRATZ and OpenDota quota.
 
 **What gets thrown out.** A match is kept only if:
 
-- it's from the active patch, in the Immortal bracket, and either ranked (All Pick / Captains Mode) or a league Captains Mode game;
+- it's from the active patch, and is either a ranked game in the Immortal bracket (All Pick / Captains Mode) or a league Captains Mode game;
 - it lasted at least 15 minutes;
 - it's a clean 5v5 with no abandons, and every player has their own position from 1 to 5;
 - item purchases and skill upgrades are present for all ten players.
@@ -94,11 +94,11 @@ Matches STRATZ hasn't finished parsing or Steam hasn't indexed yet go back into 
 
 **What gets stored.** Heroes and positions, result, duration, lane results, gold and XP lead at 10:00, final stats per player, the full purchase history with timestamps, and the order of skill and talent upgrades. Player accounts and nicknames never reach the public dataset. Steam IDs live only in the collector's local SQLite and are used only for discovery.
 
-Matches go out in batches as zstd-compressed Parquet files to [rizeru/d2oracle-data](https://huggingface.co/datasets/rizeru/d2oracle-data). Hero, item, recipe, and talent metadata for the patch is built primarily from Valve's official Dota 2 Datafeed, merged with STRATZ and [dotaconstants](https://github.com/odota/dotaconstants) into `vocab.json`.
+Matches go out in batches as zstd-compressed Parquet files to [rizeru/d2oracle-data](https://huggingface.co/datasets/rizeru/d2oracle-data). Hero, item, ability, and talent metadata for the patch is built primarily from Valve's official Dota 2 Datafeed, merged with STRATZ and [dotaconstants](https://github.com/odota/dotaconstants) into `vocab.json`.
 
 **Patches.** Every hour the collector checks both Valve's official `patchnoteslist` and STRATZ `gameVersions`. When a new patch drops, it flushes the old patch buffer and switches immediately (even on Day 0 before third-party trackers update). Patch names are never hard-coded.
 
-API limits are tracked separately per second, minute, hour and day, with margins below the official caps (including Steam's 100k/day limit and live STRATZ/OpenDota headers).
+API limits are tracked separately per second, minute, hour, and day, with margins below the official caps (including Steam's 100k/day limit and live STRATZ/OpenDota headers).
 
 ### 2. The model
 
@@ -106,74 +106,74 @@ The model is a Transformer in two stages: first it predicts the match as a whole
 
 #### Input
 
-Each of the ten slots is a hero and a position embedding summed together (side-neutral in Stage 1), prepended with a learned `cls_token` (11 tokens total). A 2-layer side-equivariant Transformer (6 attention heads, width 192, FFN 384) passes messages with learned same-team, opponent, self, and CLS relative attention biases instead of an absolute Radiant/Dire token, while masking out empty slots cleanly. That keeps Stage-1 evaluations consistent when Radiant and Dire are swapped.
+Each of the ten slots is a hero and a position embedding summed together (side-neutral in Stage 1), prepended with a learned `cls_token` (11 tokens total). A 2-layer side-equivariant Transformer (6 attention heads, width 192, default FFN 512; exact deployed dimensions live in `model_config.json`) passes messages with learned same-team, opponent, lane-partner, direct-lane-opponent, self, and CLS relative attention biases instead of an absolute Radiant/Dire token, while masking out empty slots. That keeps Stage-1 evaluations consistent when Radiant and Dire are swapped.
 
 #### Stage 1: the match
 
 | What | How it's computed |
 |---|---|
-| **Win** | An L2-regularized Bilinear Factorization Machine (hero and hero×role biases, teammate synergy factors, antisymmetric counter factors, and a stronger-side offset) plus a bounded (`tanh`) antisymmetric Transformer residual for higher-order team-comp synergies, calibrated on validation with scalar temperature scaling before Stage 2 runs. |
+| **Win** | An L2-regularized Bilinear Factorization Machine (hero and hero×role biases, teammate synergy factors, antisymmetric overall and direct-lane counter factors, and a map-side (Radiant/Dire) bias) plus a bounded (`tanh`) antisymmetric Transformer residual for higher-order team-comp synergies, calibrated on validation with scalar temperature scaling before Stage 2 runs. |
 | **Duration** | Three numbers: a lower bound, a typical value, and an upper bound, pooled symmetrically so team swaps don't shift match length. |
-| **Lanes** | A shared mirror safelane-vs-offlane head (shared across Top and Bot) plus an antisymmetric/symmetric Mid head predict STRATZ's 5 ordinal lane levels (stomp / win / tie) and collapse them into three calibrated probabilities: Radiant wins, even, Dire wins. |
+| **Lanes** | A mirror safelane-vs-offlane head shared across Top and Bot plus an antisymmetric/symmetric Mid head predict STRATZ's 5 ordinal lane levels (stomp / win / tie), calibrate them with scalar `lane_temperature`, and collapse them into three probabilities: Radiant wins, even, Dire wins. |
 | **Leads at 10:00** | Antisymmetric gold and XP difference between the teams. |
 
 #### Stage 2: each hero
 
-The Stage-1 forecast turns into a short vector for each slot from that slot's own team's point of view ("we're expected to win at 58%, my lane is probably lost, the game is around 40 minutes"). Dedicated Stage-2 hero and position embeddings (with nonlinear hero×role fusion for flex picks) are fused with the detached Stage-1 draft summary, modulated through FiLM, and refined by a 2-layer Stage-2 Transformer with learned same-team, opponent, and self relative attention biases before the hero heads run.
+The Stage-1 forecast becomes a short vector per slot from that team's perspective ("we're expected to win at 58%, my lane is probably lost, the game is around 40 minutes"). Dedicated Stage-2 hero and position embeddings (with nonlinear hero×role mixing for flex picks) are combined with the detached Stage-1 draft summary, modulated by the scenario via FiLM, and refined by a 3-layer Stage-2 Transformer with learned same-team, opponent, lane-partner, direct-lane-opponent, and self relative attention biases before the hero heads run.
 
 The Match pace buttons on the site plug straight into this spot. They replace the predicted duration with the user's selected pace, and the Stage-2 encoder + item decoder re-evaluate.
 
-Items are generated by a separate small decoder (2 layers), one at a time, like words in a sentence. Each next item looks at what's already bought and at the whole draft. Along with each item it predicts the minute of purchase.
+Items are generated by a separate small decoder (3 layers by default), one at a time, like words in a sentence. Each next item looks at what's already bought and at the whole draft. Along with each item it predicts the minute of purchase.
 
-### 3. Training: what the model gets penalised for
+### 3. Training: what the model gets penalized for
 
 Each output has its own loss. Before anything is added up, values are brought to a comparable scale (minutes in tens, gold in thousands, damage per minute in hundreds). Otherwise hero damage, measured in tens of thousands, would drown out everything else.
 
 **Win.** The model outputs a probability. The penalty is log loss with 1% label smoothing, paired with decoupled active-batch L2 regularization on the Bilinear FM biases and pairwise synergy/counter factors so rare matchups don't overfit into extreme odds.
 
-**Duration.** Pinball loss, a separate one for each of the three numbers. For the lower bound, overshooting costs three times more than undershooting. For the upper bound it's the reverse, and the middle number is penalised symmetrically. As a result, about half of real games land inside the predicted window, and the window gets wider for drafts where the outcome is less clear.
+**Duration.** Pinball loss, a separate one for each of the three numbers. For the lower bound, overshooting costs three times more than undershooting. For the upper bound it's the reverse, and the middle number is penalized symmetrically. As a result, about half of real games land inside the predicted window, and the window gets wider for drafts where the outcome is less clear.
 
 **Lanes.** Multi-class log loss blending the collapsed 3-class probabilities (`Radiant / Even / Dire`) with STRATZ's full 5-class ordinal outcome labels (stomp vs. regular win vs. tie), plus a squared-CDF EMD term. Lanes STRATZ has no result for are skipped.
 
-**Leads at 10:00.** Huber loss on the gold and XP gap in thousands. Small errors are penalised quadratically, large ones linearly, so a single match with an 8k lead doesn't pull the whole model towards itself. If a match has no leads data, that term is skipped.
+**Leads at 10:00.** Huber loss on the gold and XP gap in thousands. Small errors are penalized quadratically, large ones linearly, so a single match with an 8k lead doesn't pull the whole model toward itself. If a match has no leads data, that term is skipped.
 
 **Damage and healing per minute.** Also Huber, but each stat has its own scale. For tower damage and healing the quadratic zone is wider: most heroes have nearly zero there, and a regular loss would teach the model to always answer "zero".
 
-**Share of team total.** For each team, the model gives a split of damage, tower damage, damage taken and healing across its five heroes, adding up to 100%. The penalty is KL divergence between the predicted split and the real one.
+**Share of team total.** For each team, the model gives a split of damage, tower damage, damage taken, and healing across its five heroes, adding up to 100%. The penalty is KL divergence between the predicted split and the real one.
 
-**Economy and K/D/A.** GPM, XPM, last hits per minute, and kills, deaths and assists per 10 minutes, each as a range with pinball loss, the same as duration. The per-10-minute form lets the site rescale them to any game length.
+**Economy and K/D/A.** GPM, XPM, last hits per minute, and kills, deaths, and assists per 10 minutes, each as a range with pinball loss, the same as duration. The per-10-minute form lets the site rescale them to any game length.
 
 **Skills.** At each of the 18 levels the model chooses among this hero's abilities and attributes (with talents selected independently at levels 10, 15, 20, and 25). Other heroes' abilities are masked out completely. A causal attention block lets each level see earlier picks, and the loss combines per-level cross-entropy with a soft cumulative rank-cap penalty (handling hero-specific exceptions like Invoker or Meepo). The site then enforces exact game rules: ultimate at 6/12/18 and ability rank ceilings.
 
 **Talents.** Left or right on each of the four tiers, cross-entropy.
 
-**Items.** Cross-entropy on the next item, plus Huber on its purchase minute with a monotonicity penalty. At inference, `<EOS>` stopping thresholds are tuned per position on validation and stored in `model_config.json`. Only key items count: finished items from 800 gold and up, plus Blink, Shard, Rapier, Moon Shard and Ghost Scepter. Consumables are dropped, Dagon levels are merged into one, and components that auto-combined into an item within 5 seconds are removed.
+**Items.** Cross-entropy on the next item, plus Huber on its purchase minute with a monotonicity penalty. Per-position `<EOS>` stopping thresholds are tuned on validation, stored in `model_config.json`, and applied at inference. Only key items count: finished items from 800 gold and up, plus Blink, Shard, Rapier, Moon Shard, and Ghost Scepter. Consumables are dropped, upgrade variants (Dagon 2–5, Boots of Travel 2, and Aghanim's Blessing) are merged into their base items, and components that auto-combined into an item within 5 seconds are removed.
 
 #### Winners' builds vs. honest stats
 
-Items, skills and talents are **recommendations**, so the losing team's builds count with weight 0.35. The model learns mostly from builds that won, but still sees losing games for rarely picked heroes.
+Items, skills, and talents are **recommendations**, so the losing team's builds count with weight 0.35. The model learns mostly from builds that won, but still sees losing games for rarely picked heroes.
 
-Duration, economy, damage and item timings are **forecasts**, so they're trained on everyone equally. Otherwise a hero in a bad draft would get projections that are too rosy.
+Duration, economy, damage, and item timings are **forecasts**, so they're trained on everyone equally. Otherwise a hero in a bad draft would get projections that are too rosy.
 
 #### Training schedule
 
-1. **Phase one**: only the Stage-1 backbone, Bilinear FM and match-level heads, trained on pruned Stage-1 tensors with early stopping. By default Stage 1 takes 35% of total epochs (7 of 20); the Colab notebook sets an explicit `stage1_epochs` override.
-2. Then the best Phase-one checkpoint has its scalar `win_temperature` fitted on validation NLL and is **frozen**, so Stage-2 gradients can never corrupt Stage-1 calibration.
-3. **Phase two**: dedicated Stage-2 backbone, hero heads and the item decoder, with early stopping. At first they're often given the true game situation instead of the predicted one (true result, true lanes). That share decays from 50% down to 0% over training, so by the end the model relies on its own forecasts. True duration with slight noise is mixed in throughout, so the Match pace buttons keep having an effect.
+1. **Phase one**: only the Stage-1 backbone, Bilinear FM, and match-level heads, trained on pruned Stage-1 tensors with early stopping. By default Stage 1 takes 35% of total epochs (7 of 20); the Colab notebook enables `auto_schedule`, which scales batch size and Phase-1/Phase-2 epoch budgets to the dataset size.
+2. Next, scalar `win_temperature` and `lane_temperature` are fitted on validation NLL for the best Phase-one checkpoint, and Stage 1 is **frozen** so Stage-2 gradients cannot corrupt its calibration.
+3. **Phase two**: dedicated Stage-2 backbone, hero heads, and the item decoder, with early stopping and EMA weight evaluation. At first they're often given the true game situation instead of the predicted one (true result, true lanes). That share decays from 50% down to 0% over training, so by the end the model relies on its own forecasts. True duration with slight noise is mixed in throughout, so the Match pace buttons keep having an effect.
 
-Optimiser: AdamW (separate LR and weight-decay groups for the Bilinear FM and Transformers) with warmup and cosine decay, mixed precision, gradient clipping, compact `int16` tensor storage, and GPU tensor caching when VRAM allows. Exact hyperparameters live in `training/config.py` and `training/d2oracle_train.ipynb`.
+Optimizer: AdamW (separate LR and weight-decay groups for the Bilinear FM and Transformers, excluding 1D biases and LayerNorm weights from decay) with warmup and cosine decay, mixed precision, gradient clipping, compact `int16`/`int8`/`bool` tensor storage, and GPU tensor caching when VRAM allows. Exact hyperparameters live in `training/config.py` and `training/d2oracle_train.ipynb`.
 
 #### How quality is checked
 
-The newest 10% of matches go to validation. The split is by date, duplicates are removed by `match_id`, and the code fails if the same match ends up on both sides. Tracked metrics: win accuracy, ROC-AUC, ECE and Brier score, mean error in minutes for duration, lane accuracy, mean error in gold and XP at 10:00, error in GPM/XPM/damage, accuracy of next item and of skill at each level, raw skill rank legality, and error in item purchase minute. Pro and pub matches are also reported separately.
+The newest 10% of matches go to validation. The split is by date, duplicates are removed by `match_id`, and the code fails if the same match ends up on both sides. Tracked metrics: win accuracy, ROC-AUC, ECE and Brier score, mean error in minutes for duration, lane accuracy, mean error in gold and XP at 10:00, error and interval coverage for GPM/XPM/KDA and damage, next-item accuracy and greedy item-set F1, skill accuracy at each level, raw skill rank legality, and error in item purchase minute. Pro and pub matches are also reported separately.
 
 ### 4. On the site
 
-The trained model is exported to ONNX (opset 17) as two files: the encoder (~9.6 MB) and the item decoder (~4.1 MB). Together with `vocab.json` (~0.5 MB) the bundle is ~13.5 MiB (`13.48` MiB in `model_config.json`), and the browser downloads it once.
+The trained model is exported to ONNX (opset 17) as two files: the encoder (~9.1 MiB) and the item decoder (~3.9 MiB). Together with `vocab.json` (~0.5 MiB), the bundle is ~13.5 MiB total, and the browser downloads it once.
 
-The site is a static React + TypeScript app built with Vite, hosted on GitHub Pages. Inference happens on your device via `onnxruntime-web` in single-threaded WebAssembly, so it doesn't need special server headers and works on plain static hosting. Nothing is sent to a server.
+The site is a static React + TypeScript app built with Vite, hosted on GitHub Pages. Inference happens on your device via `onnxruntime-web` in single-threaded WebAssembly, so it doesn't need special server headers and works on plain static hosting. Your draft never leaves your browser.
 
-To make the model export cleanly and run in the browser, attention is written out as plain matrix multiplications, with no fused PyTorch kernels or recurrent layers. After each export, `verify_onnx.py` checks that PyTorch and ONNX Runtime give the same numbers. The browser also checks the schema versions of the model, the vocabulary and the dataset, and refuses to start on a mismatched set instead of quietly giving nonsense.
+To make the model export cleanly and run in the browser, attention is written out as plain matrix multiplications, with no fused PyTorch kernels or recurrent layers. After each export, `verify_onnx.py` checks that PyTorch and ONNX Runtime give the same numbers. The browser also checks the schema versions of the model, the vocabulary, and the dataset, and refuses to start on a mismatched set instead of quietly giving nonsense.
 
 The draft is saved in the page URL, so you can share a link.
 
@@ -185,9 +185,11 @@ The draft is saved in the page URL, so you can share a link.
 d2oracle/
 ├── shared/            # constants, Parquet schema, Valve Datafeed & vocab.json builder
 ├── collector/         # collector service
+│   ├── cli.py             # CLI entrypoint and argument parsing
 │   ├── config.py          # pydantic settings and rate-limit ceilings
 │   ├── db.py              # SQLite WAL queues, match buffer, repair state
-│   ├── main.py            # CLI entrypoint and orchestration loop
+│   ├── main.py            # CollectorRunner orchestration loop
+│   ├── ingestion.py       # match/batch ingestion and Steam/OpenDota enrichment
 │   ├── discovery.py       # Steam/OpenDota live, pro/explorer, public, BFS, leaderboard discovery
 │   ├── validator.py       # Steam+STRATZ merge, filters, Parquet rows
 │   ├── validator_common.py    # shared validation and upgrade-alignment helpers
@@ -203,12 +205,14 @@ d2oracle/
 │   ├── losses.py
 │   ├── dataset.py
 │   ├── train.py
+│   ├── checkpointing.py
 │   ├── calibration.py
 │   ├── diagnostics.py
 │   ├── export_onnx.py
 │   ├── verify_onnx.py
 │   └── d2oracle_train.ipynb
 ├── web/               # website (React + Vite + onnxruntime-web)
+│   ├── scripts/           # fetch-models.mjs (weights download), sync-ort.mjs (WASM runtime copy)
 │   └── tests/             # frontend unit tests
 ├── deploy/            # Dockerfile, docker-compose, systemd unit for the collector
 └── tests/             # Python tests
@@ -222,7 +226,7 @@ You'll need Python 3.11+ and [uv](https://docs.astral.sh/uv/). For the site you'
 
 ```bash
 uv sync
-cp .env.example .env   # add STEAM_API_KEY and HF_TOKEN (plus STRATZ_TOKEN for hybrid mode)
+cp .env.example .env   # add HF_TOKEN, STRATZ_TOKEN for hybrid mode, and optional STEAM_API_KEY
 
 uv run d2oracle-collector --dry-run --no-upload   # ~20 matches, local only
 uv run d2oracle-collector                          # continuous collection
@@ -232,7 +236,7 @@ To run it as a service: `docker compose -f deploy/docker-compose.yml up -d`.
 
 **Training**
 
-The simplest option is to open `training/d2oracle_train.ipynb` in any Jupyter environment with a GPU. The notebook downloads the dataset from Hugging Face, trains the model, checks the export and packages the finished bundle for the site. Or from the command line:
+The simplest option is to open `training/d2oracle_train.ipynb` in any Jupyter environment with a GPU. The notebook downloads the dataset from Hugging Face, trains the model, checks the export, and packages the finished bundle for the site. Or from the command line:
 
 ```bash
 uv sync --extra train
@@ -244,11 +248,12 @@ uv run python -m training.train --epochs 20
 ```bash
 cd web
 npm install
-npm run dev     # dev server
-npm run build   # build into web/dist
+npm run fetch-models   # download and verify ONNX weights from GitHub Releases
+npm run dev            # dev server
+npm run build          # build into web/dist
 ```
 
-The model files (`d2oracle_encoder.onnx`, `d2oracle_item_decoder.onnx`, `vocab.json`, `model_config.json`) go in `web/public/models/`.
+Metadata files (`vocab.json`, `model_config.json`, `weights-manifest.json`) are tracked in `web/public/models/`, while `npm run fetch-models` downloads and verifies `d2oracle_encoder.onnx` and `d2oracle_item_decoder.onnx` from GitHub Releases.
 
 **Checks**
 
@@ -257,7 +262,7 @@ uv run ruff check . && uv run ruff format --check .
 uv run pytest tests/ --ignore=tests/test_training_and_onnx.py   # collector & shared
 # Full suite (requires PyTorch / ONNX from the train extra):
 uv sync --extra train && uv run pytest
-cd web && npm run typecheck && npm test && npm run build
+cd web && npm run fetch-models && npm run typecheck && npm test && npm run build
 ```
 
 ## Thanks
