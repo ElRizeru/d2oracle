@@ -383,5 +383,133 @@ describe("liveMatches", () => {
       expect(requestedUrls.some((u) => u.endsWith("/api/matches/99100001"))).toBe(true);
       expect(requestedUrls.some((u) => u.endsWith("/api/matches/99100002"))).toBe(false);
     });
+
+    it("keeps all 5 picked heroes when a coach/observer occupies a team slot", () => {
+      const validHeroes = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+      const [match] = parseLiveTournamentMatches(
+        [
+          {
+            match_id: "99200001",
+            league_id: 20635,
+            deactivate_time: 0,
+            team_name_radiant: "Team X",
+            team_name_dire: "Team Y",
+            game_time: 500,
+            players: [
+              { account_id: 100, hero_id: 0, team_slot: 1, team: 0, name: "Coach" },
+              { account_id: 1, hero_id: 1, team_slot: 2, team: 0, name: "P1" },
+              { account_id: 2, hero_id: 2, team_slot: 3, team: 0, name: "P2" },
+              { account_id: 3, hero_id: 3, team_slot: 4, team: 0, name: "P3" },
+              { account_id: 4, hero_id: 4, team_slot: 5, team: 0, name: "P4" },
+              { account_id: 5, hero_id: 5, team_slot: 0, team: 0, name: "P5" },
+              { account_id: 6, hero_id: 6, team_slot: 1, team: 1 },
+              { account_id: 7, hero_id: 7, team_slot: 2, team: 1 },
+              { account_id: 8, hero_id: 8, team_slot: 3, team: 1 },
+              { account_id: 9, hero_id: 9, team_slot: 4, team: 1 },
+              { account_id: 10, hero_id: 10, team_slot: 5, team: 1 },
+            ],
+          },
+        ],
+        {},
+        validHeroes,
+      );
+
+      expect(match!.pickedCount).toBe(10);
+      expect(match!.isDraftComplete).toBe(true);
+      expect(match!.radiantPlayers.map((p) => p?.heroId).sort((a, b) => a! - b!)).toEqual([
+        1, 2, 3, 4, 5,
+      ]);
+    });
+
+    it("skips /api/matches fallback when Day-0 hero makes pickedCount 9 but rawPickedCount is 10, and stops logo pool on 429", async () => {
+      const heroIds = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+      const heroesById: Record<string, HeroMeta> = Object.fromEntries(
+        heroIds.map((id) => [
+          String(id),
+          {
+            id,
+            idx: id,
+            short_name: `hero_${id}`,
+            display_name: `Hero ${id}`,
+            primary_attr: "str",
+            attack_type: "Melee",
+            roles: [],
+            img: null,
+            icon: null,
+            skill_ability_ids: [],
+            talent_tiers: { "10": [], "15": [], "20": [], "25": [] },
+          },
+        ]),
+      );
+
+      const requestedUrls: string[] = [];
+      const mockFetch = vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        if (url.endsWith("/api/live")) {
+          return new Response(
+            JSON.stringify([
+              {
+                match_id: "99300001",
+                league_id: 19944,
+                deactivate_time: 0,
+                team_id_radiant: 9101,
+                team_id_dire: 9102,
+                team_name_radiant: "A",
+                team_name_dire: "B",
+                game_time: 600,
+                players: [
+                  { account_id: 1, hero_id: 1, team_slot: 1, team: 0 },
+                  { account_id: 2, hero_id: 2, team_slot: 2, team: 0 },
+                  { account_id: 3, hero_id: 3, team_slot: 3, team: 0 },
+                  { account_id: 4, hero_id: 4, team_slot: 4, team: 0 },
+                  { account_id: 5, hero_id: 999, team_slot: 5, team: 0 }, // Day-0 unknown hero
+                  { account_id: 6, hero_id: 5, team_slot: 1, team: 1 },
+                  { account_id: 7, hero_id: 6, team_slot: 2, team: 1 },
+                  { account_id: 8, hero_id: 7, team_slot: 3, team: 1 },
+                  { account_id: 9, hero_id: 8, team_slot: 4, team: 1 },
+                  { account_id: 10, hero_id: 9, team_slot: 5, team: 1 },
+                ],
+              },
+              {
+                match_id: "99300002",
+                league_id: 19944,
+                deactivate_time: 0,
+                team_id_radiant: 9103,
+                team_id_dire: 9104,
+                team_name_radiant: "C",
+                team_name_dire: "D",
+                game_time: 600,
+                players: [
+                  { account_id: 11, hero_id: 1, team_slot: 1, team: 0 },
+                  { account_id: 12, hero_id: 2, team_slot: 2, team: 0 },
+                  { account_id: 13, hero_id: 3, team_slot: 3, team: 0 },
+                  { account_id: 14, hero_id: 4, team_slot: 4, team: 0 },
+                  { account_id: 15, hero_id: 5, team_slot: 5, team: 0 },
+                  { account_id: 16, hero_id: 6, team_slot: 1, team: 1 },
+                  { account_id: 17, hero_id: 7, team_slot: 2, team: 1 },
+                  { account_id: 18, hero_id: 8, team_slot: 3, team: 1 },
+                  { account_id: 19, hero_id: 9, team_slot: 4, team: 1 },
+                  { account_id: 20, hero_id: 999, team_slot: 5, team: 1 },
+                ],
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/api/proMatches")) {
+          return new Response(JSON.stringify({ error: "rate limited" }), { status: 200 });
+        }
+        if (url.includes("/api/teams/")) {
+          return new Response("too many requests", { status: 429 });
+        }
+        return new Response("not found", { status: 404 });
+      });
+      vi.stubGlobal("fetch", mockFetch);
+
+      const matches = await fetchLiveTournamentMatches(heroesById);
+      expect(matches).toHaveLength(2);
+      expect(requestedUrls.some((u) => u.includes("/api/matches/"))).toBe(false);
+    });
   });
 });

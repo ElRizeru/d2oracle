@@ -150,7 +150,7 @@ describe("model bundle cache busting", () => {
   it("includes game version, encoder arch, and trained timestamp in versioned asset URLs", () => {
     const cfg = makeModelConfig();
     const key = makeCacheVersionKey(cfg);
-    expect(key).toBe("192_a5_2026-12-05T22:03:58.497980+00:00");
+    expect(key).toBe(`192_a${EXPECTED_ENCODER_ARCH_VERSION}_2026-12-05T22:03:58.497980+00:00`);
 
     const url = makeVersionedCacheUrl("https://example.com/models/d2oracle_encoder.onnx", key);
     expect(url).toBe(
@@ -269,8 +269,7 @@ describe("model bundle cache busting", () => {
 
     const createSpy = vi
       .spyOn(ort.InferenceSession, "create")
-      .mockRejectedValueOnce(new Error("corrupted onnx"))
-      .mockResolvedValueOnce({ release: vi.fn() } as unknown as ort.InferenceSession);
+      .mockRejectedValueOnce(new Error("corrupted onnx"));
 
     await expect(
       loadOracleSessions(
@@ -285,7 +284,7 @@ describe("model bundle cache busting", () => {
       ),
     ).rejects.toThrow(/corrupted onnx/);
 
-    expect(createSpy).toHaveBeenCalledTimes(2);
+    expect(createSpy).toHaveBeenCalledTimes(1);
     const expectedEncUrl = makeVersionedCacheUrl(`${baseUrl}/d2oracle_encoder.onnx`, versionKey);
     const expectedDecUrl = makeVersionedCacheUrl(
       `${baseUrl}/d2oracle_item_decoder.onnx`,
@@ -299,5 +298,130 @@ describe("model bundle cache busting", () => {
     // Corrupted binaries must not remain cached under the new versionKey.
     expect(stores.get(MODEL_CACHE_NAME)?.has(expectedEncUrl)).toBe(false);
     expect(stores.get(MODEL_CACHE_NAME)?.has(expectedDecUrl)).toBe(false);
+  });
+
+  it("releases the first WASM session on partial failure and never caches the corrupted encoder", async () => {
+    const { mockCaches, stores } = createMockCacheStorage();
+    vi.stubGlobal("caches", mockCaches);
+
+    const cfg = makeModelConfig();
+    const vocab = makeVocab(192, "7.42a");
+    const versionKey = makeCacheVersionKey(cfg);
+    const baseUrl = "https://cache-test.invalid/partial-release";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 })),
+    );
+
+    const decoderRelease = vi.fn(async () => {});
+    const createSpy = vi
+      .spyOn(ort.InferenceSession, "create")
+      .mockResolvedValueOnce({ release: decoderRelease } as unknown as ort.InferenceSession)
+      .mockRejectedValueOnce(new Error("corrupted encoder onnx"));
+
+    await expect(
+      loadOracleSessions(
+        {
+          baseUrl,
+          vocab,
+          modelConfig: cfg,
+          heroesList: [],
+          cacheVersionKey: versionKey,
+        },
+        false,
+      ),
+    ).rejects.toThrow(/corrupted encoder onnx/);
+
+    expect(createSpy).toHaveBeenCalledTimes(2);
+    expect(decoderRelease).toHaveBeenCalledTimes(1);
+
+    const expectedEncUrl = makeVersionedCacheUrl(`${baseUrl}/d2oracle_encoder.onnx`, versionKey);
+    expect(stores.get(MODEL_CACHE_NAME)?.has(expectedEncUrl)).toBe(false);
+  });
+
+  it("does not poison CacheStorage when a 200 response returns HTML instead of JSON", async () => {
+    const { mockCaches, stores } = createMockCacheStorage();
+    vi.stubGlobal("caches", mockCaches);
+
+    const cfg = makeModelConfig();
+    const versionKey = makeCacheVersionKey(cfg);
+    const baseUrl = "https://cache-test.invalid/html-200";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("model_config.json")) {
+          return new Response(JSON.stringify(cfg), { status: 200 });
+        }
+        return new Response("<!doctype html><html><body>Fallback</body></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html" },
+        });
+      }),
+    );
+
+    await expect(loadOracleMetadata(baseUrl, false)).rejects.toThrow();
+
+    const vocabCacheUrl = makeVersionedCacheUrl(`${baseUrl}/vocab.json`, versionKey);
+    expect(stores.get(MODEL_CACHE_NAME)?.has(vocabCacheUrl)).toBe(false);
+  });
+
+  it("canonicalizes https:// base URLs to match CacheStorage keys and isolates in-flight bundle versions", async () => {
+    const { mockCaches, stores } = createMockCacheStorage();
+    vi.stubGlobal("caches", mockCaches);
+
+    const cfg = makeModelConfig();
+    const vocab = makeVocab(192, "7.42a");
+    const versionKey = makeCacheVersionKey(cfg);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("model_config.json")) {
+          return new Response(JSON.stringify(cfg), { status: 200 });
+        }
+        if (url.includes("vocab.json")) {
+          return new Response(JSON.stringify(vocab), { status: 200 });
+        }
+        return new Response(new Uint8Array([9, 8, 7]), { status: 200 });
+      }),
+    );
+
+    const meta = await loadOracleMetadata(
+      "HTTPS://Cache-Test.Invalid:443/old/../canonical///",
+      false,
+    );
+    expect(meta.baseUrl).toBe("https://cache-test.invalid/canonical");
+    const canonicalVocabUrl = makeVersionedCacheUrl(
+      "https://cache-test.invalid/canonical/vocab.json",
+      versionKey,
+    );
+    expect(stores.get(MODEL_CACHE_NAME)?.has(canonicalVocabUrl)).toBe(true);
+
+    let resolveFirstSession!: (s: ort.InferenceSession) => void;
+    const firstSessionPromise = new Promise<ort.InferenceSession>((resolve) => {
+      resolveFirstSession = resolve;
+    });
+    const makeFakeSession = (tag: string) =>
+      ({ tag, release: vi.fn(async () => {}) }) as unknown as ort.InferenceSession;
+
+    vi.spyOn(ort.InferenceSession, "create")
+      .mockReturnValueOnce(firstSessionPromise)
+      .mockResolvedValueOnce(makeFakeSession("v2-dec"))
+      .mockResolvedValueOnce(makeFakeSession("v2-enc"))
+      .mockResolvedValueOnce(makeFakeSession("v1-enc"));
+
+    const pV1 = loadOracleSessions({ ...meta, cacheVersionKey: "v1_key" }, false);
+    const pV2 = loadOracleSessions({ ...meta, cacheVersionKey: "v2_key" }, false);
+
+    const bundleV2 = await pV2;
+    expect(bundleV2.cacheVersionKey).toBe("v2_key");
+
+    resolveFirstSession(makeFakeSession("v1-dec"));
+    const bundleV1 = await pV1;
+    expect(bundleV1.cacheVersionKey).toBe("v1_key");
   });
 });

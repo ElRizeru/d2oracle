@@ -8,7 +8,7 @@ const EMPTY_ULT_LEVEL_CHECKPOINTS: ReadonlySet<number> = new Set();
 
 export const LEVELS_1_TO_18: readonly number[] = Array.from({ length: 18 }, (_, i) => i + 1);
 
-export interface PositionedTimelineItem {
+interface PositionedTimelineItem {
   item: PredictedItem;
   leftPct: number;
   tierRow: 0 | 1;

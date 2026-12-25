@@ -3,6 +3,8 @@ import {
   forwardRef,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -22,15 +24,21 @@ export interface TooltipPayload {
 }
 
 interface TooltipData extends TooltipPayload {
+  anchorEl: HTMLElement;
   x: number;
   yTop: number;
   yBottom: number;
+  pinnedByTouch: boolean;
 }
 
 export interface FloatingTooltipHandle {
   showFromElement: (el: HTMLElement, data: TooltipPayload) => void;
+  toggleFromTouch: (el: HTMLElement, data: TooltipPayload) => void;
   hide: () => void;
 }
+
+const VIEWPORT_MARGIN = 10;
+const STICKY_HEADER_CLEARANCE = 62;
 
 export function renderSlashBreakText(text: string): ReactNode {
   if (!text.includes("/")) {
@@ -52,6 +60,10 @@ export function renderSlashBreakText(text: string): ReactNode {
 export const FloatingTooltipOverlay = forwardRef<FloatingTooltipHandle>(
   function FloatingTooltipOverlay(_props, ref) {
     const [tooltip, setTooltip] = useState<TooltipData | null>(null);
+    const tipRef = useRef<HTMLDivElement | null>(null);
+    const [coords, setCoords] = useState<{ left: number; top: number; below: boolean } | null>(
+      null,
+    );
 
     useImperativeHandle(
       ref,
@@ -60,17 +72,58 @@ export const FloatingTooltipOverlay = forwardRef<FloatingTooltipHandle>(
           const rect = el.getBoundingClientRect();
           setTooltip({
             ...data,
+            anchorEl: el,
             x: rect.left + rect.width / 2,
             yTop: rect.top,
             yBottom: rect.bottom,
+            pinnedByTouch: false,
+          });
+        },
+        toggleFromTouch(el: HTMLElement, data: TooltipPayload) {
+          setTooltip((prev) => {
+            if (prev && prev.pinnedByTouch && prev.anchorEl === el) {
+              return null;
+            }
+            const rect = el.getBoundingClientRect();
+            return {
+              ...data,
+              anchorEl: el,
+              x: rect.left + rect.width / 2,
+              yTop: rect.top,
+              yBottom: rect.bottom,
+              pinnedByTouch: true,
+            };
           });
         },
         hide() {
-          setTooltip(null);
+          setTooltip((prev) => (prev?.pinnedByTouch ? prev : null));
         },
       }),
       [],
     );
+
+    useLayoutEffect(() => {
+      if (!tooltip || typeof window === "undefined") {
+        setCoords(null);
+        return;
+      }
+      const el = tipRef.current;
+      const tipWidth = el ? el.offsetWidth : tooltip.talents?.length ? 520 : 280;
+      const tipHeight = el ? el.offsetHeight : tooltip.talents?.length ? 190 : 84;
+
+      const halfWidth = Math.min(tipWidth / 2 + VIEWPORT_MARGIN, window.innerWidth / 2);
+      const clampedX = Math.max(halfWidth, Math.min(window.innerWidth - halfWidth, tooltip.x));
+
+      const spaceAbove = tooltip.yTop - STICKY_HEADER_CLEARANCE;
+      const spaceBelow = window.innerHeight - tooltip.yBottom - VIEWPORT_MARGIN;
+      const below = spaceAbove < tipHeight + 8 && spaceBelow >= spaceAbove;
+      const rawTop = below ? tooltip.yBottom + 8 : tooltip.yTop - 8;
+      const clampedTop = below
+        ? Math.min(rawTop, Math.max(STICKY_HEADER_CLEARANCE, window.innerHeight - tipHeight - VIEWPORT_MARGIN))
+        : Math.max(STICKY_HEADER_CLEARANCE + tipHeight, rawTop);
+
+      setCoords({ left: clampedX, top: clampedTop, below });
+    }, [tooltip]);
 
     useEffect(() => {
       if (!tooltip) return;
@@ -80,13 +133,22 @@ export const FloatingTooltipOverlay = forwardRef<FloatingTooltipHandle>(
           setTooltip(null);
         }
       };
+      const onPointerDown = (e: PointerEvent) => {
+        const target = e.target as Node | null;
+        if (target && tooltip.anchorEl.contains(target)) {
+          return;
+        }
+        setTooltip(null);
+      };
       window.addEventListener("scroll", clear, { passive: true, capture: true });
       window.addEventListener("resize", clear, { passive: true });
       window.addEventListener("keydown", onKeyDown);
+      document.addEventListener("pointerdown", onPointerDown);
       return () => {
         window.removeEventListener("scroll", clear, true);
         window.removeEventListener("resize", clear);
         window.removeEventListener("keydown", onKeyDown);
+        document.removeEventListener("pointerdown", onPointerDown);
       };
     }, [tooltip]);
 
@@ -95,17 +157,19 @@ export const FloatingTooltipOverlay = forwardRef<FloatingTooltipHandle>(
     }
 
     const hasTalents = Boolean(tooltip.talents && tooltip.talents.length > 0);
-    const placeBelow = tooltip.yTop < (hasTalents ? 150 : 90);
-    const desiredPad = hasTalents ? 260 : 135;
-    const halfPad = Math.min(desiredPad, window.innerWidth / 2);
-    const clampedX = Math.max(halfPad, Math.min(window.innerWidth - halfPad, tooltip.x));
-    const anchorY = placeBelow ? tooltip.yBottom + 8 : tooltip.yTop - 8;
+    const placeBelow = coords ? coords.below : tooltip.yTop < (hasTalents ? 230 : 140);
+    const fallbackHalf = Math.min(hasTalents ? 270 : 150, window.innerWidth / 2);
+    const left = coords
+      ? coords.left
+      : Math.max(fallbackHalf, Math.min(window.innerWidth - fallbackHalf, tooltip.x));
+    const top = coords ? coords.top : placeBelow ? tooltip.yBottom + 8 : tooltip.yTop - 8;
 
     return (
       <div
+        ref={tipRef}
         className={`floating-tip ${placeBelow ? "is-below" : "is-above"} ${hasTalents ? "floating-tip--talents" : ""}`}
         role="tooltip"
-        style={{ left: `${clampedX}px`, top: `${anchorY}px` }}
+        style={{ left: `${left}px`, top: `${top}px` }}
       >
         {tooltip.kicker ? (
           <span className="floating-tip__kicker measured">{tooltip.kicker}</span>

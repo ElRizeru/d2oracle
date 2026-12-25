@@ -23,9 +23,22 @@ export const EOS_ITEM_ID = 2;
 const TALENT_TIERS: readonly (10 | 15 | 20 | 25)[] = [10, 15, 20, 25];
 const MASKED_LOGIT_THRESHOLD = -5000;
 
+export class ForecastCancelledError extends Error {
+  constructor() {
+    super("Draft forecast cancelled.");
+    this.name = "ForecastCancelledError";
+  }
+}
+
 interface ItemDecoderStepResult {
   logits: Float32Array;
   minutes: Float32Array;
+  dispose?: () => void;
+}
+
+function readLogit(logits: Float32Array, idx: number): number {
+  const v = logits[idx];
+  return v !== undefined && Number.isFinite(v) ? v : -Infinity;
 }
 
 export type ItemDecoderRunner = (
@@ -62,7 +75,7 @@ export function selectNextItemToken(
       if (tok === PAD_ITEM_ID || tok === bosId || picked.has(tok)) {
         continue;
       }
-      const s = stepLogits[vocabOffset + tok] ?? -Infinity;
+      const s = readLogit(stepLogits, vocabOffset + tok);
       if (tok >= 3 && s > -1e8) {
         hasCandidateItem = true;
       }
@@ -77,7 +90,7 @@ export function selectNextItemToken(
         if (tok === PAD_ITEM_ID || tok === bosId || picked.has(tok)) {
           continue;
         }
-        const s = stepLogits[vocabOffset + tok] ?? -Infinity;
+        const s = readLogit(stepLogits, vocabOffset + tok);
         if (s > -1e8) {
           const e = Math.exp(Math.max(-80, s - maxLogit));
           sumExp += e;
@@ -98,7 +111,7 @@ export function selectNextItemToken(
     if (tok === PAD_ITEM_ID || tok === bosId || picked.has(tok) || (tok === eosId && !allowEos)) {
       continue;
     }
-    let score = stepLogits[vocabOffset + tok] ?? -Infinity;
+    let score = readLogit(stepLogits, vocabOffset + tok);
     if (tok === eosId && eosPenalty !== 0) {
       score -= eosPenalty;
     }
@@ -136,7 +149,11 @@ export async function decodeItemsGreedy(
   eosPenalty: number = 0,
   maxMinute: number | null = null,
   eosStopProb: number | readonly number[] = 0,
+  isCancelled?: () => boolean,
 ): Promise<DecodedItemToken[][]> {
+  if (isCancelled?.()) {
+    throw new ForecastCancelledError();
+  }
   const effMaxMin = maxMinute !== null && maxMinute > 0 ? maxMinute : null;
   const numSlots = 10;
   const slotFrameSize = numSlots * dModel;
@@ -155,6 +172,9 @@ export async function decodeItemsGreedy(
   const seq: number[][] = Array.from({ length: numSlots }, () => [bosId]);
 
   for (let step = 0; step < maxSteps; step++) {
+    if (isCancelled?.()) {
+      throw new ForecastCancelledError();
+    }
     const activeSlots: number[] = [];
     for (let s = 0; s < numSlots; s++) {
       if (!finished[s]) {
@@ -182,7 +202,7 @@ export async function decodeItemsGreedy(
       }
     }
 
-    const { logits, minutes } = await runner(
+    const stepResult = await runner(
       batchMemory,
       activeBatch,
       dModel,
@@ -191,47 +211,54 @@ export async function decodeItemsGreedy(
       seqLen,
     );
 
-    const hasPerTokenMinutes = minutes.length >= activeBatch * seqLen * vocabSize;
+    try {
+      if (isCancelled?.()) {
+        throw new ForecastCancelledError();
+      }
+      const { logits, minutes } = stepResult;
+      const hasPerTokenMinutes = minutes.length >= activeBatch * seqLen * vocabSize;
 
-    for (let b = 0; b < activeBatch; b++) {
-      const s = activeSlots[b]!;
-      const logitOffset = (b * seqLen + (seqLen - 1)) * vocabSize;
-      const prevRow = seq[s]!.slice(1);
-      const slotEosStopProb = resolveEosStopProbForSlot(eosStopProb, s);
-      let nextTok = selectNextItemToken(
-        logits,
-        logitOffset,
-        vocabSize,
-        prevRow,
-        bosId,
-        eosId,
-        eosPenalty,
-        slotEosStopProb,
-      );
+      for (let b = 0; b < activeBatch; b++) {
+        const s = activeSlots[b]!;
+        const logitOffset = (b * seqLen + (seqLen - 1)) * vocabSize;
+        const slotEosStopProb = resolveEosStopProbForSlot(eosStopProb, s);
+        let nextTok = selectNextItemToken(
+          logits,
+          logitOffset,
+          vocabSize,
+          streamsHistory[s]!,
+          bosId,
+          eosId,
+          eosPenalty,
+          slotEosStopProb,
+        );
 
-      let predMin = 0;
-      if (nextTok === eosId) {
-        finished[s] = true;
-      } else {
-        const perTokIdx = logitOffset + nextTok;
-        const flatIdx = b * seqLen + (seqLen - 1);
-        const rawMin = hasPerTokenMinutes
-          ? (minutes[perTokIdx] ?? 0)
-          : (minutes[flatIdx] ?? 0);
-        const safeRawMin = sanitizeFinite(rawMin, lastMinute[s]!);
-        const monoMin = Math.max(lastMinute[s]!, safeRawMin);
-        if (step > 0 && effMaxMin !== null && monoMin > effMaxMin) {
-          nextTok = eosId;
+        let predMin = 0;
+        if (nextTok === eosId) {
           finished[s] = true;
         } else {
-          predMin = monoMin;
-          lastMinute[s] = predMin;
+          const perTokIdx = logitOffset + nextTok;
+          const flatIdx = b * seqLen + (seqLen - 1);
+          const rawMin = hasPerTokenMinutes
+            ? (minutes[perTokIdx] ?? 0)
+            : (minutes[flatIdx] ?? 0);
+          const safeRawMin = sanitizeFinite(rawMin, lastMinute[s]!);
+          const monoMin = Math.max(lastMinute[s]!, safeRawMin);
+          if (step > 0 && effMaxMin !== null && monoMin > effMaxMin) {
+            nextTok = eosId;
+            finished[s] = true;
+          } else {
+            predMin = monoMin;
+            lastMinute[s] = predMin;
+          }
         }
-      }
 
-      streamsHistory[s]!.push(nextTok);
-      streamsMinutes[s]!.push(predMin);
-      seq[s]!.push(nextTok);
+        streamsHistory[s]!.push(nextTok);
+        streamsMinutes[s]!.push(predMin);
+        seq[s]!.push(nextTok);
+      }
+    } finally {
+      stepResult.dispose?.();
     }
   }
 
@@ -292,17 +319,13 @@ export function getMaxUltRankForLevel(heroId: number, level: number): number {
   return level >= 18 ? 3 : level >= 12 ? 2 : level >= 6 ? 1 : 0;
 }
 
-export function getSkippedSkillLevel(_heroId: number): number | null {
-  return null;
-}
-
 function hasAnyUnmaskedLogit(
   logits: Float32Array,
   base: number,
   numClasses: number,
 ): boolean {
   for (let c = 0; c < numClasses; c++) {
-    if ((logits[base + c] ?? -Infinity) > MASKED_LOGIT_THRESHOLD) {
+    if (readLogit(logits, base + c) > MASKED_LOGIT_THRESHOLD) {
       return true;
     }
   }
@@ -320,17 +343,17 @@ function isLegacyShiftedSkillStream(
 ): boolean {
   if (heroId === 74) {
     for (let li = 0; li < 9; li++) {
-      if ((skillLogits[slotOffset + li * numSkillClasses + slotTalent] ?? -Infinity) > MASKED_LOGIT_THRESHOLD) {
+      if (readLogit(skillLogits, slotOffset + li * numSkillClasses + slotTalent) > MASKED_LOGIT_THRESHOLD) {
         return false;
       }
     }
     for (let li = 9; li < 18; li++) {
       const base = slotOffset + li * numSkillClasses;
-      const talLogit = skillLogits[base + slotTalent] ?? -Infinity;
+      const talLogit = readLogit(skillLogits, base + slotTalent);
       if (talLogit <= MASKED_LOGIT_THRESHOLD) continue;
-      let bestNonTalent = skillLogits[base + slotAttr] ?? -Infinity;
+      let bestNonTalent = readLogit(skillLogits, base + slotAttr);
       for (const s of levelableSlots) {
-        bestNonTalent = Math.max(bestNonTalent, skillLogits[base + s] ?? -Infinity);
+        bestNonTalent = Math.max(bestNonTalent, readLogit(skillLogits, base + s));
       }
       if (talLogit > bestNonTalent) {
         return true;
@@ -390,10 +413,10 @@ export function decodeSkillBuild1To18(
       const inT10 = li >= 9 && li <= 11 && !skippedTier10;
       const inT15 = li >= 14 && li <= 17 && !skippedTier15;
       if (inT10 || inT15) {
-        const talLogit = skillLogits[base + slotTalent] ?? -Infinity;
-        let bestNonTalent = skillLogits[base + slotAttr] ?? -Infinity;
+        const talLogit = readLogit(skillLogits, base + slotTalent);
+        let bestNonTalent = readLogit(skillLogits, base + slotAttr);
         for (const s of levelableSlotNums) {
-          const val = skillLogits[base + s] ?? -Infinity;
+          const val = readLogit(skillLogits, base + s);
           if (val > bestNonTalent) {
             bestNonTalent = val;
           }
@@ -439,7 +462,7 @@ export function decodeSkillBuild1To18(
 
     for (const entry of levelableEntries) {
       const s = entry.origSlotIdx;
-      if ((skillLogits[base + s] ?? -Infinity) <= MASKED_LOGIT_THRESHOLD) {
+      if (readLogit(skillLogits, base + s) <= MASKED_LOGIT_THRESHOLD) {
         continue;
       }
       const rank = counts[s] ?? 0;
@@ -465,7 +488,7 @@ export function decodeSkillBuild1To18(
     }
 
     const canTakeAttr =
-      (skillLogits[base + slotAttr] ?? -Infinity) > MASKED_LOGIT_THRESHOLD &&
+      readLogit(skillLogits, base + slotAttr) > MASKED_LOGIT_THRESHOLD &&
       (counts[slotAttr] ?? 0) < 7 &&
       (legalCandidates.length === 0 || level >= 6);
     if (canTakeAttr) {
@@ -477,11 +500,11 @@ export function decodeSkillBuild1To18(
       pool = [];
       for (const entry of levelableEntries) {
         const s = entry.origSlotIdx;
-        if ((skillLogits[base + s] ?? -Infinity) > MASKED_LOGIT_THRESHOLD) {
+        if (readLogit(skillLogits, base + s) > MASKED_LOGIT_THRESHOLD) {
           pool.push(s);
         }
       }
-      if ((skillLogits[base + slotAttr] ?? -Infinity) > MASKED_LOGIT_THRESHOLD) {
+      if (readLogit(skillLogits, base + slotAttr) > MASKED_LOGIT_THRESHOLD) {
         pool.push(slotAttr);
       }
       if (pool.length === 0) {
@@ -490,10 +513,10 @@ export function decodeSkillBuild1To18(
     }
 
     let chosen = pool[0]!;
-    let bestScore = skillLogits[base + chosen] ?? -Infinity;
+    let bestScore = readLogit(skillLogits, base + chosen);
     for (let i = 1; i < pool.length; i++) {
       const c = pool[i]!;
-      const score = skillLogits[base + c] ?? -Infinity;
+      const score = readLogit(skillLogits, base + c);
       if (score > bestScore) {
         bestScore = score;
         chosen = c;
@@ -584,8 +607,8 @@ export function decodeTalentChoices(
   abilitiesById: Record<string, AbilityMeta>,
 ): TalentChoice[] {
   return TALENT_TIERS.map((tier, tierIdx) => {
-    const left = talentLogits[slotOffset + tierIdx * 2] ?? 0;
-    const right = talentLogits[slotOffset + tierIdx * 2 + 1] ?? 0;
+    const left = readLogit(talentLogits, slotOffset + tierIdx * 2);
+    const right = readLogit(talentLogits, slotOffset + tierIdx * 2 + 1);
     const chosenSide: 0 | 1 = right > left ? 1 : 0;
 
     const rawIds = hero.talent_tiers[String(tier) as "10" | "15" | "20" | "25"] ?? [];
@@ -630,7 +653,7 @@ export function roundPercentagesTo100(probs: readonly number[]): number[] {
   const safe = probs.map((p) => Math.max(0, sanitizeFinite(p, 0)));
   const total = safe.reduce((acc, v) => acc + v, 0);
   if (total <= 0) {
-    return safe.map((_, i) => (i === 0 ? 100 : 0));
+    return safe.map(() => 0);
   }
   const scaled = safe.map((p) => (p / total) * 100);
   const floors = scaled.map((v) => Math.floor(v));
@@ -850,4 +873,3 @@ export function formatLead10m(leadValue: number): {
     label: `${teamName} +${magText}`,
   };
 }
-

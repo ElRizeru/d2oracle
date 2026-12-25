@@ -163,7 +163,7 @@ export interface PredictedItem {
 
 export interface SkillLevelStep {
   level: number;
-  kind: "ability" | "talent" | "attribute" | "empty";
+  kind: "ability" | "attribute";
   slotClass: number;
   abilityId: number | null;
   label: string;

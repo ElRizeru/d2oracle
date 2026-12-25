@@ -19,13 +19,8 @@ export function useMediaQuery(query: string): boolean {
       setMatches(event.matches);
     };
 
-    if (typeof mql.addEventListener === "function") {
-      mql.addEventListener("change", onChange);
-      return () => mql.removeEventListener("change", onChange);
-    }
-    // Safari < 14 fallback
-    mql.addListener(onChange);
-    return () => mql.removeListener(onChange);
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
   }, [query]);
 
   return matches;

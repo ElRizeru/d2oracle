@@ -1,21 +1,20 @@
 import {
   Fragment,
+  memo,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
   type FocusEvent,
+  type KeyboardEvent,
+  type MouseEvent,
   type PointerEvent,
 } from "react";
 import { ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
 
 import { getLevelableSkillEntries } from "../data/abilityDisplay";
-import {
-  formatHeroBuildText,
-  getUltCheckpointsForHero,
-  summarizeTeamCombat,
-} from "../data/buildFormatting";
+import { summarizeTeamCombat } from "../data/buildFormatting";
 import { ROLE_NAMES } from "../data/draftPresets";
 import { splitBootsAndCoreItems } from "../data/itemDisplay";
 import { useMediaQuery } from "../hooks/useMediaQuery";
@@ -53,8 +52,6 @@ type TeamFilter = "all" | "radiant" | "dire";
 type PrimaryTab = "builds" | "scoreboard" | "focus";
 type BuildsSubTab = "summary" | "timeline" | "abilities";
 
-export { formatHeroBuildText, getUltCheckpointsForHero };
-
 const DEFAULT_SHARES: RoundedCombatShares = {
   heroDamage: 0,
   towerDamage: 0,
@@ -62,7 +59,7 @@ const DEFAULT_SHARES: RoundedCombatShares = {
   healing: 0,
 };
 
-export function BuildInspector({
+export const BuildInspector = memo(function BuildInspector({
   prediction,
   vocab,
 }: BuildInspectorProps) {
@@ -72,6 +69,7 @@ export function BuildInspector({
   const [selectedSlotIdx, setSelectedSlotIdx] = useState<number>(0);
   const [expandedSlotIdx, setExpandedSlotIdx] = useState<number | null>(null);
   const tooltipRef = useRef<FloatingTooltipHandle | null>(null);
+  const focusTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const isMobile = useMediaQuery("(max-width: 56rem)");
 
   const hideTooltip = useCallback(() => {
@@ -87,9 +85,22 @@ export function BuildInspector({
 
   const bindTip = useCallback(
     (data: TooltipPayload) => ({
-      onPointerEnter: (e: PointerEvent<HTMLElement>) =>
-        tooltipRef.current?.showFromElement(e.currentTarget, data),
-      onPointerLeave: () => tooltipRef.current?.hide(),
+      onPointerEnter: (e: PointerEvent<HTMLElement>) => {
+        if (e.pointerType !== "touch") {
+          tooltipRef.current?.showFromElement(e.currentTarget, data);
+        }
+      },
+      onPointerLeave: (e: PointerEvent<HTMLElement>) => {
+        if (e.pointerType !== "touch") {
+          tooltipRef.current?.hide();
+        }
+      },
+      onClick: (e: MouseEvent<HTMLElement>) => {
+        if (typeof window !== "undefined" && window.matchMedia("(hover: none)").matches) {
+          e.stopPropagation();
+          tooltipRef.current?.toggleFromTouch(e.currentTarget, data);
+        }
+      },
       onFocus: (e: FocusEvent<HTMLElement>) =>
         tooltipRef.current?.showFromElement(e.currentTarget, data),
       onBlur: () => tooltipRef.current?.hide(),
@@ -98,7 +109,7 @@ export function BuildInspector({
   );
 
   const derived = useMemo(() => {
-    if (!prediction) return null;
+    if (!prediction || !vocab) return null;
     const radHeroesAll = prediction.heroes.filter((h) => h.side === "radiant");
     const direHeroesAll = prediction.heroes.filter((h) => h.side === "dire");
     const radTotalsAll = summarizeTeamCombat(radHeroesAll);
@@ -125,6 +136,19 @@ export function BuildInspector({
       { length: Math.floor(maxItemMinute / 10) + 1 },
       (_, i) => i * 10,
     );
+    const heroBuildMeta = new Map(
+      prediction.heroes.map((hp) => {
+        const earlySummary = summarizeEarlySkillBuild(hp.hero, hp.skills, vocab.abilities.by_id);
+        const skillEntries = getLevelableSkillEntries(hp.hero, vocab.abilities.by_id);
+        const { bootItem, coreItems } = splitBootsAndCoreItems(hp.items);
+        const descendingTalents = [...hp.talents].sort((a, b) => b.tier - a.tier);
+        return [
+          hp.slotIdx,
+          { earlySummary, skillEntries, bootItem, coreItems, descendingTalents },
+        ];
+      }),
+    );
+
     return {
       radHeroesAll,
       direHeroesAll,
@@ -135,8 +159,9 @@ export function BuildInspector({
       maxHeroXpm,
       maxItemMinute,
       timelineTicks,
+      heroBuildMeta,
     };
-  }, [prediction]);
+  }, [prediction, vocab]);
 
   const teamSections = useMemo(() => {
     if (!derived) return [];
@@ -179,6 +204,7 @@ export function BuildInspector({
     maxHeroXpm,
     maxItemMinute,
     timelineTicks,
+    heroBuildMeta,
   } = derived;
 
   const getSharePcts = (slotIdx: number): RoundedCombatShares =>
@@ -188,6 +214,30 @@ export function BuildInspector({
     prediction.heroes.find((h) => h.slotIdx === selectedSlotIdx) ??
     teamSections[0]?.heroes[0] ??
     prediction.heroes[0]!;
+
+  const focusOrderHeroes = [...radHeroesAll, ...direHeroesAll];
+
+  const handleFocusTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, currentIdx: number) => {
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+      nextIdx = (currentIdx + 1) % focusOrderHeroes.length;
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+      nextIdx = (currentIdx - 1 + focusOrderHeroes.length) % focusOrderHeroes.length;
+    } else if (e.key === "Home") {
+      nextIdx = 0;
+    } else if (e.key === "End") {
+      nextIdx = focusOrderHeroes.length - 1;
+    }
+    if (nextIdx !== null) {
+      e.preventDefault();
+      const target = focusOrderHeroes[nextIdx];
+      if (target) {
+        setSelectedSlotIdx(target.slotIdx);
+        hideTooltip();
+        focusTabRefs.current[nextIdx]?.focus();
+      }
+    }
+  };
 
   const handleFilterChange = (nextFilter: TeamFilter) => {
     setTeamFilter(nextFilter);
@@ -214,6 +264,50 @@ export function BuildInspector({
 
   const renderItemChip = (item: PredictedItem, idx: number, kicker: string) => (
     <ItemTileChip key={`${item.itemToken}-${idx}`} item={item} kicker={kicker} bindTip={bindTip} />
+  );
+
+  const renderFocusSide = (heroes: readonly HeroPrediction[], side: TeamSide, indexOffset: number) => (
+    <div className="focus-hero-bar__side" role="none">
+      {heroes.map((hp, localIdx) => {
+        const orderIdx = indexOffset + localIdx;
+        const isSelected = hp.slotIdx === inspectedHero.slotIdx;
+        return (
+          <button
+            key={hp.slotIdx}
+            ref={(el) => {
+              focusTabRefs.current[orderIdx] = el;
+            }}
+            type="button"
+            role="tab"
+            id={`focus-hero-tab-${hp.slotIdx}`}
+            aria-selected={isSelected}
+            aria-controls="focus-hero-tabpanel"
+            tabIndex={isSelected ? 0 : -1}
+            className={`focus-circle-btn focus-circle-btn--${side} ${isSelected ? "is-selected" : ""}`}
+            onClick={() => {
+              setSelectedSlotIdx(hp.slotIdx);
+              hideTooltip();
+            }}
+            onKeyDown={(e) => handleFocusTabKeyDown(e, orderIdx)}
+          >
+            <span className="focus-circle-btn__avatar">
+              <HeroPortraitImg
+                src={hp.hero.img}
+                alt={hp.hero.display_name}
+                fallbackText={hp.hero.display_name.slice(0, 2)}
+                width={44}
+                height={44}
+                decorative
+              />
+              <span className="focus-circle-btn__role" aria-hidden="true">
+                <RoleIcon position={hp.position} size={11} />
+              </span>
+            </span>
+            <span className="focus-circle-btn__name">{hp.hero.display_name}</span>
+          </button>
+        );
+      })}
+    </div>
   );
 
   return (
@@ -339,84 +433,24 @@ export function BuildInspector({
       {primaryTab === "focus" ? (
         <div className="hero-details-view">
           <div className="focus-hero-bar" role="tablist" aria-label="Select hero focus">
-            <div className="focus-hero-bar__side focus-hero-bar__side--radiant">
-              {radHeroesAll.map((hp) => {
-                const isSelected = hp.slotIdx === inspectedHero.slotIdx;
-                return (
-                  <button
-                    key={hp.slotIdx}
-                    type="button"
-                    role="tab"
-                    aria-selected={isSelected}
-                    className={`focus-circle-btn focus-circle-btn--radiant ${isSelected ? "is-selected" : ""}`}
-                    onClick={() => {
-                      setSelectedSlotIdx(hp.slotIdx);
-                      hideTooltip();
-                    }}
-                  >
-                    <span className="focus-circle-btn__avatar">
-                      <HeroPortraitImg
-                        src={hp.hero.img}
-                        alt={hp.hero.display_name}
-                        fallbackText={hp.hero.display_name.slice(0, 2)}
-                        width={46}
-                        height={46}
-                        decorative
-                      />
-                      <span className="focus-circle-btn__role" aria-hidden="true">
-                        <RoleIcon position={hp.position} size={11} />
-                      </span>
-                    </span>
-                    <span className="focus-circle-btn__name">{hp.hero.display_name}</span>
-                  </button>
-                );
-              })}
-            </div>
-
+            {renderFocusSide(radHeroesAll, "radiant", 0)}
             <span className="focus-hero-bar__divider" aria-hidden="true" />
-
-            <div className="focus-hero-bar__side focus-hero-bar__side--dire">
-              {direHeroesAll.map((hp) => {
-                const isSelected = hp.slotIdx === inspectedHero.slotIdx;
-                return (
-                  <button
-                    key={hp.slotIdx}
-                    type="button"
-                    role="tab"
-                    aria-selected={isSelected}
-                    className={`focus-circle-btn focus-circle-btn--dire ${isSelected ? "is-selected" : ""}`}
-                    onClick={() => {
-                      setSelectedSlotIdx(hp.slotIdx);
-                      hideTooltip();
-                    }}
-                  >
-                    <span className="focus-circle-btn__avatar">
-                      <HeroPortraitImg
-                        src={hp.hero.img}
-                        alt={hp.hero.display_name}
-                        fallbackText={hp.hero.display_name.slice(0, 2)}
-                        width={46}
-                        height={46}
-                        decorative
-                      />
-                      <span className="focus-circle-btn__role" aria-hidden="true">
-                        <RoleIcon position={hp.position} size={11} />
-                      </span>
-                    </span>
-                    <span className="focus-circle-btn__name">{hp.hero.display_name}</span>
-                  </button>
-                );
-              })}
-            </div>
+            {renderFocusSide(direHeroesAll, "dire", radHeroesAll.length)}
           </div>
 
-          <HeroDetailContent
-            hp={inspectedHero}
-            prediction={prediction}
-            vocab={vocab}
-            sharePcts={getSharePcts(inspectedHero.slotIdx)}
-            bindTip={bindTip}
-          />
+          <div
+            id="focus-hero-tabpanel"
+            role="tabpanel"
+            aria-labelledby={`focus-hero-tab-${inspectedHero.slotIdx}`}
+          >
+            <HeroDetailContent
+              hp={inspectedHero}
+              prediction={prediction}
+              vocab={vocab}
+              sharePcts={getSharePcts(inspectedHero.slotIdx)}
+              bindTip={bindTip}
+            />
+          </div>
         </div>
       ) : null}
 
@@ -453,17 +487,7 @@ export function BuildInspector({
                     </tr>
                     {section.heroes.map((hp) => {
                       const isExpanded = expandedSlotIdx === hp.slotIdx;
-                      const earlySummary = summarizeEarlySkillBuild(
-                        hp.hero,
-                        hp.skills,
-                        vocab.abilities.by_id,
-                      );
-                      const skillEntries = getLevelableSkillEntries(
-                        hp.hero,
-                        vocab.abilities.by_id,
-                      );
-                      const { bootItem, coreItems } = splitBootsAndCoreItems(hp.items);
-                      const descendingTalents = [...hp.talents].sort((a, b) => b.tier - a.tier);
+                      const meta = heroBuildMeta.get(hp.slotIdx)!;
 
                       return (
                         <Fragment key={hp.slotIdx}>
@@ -496,9 +520,9 @@ export function BuildInspector({
                                     <span className="hero-cell__role">
                                       {ROLE_NAMES[hp.position].short}
                                     </span>
-                                    {earlySummary ? (
+                                    {meta.earlySummary ? (
                                       <span className="hero-cell__build-code measured">
-                                        {earlySummary}
+                                        {meta.earlySummary}
                                       </span>
                                     ) : null}
                                   </span>
@@ -506,14 +530,14 @@ export function BuildInspector({
                               </button>
                             </th>
 
-                            <td className="ability-build-cell">
+                            <td>
                               <div className="ability-build-cluster">
                                 <span
                                   tabIndex={0}
                                   className="talent-glyph-trigger"
-                                  aria-label={`Talent choices: ${descendingTalents.map((t) => `Lvl ${t.tier} ${t.displayName}`).join(", ")}`}
+                                  aria-label={`Talent choices: ${meta.descendingTalents.map((t) => `Lvl ${t.tier} ${t.displayName}`).join(", ")}`}
                                   {...bindTip({
-                                    talents: descendingTalents,
+                                    talents: meta.descendingTalents,
                                   })}
                                 >
                                   <TalentTreeGlyph talents={hp.talents} size={36} />
@@ -521,7 +545,7 @@ export function BuildInspector({
                                 <span className="ability-build-sep" aria-hidden="true" />
                                 <AbilityPipSummary
                                   hp={hp}
-                                  entries={skillEntries}
+                                  entries={meta.skillEntries}
                                   bindTip={bindTip}
                                   iconSize={34}
                                 />
@@ -529,26 +553,26 @@ export function BuildInspector({
                             </td>
 
                             <td className="boots-cell">
-                              {bootItem ? (
-                                renderItemChip(bootItem, 0, "Boots")
+                              {meta.bootItem ? (
+                                renderItemChip(meta.bootItem, 0, "Boots")
                               ) : (
                                 <span
                                   className="empty-item-slot"
-                                  title="No boots predicted"
-                                  aria-label="No boots predicted"
+                                  title="No boots expected"
+                                  aria-label="No boots expected"
                                 />
                               )}
                             </td>
 
-                            <td className="items-cell">
-                              {coreItems.length === 0 ? (
+                            <td>
+                              {meta.coreItems.length === 0 ? (
                                 <span className="muted-note">No key items</span>
                               ) : (
                                 <ol
                                   className="items-row"
                                   aria-label={`Key items for ${hp.hero.display_name}`}
                                 >
-                                  {coreItems.map((item, idx) => (
+                                  {meta.coreItems.map((item, idx) => (
                                     <li key={`${item.itemToken}-${idx}`}>
                                       {renderItemChip(item, idx, `#${idx + 1} Key item`)}
                                     </li>
@@ -610,13 +634,7 @@ export function BuildInspector({
 
                 {section.heroes.map((hp) => {
                   const isExpanded = expandedSlotIdx === hp.slotIdx;
-                  const earlySummary = summarizeEarlySkillBuild(
-                    hp.hero,
-                    hp.skills,
-                    vocab.abilities.by_id,
-                  );
-                  const skillEntries = getLevelableSkillEntries(hp.hero, vocab.abilities.by_id);
-                  const descendingTalents = [...hp.talents].sort((a, b) => b.tier - a.tier);
+                  const meta = heroBuildMeta.get(hp.slotIdx)!;
 
                   return (
                     <article
@@ -647,9 +665,9 @@ export function BuildInspector({
                               <span className="hero-cell__role">
                                 {ROLE_NAMES[hp.position].short}
                               </span>
-                              {earlySummary ? (
+                              {meta.earlySummary ? (
                                 <span className="hero-cell__build-code measured">
-                                  {earlySummary}
+                                  {meta.earlySummary}
                                 </span>
                               ) : null}
                             </span>
@@ -666,16 +684,16 @@ export function BuildInspector({
                           <span
                             tabIndex={0}
                             className="talent-glyph-trigger"
-                            aria-label={`Talent choices: ${descendingTalents.map((t) => `Lvl ${t.tier} ${t.displayName}`).join(", ")}`}
+                            aria-label={`Talent choices: ${meta.descendingTalents.map((t) => `Lvl ${t.tier} ${t.displayName}`).join(", ")}`}
                             {...bindTip({
-                              talents: descendingTalents,
+                              talents: meta.descendingTalents,
                             })}
                           >
                             <TalentTreeGlyph talents={hp.talents} size={30} />
                           </span>
                           <AbilityPipSummary
                             hp={hp}
-                            entries={skillEntries}
+                            entries={meta.skillEntries}
                             bindTip={bindTip}
                             compact
                           />
@@ -701,6 +719,7 @@ export function BuildInspector({
                             vocab={vocab}
                             sharePcts={getSharePcts(hp.slotIdx)}
                             bindTip={bindTip}
+                            compact
                           />
                         </div>
                       ) : null}
@@ -765,4 +784,4 @@ export function BuildInspector({
       <FloatingTooltipOverlay ref={tooltipRef} />
     </section>
   );
-}
+});

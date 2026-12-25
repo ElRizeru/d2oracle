@@ -14,6 +14,7 @@ import type {
 import {
   BOS_ITEM_ID,
   EOS_ITEM_ID,
+  ForecastCancelledError,
   decodeCombatStats,
   decodeEconomyStatsForDuration,
   decodeItemsGreedy,
@@ -26,9 +27,11 @@ import {
 } from "./decoder";
 import { configureOrtEnvironment, normalizeModelBaseUrl } from "./ortSetup";
 
+export { ForecastCancelledError };
+
 export const EXPECTED_MODEL_SCHEMA_VERSION = 2;
-export const EXPECTED_ENCODER_ARCH_VERSION = 5;
-const SUPPORTED_ENCODER_ARCH_VERSIONS = new Set<number>([3, 4, 5]);
+export const EXPECTED_ENCODER_ARCH_VERSION = 6;
+const SUPPORTED_ENCODER_ARCH_VERSIONS = new Set<number>([3, 4, 5, 6]);
 export const EXPECTED_PARQUET_SCHEMA_VERSION = 2;
 export const EXPECTED_VOCAB_SCHEMA_VERSION = 2;
 
@@ -53,7 +56,76 @@ const metadataCache = new Map<string, LoadedOracleMetadata>();
 const inFlightMetadata = new Map<string, Promise<LoadedOracleMetadata>>();
 
 const bundleCache = new Map<string, LoadedOracleBundle>();
-const inFlightBundles = new Map<string, Promise<LoadedOracleBundle>>();
+const inFlightBundles = new Map<
+  string,
+  { cacheVersionKey: string; promise: Promise<LoadedOracleBundle> }
+>();
+
+const PREDICTION_CACHE_MAX_ENTRIES = 12;
+const SUGGESTION_CACHE_MAX_ENTRIES = 16;
+
+interface CachedSuggestionPool {
+  canonicalScored: Array<{ hero: HeroMeta; winProb: number }>;
+  canonicalById: Map<number, number>;
+  canonicalProbSum: number;
+  extraWinProbs: Map<number, number>;
+  usedAllCandidates: boolean;
+}
+
+let predictionCaches = new WeakMap<ort.InferenceSession, Map<string, DraftPrediction>>();
+let suggestionCaches = new WeakMap<ort.InferenceSession, Map<string, CachedSuggestionPool>>();
+
+export function clearInferenceCaches(): void {
+  predictionCaches = new WeakMap();
+  suggestionCaches = new WeakMap();
+}
+
+function getSessionLruMap<V>(
+  root: WeakMap<ort.InferenceSession, Map<string, V>>,
+  session: ort.InferenceSession,
+): Map<string, V> {
+  let map = root.get(session);
+  if (!map) {
+    map = new Map<string, V>();
+    root.set(session, map);
+  }
+  return map;
+}
+
+function lruGet<V>(map: Map<string, V>, key: string): V | undefined {
+  const value = map.get(key);
+  if (value === undefined) {
+    return undefined;
+  }
+  map.delete(key);
+  map.set(key, value);
+  return value;
+}
+
+function lruSet<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) {
+      map.delete(oldestKey);
+    }
+  }
+  map.set(key, value);
+}
+
+function disposeTensorMap(
+  map: Record<string, { dispose?: () => void } | undefined> | undefined,
+): void {
+  if (!map) return;
+  for (const tensor of Object.values(map)) {
+    try {
+      tensor?.dispose?.();
+    } catch {
+      /* ignore already-disposed tensors */
+    }
+  }
+}
 
 export function makeCacheVersionKey(modelConfig: ModelConfigJson): string {
   const trainedAt = modelConfig.model_summary?.trained_at_utc ?? "0";
@@ -129,6 +201,7 @@ async function fetchJsonCached<T>(
   label: string,
   versionKey: string,
   forceReload: boolean,
+  validate?: (parsed: T) => void,
 ): Promise<T> {
   const cache = await openModelCache();
   const cacheUrl = makeVersionedCacheUrl(url, versionKey);
@@ -137,10 +210,12 @@ async function fetchJsonCached<T>(
     try {
       const hit = await cache.match(cacheUrl);
       if (hit && hit.ok) {
-        return (await hit.json()) as T;
+        const parsed = (await hit.json()) as T;
+        validate?.(parsed);
+        return parsed;
       }
     } catch {
-      /* cache miss */
+      await cache.delete(cacheUrl).catch(() => false);
     }
   }
 
@@ -148,23 +223,47 @@ async function fetchJsonCached<T>(
   if (!res.ok) {
     throw new Error(`Failed to fetch ${label} (${res.status} ${res.statusText}) at ${url}`);
   }
+  const text = await res.text();
+  const parsed = JSON.parse(text) as T;
+  try {
+    validate?.(parsed);
+  } catch (err) {
+    if (forceReload && cache) {
+      await cache.delete(cacheUrl).catch(() => false);
+    }
+    throw err;
+  }
   if (cache) {
     try {
-      await cache.put(cacheUrl, res.clone());
+      await cache.put(
+        cacheUrl,
+        new Response(text, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
       void evictStaleCacheEntries(cache, url, cacheUrl);
     } catch {
       /* ignore cache write failure */
     }
   }
-  return (await res.json()) as T;
+  return parsed;
 }
 
-async function fetchBinaryCached(
+interface FetchedBinaryAsset {
+  bytes: Uint8Array<ArrayBuffer>;
+  fromCache: boolean;
+  cache: Cache | null;
+  cacheUrl: string;
+  assetUrl: string;
+}
+
+async function fetchBinaryAsset(
   url: string,
   label: string,
   versionKey: string,
   forceReload: boolean,
-): Promise<Uint8Array> {
+): Promise<FetchedBinaryAsset> {
   const cache = await openModelCache();
   const cacheUrl = makeVersionedCacheUrl(url, versionKey);
 
@@ -173,7 +272,13 @@ async function fetchBinaryCached(
       const hit = await cache.match(cacheUrl);
       if (hit && hit.ok) {
         const buf = await hit.arrayBuffer();
-        return new Uint8Array(buf);
+        return {
+          bytes: new Uint8Array(buf),
+          fromCache: true,
+          cache,
+          cacheUrl,
+          assetUrl: url,
+        };
       }
     } catch {
       /* cache miss */
@@ -184,30 +289,45 @@ async function fetchBinaryCached(
   if (!res.ok) {
     throw new Error(`Failed to fetch ${label} (${res.status} ${res.statusText}) at ${url}`);
   }
-  if (cache) {
-    try {
-      await cache.put(cacheUrl, res.clone());
-      void evictStaleCacheEntries(cache, url, cacheUrl);
-    } catch {
-      /* ignore cache write failure */
-    }
-  }
   const buf = await res.arrayBuffer();
-  return new Uint8Array(buf);
+  return {
+    bytes: new Uint8Array(buf),
+    fromCache: false,
+    cache,
+    cacheUrl,
+    assetUrl: url,
+  };
+}
+
+async function persistBinaryToCache(asset: FetchedBinaryAsset): Promise<void> {
+  if (asset.fromCache || !asset.cache) return;
+  try {
+    await asset.cache.put(
+      asset.cacheUrl,
+      new Response(asset.bytes, {
+        status: 200,
+        headers: { "Content-Type": "application/octet-stream" },
+      }),
+    );
+    void evictStaleCacheEntries(asset.cache, asset.assetUrl, asset.cacheUrl);
+  } catch {
+    /* ignore cache write failure */
+  }
+}
+
+function releaseSessionSafely(session: ort.InferenceSession | null | undefined): void {
+  if (!session) return;
+  try {
+    void session.release?.().catch(() => {});
+  } catch {
+    /* ignore */
+  }
 }
 
 function releaseSessionsSafely(bundle: LoadedOracleBundle | undefined): void {
   if (!bundle) return;
-  try {
-    void bundle.encoderSession.release?.().catch(() => {});
-  } catch {
-    /* ignore */
-  }
-  try {
-    void bundle.decoderSession.release?.().catch(() => {});
-  } catch {
-    /* ignore */
-  }
+  releaseSessionSafely(bundle.encoderSession);
+  releaseSessionSafely(bundle.decoderSession);
 }
 
 export function validateBundleMetadata(
@@ -291,14 +411,8 @@ export async function loadOracleMetadata(
       "vocab.json",
       cacheVersionKey,
       forceReload,
+      (parsedVocab) => validateBundleMetadata(parsedVocab, modelConfig),
     );
-
-    try {
-      validateBundleMetadata(vocab, modelConfig);
-    } catch (err) {
-      await deleteCachedAsset(vocabUrl, cacheVersionKey);
-      throw err;
-    }
 
     const heroesList = Object.values(vocab.heroes.by_id).sort((a, b) =>
       a.display_name.localeCompare(b.display_name),
@@ -338,45 +452,59 @@ export async function loadOracleSessions(
       return cached;
     }
     const existing = inFlightBundles.get(baseUrl);
-    if (existing) {
-      return existing;
+    if (existing && existing.cacheVersionKey === cacheVersionKey) {
+      return existing.promise;
     }
   }
 
   const task = (async (): Promise<LoadedOracleBundle> => {
     const encoderUrl = `${baseUrl}/d2oracle_encoder.onnx`;
     const decoderUrl = `${baseUrl}/d2oracle_item_decoder.onnx`;
-    const [encoderBytes, decoderBytes] = await Promise.all([
-      fetchBinaryCached(
-        encoderUrl,
-        "d2oracle_encoder.onnx",
-        cacheVersionKey,
-        forceReload,
-      ),
-      fetchBinaryCached(
-        decoderUrl,
-        "d2oracle_item_decoder.onnx",
-        cacheVersionKey,
-        forceReload,
-      ),
-    ]);
+
+    // Download both models in parallel, but create the smaller decoder session first to warm up
+    // the WASM runtime while encoder bytes are still transferring and avoid concurrent peak RAM.
+    const encoderAssetPromise = fetchBinaryAsset(
+      encoderUrl,
+      "d2oracle_encoder.onnx",
+      cacheVersionKey,
+      forceReload,
+    );
+    const decoderAssetPromise = fetchBinaryAsset(
+      decoderUrl,
+      "d2oracle_item_decoder.onnx",
+      cacheVersionKey,
+      forceReload,
+    );
+    void encoderAssetPromise.catch(() => {});
 
     const sessionOptions: ort.InferenceSession.SessionOptions = {
       executionProviders: ["wasm"],
       graphOptimizationLevel: "all",
     };
 
-    let encoderSession: ort.InferenceSession;
-    let decoderSession: ort.InferenceSession;
+    let decoderSession: ort.InferenceSession | null = null;
+    let encoderSession: ort.InferenceSession | null = null;
+
     try {
-      [encoderSession, decoderSession] = await Promise.all([
-        ort.InferenceSession.create(encoderBytes, sessionOptions),
-        ort.InferenceSession.create(decoderBytes, sessionOptions),
-      ]);
+      const decoderAsset = await decoderAssetPromise;
+      decoderSession = await ort.InferenceSession.create(
+        decoderAsset.bytes,
+        sessionOptions,
+      );
+      void persistBinaryToCache(decoderAsset);
+
+      const encoderAsset = await encoderAssetPromise;
+      encoderSession = await ort.InferenceSession.create(
+        encoderAsset.bytes,
+        sessionOptions,
+      );
+      void persistBinaryToCache(encoderAsset);
     } catch (err) {
+      releaseSessionSafely(decoderSession);
+      releaseSessionSafely(encoderSession);
       await Promise.all([
-        deleteCachedAsset(encoderUrl, cacheVersionKey),
-        deleteCachedAsset(decoderUrl, cacheVersionKey),
+        !decoderSession ? deleteCachedAsset(decoderUrl, cacheVersionKey) : Promise.resolve(),
+        !encoderSession ? deleteCachedAsset(encoderUrl, cacheVersionKey) : Promise.resolve(),
       ]);
       throw err;
     }
@@ -395,11 +523,12 @@ export async function loadOracleSessions(
     return bundle;
   })();
 
-  inFlightBundles.set(baseUrl, task);
+  const inFlightEntry = { cacheVersionKey, promise: task };
+  inFlightBundles.set(baseUrl, inFlightEntry);
   try {
     return await task;
   } finally {
-    if (inFlightBundles.get(baseUrl) === task) {
+    if (inFlightBundles.get(baseUrl) === inFlightEntry) {
       inFlightBundles.delete(baseUrl);
     }
   }
@@ -409,7 +538,11 @@ export async function predictDraft(
   bundle: LoadedOracleBundle,
   slots: readonly DraftSlot[],
   matchPace: MatchPaceOption = 0,
+  isCancelled?: () => boolean,
 ): Promise<DraftPrediction> {
+  if (isCancelled?.()) {
+    throw new ForecastCancelledError();
+  }
   if (slots.length !== 10) {
     throw new Error(`Expected 10 draft slots, received ${slots.length}.`);
   }
@@ -436,184 +569,262 @@ export async function predictDraft(
     posIdxArr[i] = BigInt(slot.position - 1);
   }
 
-  const durOverrideArr = new Float32Array([matchPace]);
+  const cacheKey = `${bundle.cacheVersionKey}|${matchPace}|${ordered
+    .map((s) => `${s.side === "radiant" ? "r" : "d"}${s.position}:${s.heroId}`)
+    .join(",")}`;
+  const predictionMap = getSessionLruMap(predictionCaches, bundle.encoderSession);
+  const cachedPrediction = lruGet(predictionMap, cacheKey);
+  if (cachedPrediction) {
+    return cachedPrediction;
+  }
 
-  const encOutputs = await bundle.encoderSession.run({
+  const durOverrideArr = new Float32Array([matchPace]);
+  const encFeeds = {
     hero_idx: new ort.Tensor("int64", heroIdxArr, [1, 10]),
     is_radiant: new ort.Tensor("int64", isRadArr, [1, 10]),
     pos_idx: new ort.Tensor("int64", posIdxArr, [1, 10]),
     duration_override: new ort.Tensor("float32", durOverrideArr, [1]),
-  });
+  };
 
-  const winProbTensor = encOutputs.win_prob;
-  const durTensor = encOutputs.duration_quantiles;
-  const laneTensor = encOutputs.lane_probs;
-  const lead10Tensor = encOutputs.lead10;
-  const combatRatesTensor = encOutputs.combat_rates;
-  const combatSharesTensor = encOutputs.combat_shares;
-  const econTensor = encOutputs.econ_kda_quantiles;
-  const skillTensor = encOutputs.skill_logits;
-  const talentTensor = encOutputs.talent_logits;
-  const memTensor = encOutputs.slot_memory;
-
-  if (
-    !winProbTensor ||
-    !durTensor ||
-    !laneTensor ||
-    !lead10Tensor ||
-    !combatRatesTensor ||
-    !combatSharesTensor ||
-    !econTensor ||
-    !skillTensor ||
-    !talentTensor ||
-    !memTensor
-  ) {
-    throw new Error("Model outputs are incomplete for v2 draft bundle.");
-  }
-
-  const winProbArr = winProbTensor.data as Float32Array;
-  const durArr = durTensor.data as Float32Array;
-  const laneArr = laneTensor.data as Float32Array;
-  const lead10Arr = lead10Tensor.data as Float32Array;
-  const combatRatesArr = combatRatesTensor.data as Float32Array;
-  const combatSharesArr = combatSharesTensor.data as Float32Array;
-  const econArr = econTensor.data as Float32Array;
-  const skillArr = skillTensor.data as Float32Array;
-  const talentArr = talentTensor.data as Float32Array;
-  const memArr = memTensor.data as Float32Array;
-
-  const decoderRunner: ItemDecoderRunner = async (
-    slotMemoryFlat,
-    batchSize,
-    dModel,
-    targetSlotIdx,
-    itemSeq,
-    seqLen,
-  ) => {
-    const decOut = await bundle.decoderSession.run({
-      slot_memory: new ort.Tensor("float32", slotMemoryFlat, [batchSize, 10, dModel]),
-      target_slot_idx: new ort.Tensor("int64", targetSlotIdx, [batchSize]),
-      item_seq: new ort.Tensor("int64", itemSeq, [batchSize, seqLen]),
-    });
-    const logitsT = decOut.next_item_logits;
-    const minT = decOut.next_item_minutes;
-    if (!logitsT || !minT) {
-      throw new Error("Item decoder outputs are incomplete.");
+  let encOutputs: ort.InferenceSession.ReturnType | undefined;
+  try {
+    try {
+      encOutputs = await bundle.encoderSession.run(encFeeds);
+    } finally {
+      disposeTensorMap(encFeeds);
     }
-    return {
-      logits: logitsT.data as Float32Array,
-      minutes: minT.data as Float32Array,
+
+    if (isCancelled?.()) {
+      throw new ForecastCancelledError();
+    }
+
+    const winProbTensor = encOutputs.win_prob;
+    const durTensor = encOutputs.duration_quantiles;
+    const laneTensor = encOutputs.lane_probs;
+    const lead10Tensor = encOutputs.lead10;
+    const combatRatesTensor = encOutputs.combat_rates;
+    const combatSharesTensor = encOutputs.combat_shares;
+    const econTensor = encOutputs.econ_kda_quantiles;
+    const skillTensor = encOutputs.skill_logits;
+    const talentTensor = encOutputs.talent_logits;
+    const memTensor = encOutputs.slot_memory;
+
+    if (
+      !winProbTensor ||
+      !durTensor ||
+      !laneTensor ||
+      !lead10Tensor ||
+      !combatRatesTensor ||
+      !combatSharesTensor ||
+      !econTensor ||
+      !skillTensor ||
+      !talentTensor ||
+      !memTensor
+    ) {
+      throw new Error("Model outputs are incomplete for v2 draft bundle.");
+    }
+
+    const winProbArr = winProbTensor.data as Float32Array;
+    const durArr = durTensor.data as Float32Array;
+    const laneArr = laneTensor.data as Float32Array;
+    const lead10Arr = lead10Tensor.data as Float32Array;
+    const combatRatesArr = combatRatesTensor.data as Float32Array;
+    const combatSharesArr = combatSharesTensor.data as Float32Array;
+    const econArr = econTensor.data as Float32Array;
+    const skillArr = skillTensor.data as Float32Array;
+    const talentArr = talentTensor.data as Float32Array;
+    const memArr = memTensor.data as Float32Array;
+
+    const decoderRunner: ItemDecoderRunner = async (
+      slotMemoryFlat,
+      batchSize,
+      dModel,
+      targetSlotIdx,
+      itemSeq,
+      seqLen,
+    ) => {
+      const decFeeds = {
+        slot_memory: new ort.Tensor("float32", slotMemoryFlat, [batchSize, 10, dModel]),
+        target_slot_idx: new ort.Tensor("int64", targetSlotIdx, [batchSize]),
+        item_seq: new ort.Tensor("int64", itemSeq, [batchSize, seqLen]),
+      };
+      let decOut: ort.InferenceSession.ReturnType | undefined;
+      try {
+        decOut = await bundle.decoderSession.run(decFeeds);
+        const logitsT = decOut.next_item_logits;
+        const minT = decOut.next_item_minutes;
+        if (!logitsT || !minT) {
+          throw new Error("Item decoder outputs are incomplete.");
+        }
+        const outputsToDispose = decOut;
+        return {
+          logits: logitsT.data as Float32Array,
+          minutes: minT.data as Float32Array,
+          dispose: () => disposeTensorMap(outputsToDispose),
+        };
+      } catch (err) {
+        disposeTensorMap(decOut);
+        throw err;
+      } finally {
+        disposeTensorMap(decFeeds);
+      }
     };
-  };
 
-  const maxSteps = Math.max(1, bundle.modelConfig.max_item_len - 1);
-  const eosPenalty = bundle.modelConfig.eos_logit_penalty ?? 0;
-  const eosStopProb: number | readonly number[] =
-    Array.isArray(bundle.modelConfig.eos_stop_prob_by_pos) &&
-    bundle.modelConfig.eos_stop_prob_by_pos.length >= 5
-      ? bundle.modelConfig.eos_stop_prob_by_pos
-      : (bundle.modelConfig.eos_stop_prob ?? 0.25);
-  const maxMinute = matchPace > 0 ? matchPace : null;
-  const decodedItemsPerSlot = await decodeItemsGreedy(
-    decoderRunner,
-    memArr,
-    bundle.modelConfig.d_model,
-    bundle.modelConfig.item_vocab_size,
-    maxSteps,
-    BOS_ITEM_ID,
-    EOS_ITEM_ID,
-    eosPenalty,
-    maxMinute,
-    eosStopProb,
-  );
-
-  const minDur = Math.max(
-    5,
-    sanitizeFinite(bundle.modelConfig.target_scales.min_match_duration_min, 15),
-  );
-  const durP50 = Math.max(minDur, sanitizeFinite(durArr[1], 35));
-  const durP25 = Math.max(minDur, Math.min(durP50, sanitizeFinite(durArr[0], 28)));
-  const durP75 = Math.max(durP50, sanitizeFinite(durArr[2], 42));
-  const effectiveDurationMinutes = matchPace > 0 ? matchPace : durP50;
-
-  const minTeamHeal = bundle.modelConfig.target_scales.heal_share_min_team_sum;
-  const teamHealTotal = [0, 0];
-  for (let s = 0; s < 10; s++) {
-    const hpm = Math.max(0, sanitizeFinite(combatRatesArr[s * 4 + 3], 0));
-    teamHealTotal[s < 5 ? 0 : 1]! += hpm * effectiveDurationMinutes;
-  }
-  const showRadHealShare = teamHealTotal[0]! >= minTeamHeal;
-  const showDireHealShare = teamHealTotal[1]! >= minTeamHeal;
-
-  const numSkillClasses = bundle.modelConfig.num_skill_classes;
-  const slotTalent = bundle.modelConfig.slot_talent;
-  const slotAttr = bundle.modelConfig.slot_attr;
-
-  const heroes: HeroPrediction[] = [];
-  for (let s = 0; s < 10; s++) {
-    const slot = ordered[s]!;
-    const hero = resolvedHeroes[s]!;
-    const items = resolvePredictedItems(
-      decodedItemsPerSlot[s] ?? [],
-      bundle.vocab.items.idx_to_id,
-      bundle.vocab.items.by_id,
+    const maxSteps = Math.max(1, bundle.modelConfig.max_item_len - 1);
+    const eosPenalty = bundle.modelConfig.eos_logit_penalty ?? 0;
+    const eosStopProb: number | readonly number[] =
+      Array.isArray(bundle.modelConfig.eos_stop_prob_by_pos) &&
+      bundle.modelConfig.eos_stop_prob_by_pos.length >= 5
+        ? bundle.modelConfig.eos_stop_prob_by_pos
+        : (bundle.modelConfig.eos_stop_prob ?? 0.25);
+    const maxMinute = matchPace > 0 ? matchPace : null;
+    const decodedItemsPerSlot = await decodeItemsGreedy(
+      decoderRunner,
+      memArr,
+      bundle.modelConfig.d_model,
+      bundle.modelConfig.item_vocab_size,
+      maxSteps,
+      BOS_ITEM_ID,
+      EOS_ITEM_ID,
+      eosPenalty,
+      maxMinute,
+      eosStopProb,
+      isCancelled,
     );
-    const skills = decodeSkillBuild1To18(
-      hero,
-      skillArr,
-      s * 18 * numSkillClasses,
-      numSkillClasses,
-      slotTalent,
-      slotAttr,
-      bundle.vocab.abilities.by_id,
+
+    if (isCancelled?.()) {
+      throw new ForecastCancelledError();
+    }
+
+    const minDur = Math.max(
+      5,
+      sanitizeFinite(bundle.modelConfig.target_scales.min_match_duration_min, 15),
     );
-    const talents = decodeTalentChoices(
-      hero,
-      talentArr,
-      s * 4 * 2,
-      bundle.vocab.abilities.by_id,
-    );
-    const combat = decodeCombatStats(
-      combatRatesArr,
-      combatSharesArr,
-      s,
-      s < 5 ? showRadHealShare : showDireHealShare,
-    );
-    const economy = decodeEconomyStatsForDuration(
-      econArr,
-      s,
+    const durP50 = Math.max(minDur, sanitizeFinite(durArr[1], 35));
+    const durP25 = Math.max(minDur, Math.min(durP50, sanitizeFinite(durArr[0], 28)));
+    const durP75 = Math.max(durP50, sanitizeFinite(durArr[2], 42));
+    const effectiveDurationMinutes = matchPace > 0 ? matchPace : durP50;
+
+    const minTeamHeal = bundle.modelConfig.target_scales.heal_share_min_team_sum;
+    const teamHealTotal = [0, 0];
+    for (let s = 0; s < 10; s++) {
+      const hpm = Math.max(0, sanitizeFinite(combatRatesArr[s * 4 + 3], 0));
+      teamHealTotal[s < 5 ? 0 : 1]! += hpm * effectiveDurationMinutes;
+    }
+    const showRadHealShare = teamHealTotal[0]! >= minTeamHeal;
+    const showDireHealShare = teamHealTotal[1]! >= minTeamHeal;
+
+    const numSkillClasses = bundle.modelConfig.num_skill_classes;
+    const slotTalent = bundle.modelConfig.slot_talent;
+    const slotAttr = bundle.modelConfig.slot_attr;
+
+    const heroes: HeroPrediction[] = [];
+    for (let s = 0; s < 10; s++) {
+      const slot = ordered[s]!;
+      const hero = resolvedHeroes[s]!;
+      const items = resolvePredictedItems(
+        decodedItemsPerSlot[s] ?? [],
+        bundle.vocab.items.idx_to_id,
+        bundle.vocab.items.by_id,
+      );
+      const skills = decodeSkillBuild1To18(
+        hero,
+        skillArr,
+        s * 18 * numSkillClasses,
+        numSkillClasses,
+        slotTalent,
+        slotAttr,
+        bundle.vocab.abilities.by_id,
+      );
+      const talents = decodeTalentChoices(
+        hero,
+        talentArr,
+        s * 4 * 2,
+        bundle.vocab.abilities.by_id,
+      );
+      const combat = decodeCombatStats(
+        combatRatesArr,
+        combatSharesArr,
+        s,
+        s < 5 ? showRadHealShare : showDireHealShare,
+      );
+      const economy = decodeEconomyStatsForDuration(
+        econArr,
+        s,
+        effectiveDurationMinutes,
+        minDur,
+      );
+
+      heroes.push({
+        slotIdx: slot.slotIdx,
+        side: slot.side,
+        position: slot.position,
+        hero,
+        items,
+        skills,
+        talents,
+        combat,
+        economy,
+      });
+    }
+
+    const radWin = Math.min(1, Math.max(0, sanitizeFinite(winProbArr[0], 0.5)));
+
+    const prediction: DraftPrediction = {
+      radiantWinProb: radWin,
+      direWinProb: 1 - radWin,
+      durationP25: durP25,
+      durationP50: durP50,
+      durationP75: durP75,
+      lanes: decodeLanes(laneArr),
+      goldLead10m: sanitizeFinite(lead10Arr[0], 0),
+      xpLead10m: sanitizeFinite(lead10Arr[1], 0),
+      matchPaceMinutes: matchPace,
       effectiveDurationMinutes,
-      minDur,
-    );
+      heroes,
+    };
 
-    heroes.push({
-      slotIdx: slot.slotIdx,
-      side: slot.side,
-      position: slot.position,
-      hero,
-      items,
-      skills,
-      talents,
-      combat,
-      economy,
-    });
+    if (isCancelled?.()) {
+      throw new ForecastCancelledError();
+    }
+    lruSet(predictionMap, cacheKey, prediction, PREDICTION_CACHE_MAX_ENTRIES);
+    return prediction;
+  } finally {
+    disposeTensorMap(encOutputs);
   }
+}
 
-  const radWin = Math.min(1, Math.max(0, sanitizeFinite(winProbArr[0], 0.5)));
-
-  return {
-    radiantWinProb: radWin,
-    direWinProb: 1 - radWin,
-    durationP25: durP25,
-    durationP50: durP50,
-    durationP75: durP75,
-    lanes: decodeLanes(laneArr),
-    goldLead10m: sanitizeFinite(lead10Arr[0], 0),
-    xpLead10m: sanitizeFinite(lead10Arr[1], 0),
-    matchPaceMinutes: matchPace,
-    effectiveDurationMinutes,
-    heroes,
-  };
+function formatSuggestionsFromPool(
+  pool: CachedSuggestionPool,
+  currentHeroId: number | null,
+  topK: number,
+): HeroSuggestion[] {
+  const currentWinProb =
+    currentHeroId !== null
+      ? (pool.canonicalById.get(currentHeroId) ?? pool.extraWinProbs.get(currentHeroId) ?? null)
+      : null;
+  const baselineProb =
+    currentWinProb !== null
+      ? currentWinProb
+      : pool.canonicalScored.length > 0
+        ? pool.canonicalProbSum / pool.canonicalScored.length
+        : 0.5;
+  const limit = Math.max(1, topK);
+  const results: HeroSuggestion[] = [];
+  for (const entry of pool.canonicalScored) {
+    if (currentHeroId !== null && entry.hero.id === currentHeroId) {
+      continue;
+    }
+    results.push({
+      hero: entry.hero,
+      winProb: entry.winProb,
+      deltaProb: entry.winProb - baselineProb,
+    });
+    if (results.length >= limit) {
+      break;
+    }
+  }
+  return results;
 }
 
 export async function suggestHeroesForSlot(
@@ -660,6 +871,8 @@ export async function suggestHeroesForSlot(
   const targetPosIdx = targetSlot.position - 1;
   const allCandidates: Array<{ hero: HeroMeta; mappedIdx: number }> = [];
   const roleCandidates: Array<{ hero: HeroMeta; mappedIdx: number }> = [];
+  let currentHeroEntry: { hero: HeroMeta; mappedIdx: number } | null = null;
+
   for (const hero of bundle.heroesList) {
     if (takenHeroIds.has(hero.id)) {
       continue;
@@ -670,20 +883,60 @@ export async function suggestHeroesForSlot(
     }
     const entry = { hero, mappedIdx };
     allCandidates.push(entry);
+    if (hero.id === currentHeroId) {
+      currentHeroEntry = entry;
+    }
     const roleShare = HERO_ROLE_PRIORS[hero.id]?.[targetPosIdx] ?? 50;
-    if (hero.id === currentHeroId || roleShare >= 35) {
+    if (roleShare >= 35) {
       roleCandidates.push(entry);
     }
   }
 
   const minNeeded = Math.max(1, topK) + (currentHeroId !== null ? 1 : 0);
-  const candidates = roleCandidates.length >= minNeeded ? roleCandidates : allCandidates;
+  const useAllCandidates = roleCandidates.length < minNeeded;
+  const canonicalCandidates = useAllCandidates ? allCandidates : roleCandidates;
 
-  if (candidates.length === 0) {
+  if (canonicalCandidates.length === 0) {
     return [];
   }
 
-  const batchSize = candidates.length;
+  const otherSlotsKey = ordered
+    .map((s, idx) =>
+      idx === targetSlotIdx
+        ? `${s.side === "radiant" ? "r" : "d"}${s.position}:*`
+        : `${s.side === "radiant" ? "r" : "d"}${s.position}:${s.heroId}`,
+    )
+    .join(",");
+  const cacheKey = `${bundle.cacheVersionKey}|${targetSlotIdx}|${otherSlotsKey}`;
+  const suggestionMap = getSessionLruMap(suggestionCaches, bundle.encoderSession);
+  const cachedPool = lruGet(suggestionMap, cacheKey);
+  const canReuseCanonical =
+    cachedPool !== undefined && (!useAllCandidates || cachedPool.usedAllCandidates);
+
+  if (
+    canReuseCanonical &&
+    (currentHeroId === null ||
+      cachedPool.canonicalById.has(currentHeroId) ||
+      cachedPool.extraWinProbs.has(currentHeroId))
+  ) {
+    return formatSuggestionsFromPool(cachedPool, currentHeroId, topK);
+  }
+
+  const batchEntries: Array<{ hero: HeroMeta; mappedIdx: number; isExtra: boolean }> = [];
+  if (canReuseCanonical && currentHeroEntry) {
+    batchEntries.push({ ...currentHeroEntry, isExtra: true });
+  } else {
+    const canonicalIds = new Set<number>();
+    for (const c of canonicalCandidates) {
+      canonicalIds.add(c.hero.id);
+      batchEntries.push({ ...c, isExtra: false });
+    }
+    if (currentHeroEntry && !canonicalIds.has(currentHeroEntry.hero.id)) {
+      batchEntries.push({ ...currentHeroEntry, isExtra: true });
+    }
+  }
+
+  const batchSize = batchEntries.length;
   const heroIdxBatch = new BigInt64Array(batchSize * 10);
   const isRadBatch = new BigInt64Array(batchSize * 10);
   const posIdxBatch = new BigInt64Array(batchSize * 10);
@@ -694,50 +947,70 @@ export async function suggestHeroesForSlot(
     heroIdxBatch.set(baseHeroIdx, offset);
     isRadBatch.set(baseIsRad, offset);
     posIdxBatch.set(basePosIdx, offset);
-    heroIdxBatch[offset + targetSlotIdx] = BigInt(candidates[b]!.mappedIdx);
+    heroIdxBatch[offset + targetSlotIdx] = BigInt(batchEntries[b]!.mappedIdx);
   }
 
-  const encOutputs = await bundle.encoderSession.run({
+  const feeds = {
     hero_idx: new ort.Tensor("int64", heroIdxBatch, [batchSize, 10]),
     is_radiant: new ort.Tensor("int64", isRadBatch, [batchSize, 10]),
     pos_idx: new ort.Tensor("int64", posIdxBatch, [batchSize, 10]),
     duration_override: new ort.Tensor("float32", durBatch, [batchSize]),
-  });
+  };
 
-  const winProbTensor = encOutputs.win_prob;
-  if (!winProbTensor) {
-    return [];
+  let encOutputs: ort.InferenceSession.ReturnType | undefined;
+  let winProbs: Float32Array;
+  try {
+    encOutputs = await bundle.encoderSession.run(feeds, ["win_prob"]);
+    const winProbTensor = encOutputs.win_prob;
+    if (!winProbTensor) {
+      return [];
+    }
+    winProbs = new Float32Array(winProbTensor.data as Float32Array);
+  } finally {
+    disposeTensorMap(feeds);
+    disposeTensorMap(encOutputs);
   }
-  const winProbArr = winProbTensor.data as Float32Array;
+
   const isRadiantTarget = targetSlot.side === "radiant";
 
-  let currentHeroWinProb: number | null = null;
-  let probSum = 0;
-  const scored: Array<{ hero: HeroMeta; winProb: number }> = [];
-
-  for (let b = 0; b < batchSize; b++) {
-    const radProb = Math.min(1, Math.max(0, sanitizeFinite(winProbArr[b], 0.5)));
+  if (canReuseCanonical) {
+    const radProb = Math.min(1, Math.max(0, sanitizeFinite(winProbs[0], 0.5)));
     const teamWinProb = isRadiantTarget ? radProb : 1 - radProb;
-    const hero = candidates[b]!.hero;
-    probSum += teamWinProb;
-    if (currentHeroId !== null && hero.id === currentHeroId) {
-      currentHeroWinProb = teamWinProb;
-      continue;
-    }
-    scored.push({ hero, winProb: teamWinProb });
+    cachedPool.extraWinProbs.set(batchEntries[0]!.hero.id, teamWinProb);
+    return formatSuggestionsFromPool(cachedPool, currentHeroId, topK);
   }
 
-  const baselineProb =
-    currentHeroWinProb !== null ? currentHeroWinProb : probSum / batchSize;
+  const canonicalScored: Array<{ hero: HeroMeta; winProb: number }> = [];
+  const canonicalById = new Map<number, number>();
+  const extraWinProbs = new Map<number, number>();
+  let canonicalProbSum = 0;
 
-  scored.sort(
+  for (let b = 0; b < batchSize; b++) {
+    const radProb = Math.min(1, Math.max(0, sanitizeFinite(winProbs[b], 0.5)));
+    const teamWinProb = isRadiantTarget ? radProb : 1 - radProb;
+    const entry = batchEntries[b]!;
+    if (entry.isExtra) {
+      extraWinProbs.set(entry.hero.id, teamWinProb);
+    } else {
+      canonicalProbSum += teamWinProb;
+      canonicalById.set(entry.hero.id, teamWinProb);
+      canonicalScored.push({ hero: entry.hero, winProb: teamWinProb });
+    }
+  }
+
+  canonicalScored.sort(
     (a, b) =>
       b.winProb - a.winProb || a.hero.display_name.localeCompare(b.hero.display_name),
   );
 
-  return scored.slice(0, Math.max(1, topK)).map((entry) => ({
-    hero: entry.hero,
-    winProb: entry.winProb,
-    deltaProb: entry.winProb - baselineProb,
-  }));
+  const pool: CachedSuggestionPool = {
+    canonicalScored,
+    canonicalById,
+    canonicalProbSum,
+    extraWinProbs,
+    usedAllCandidates: useAllCandidates,
+  };
+  lruSet(suggestionMap, cacheKey, pool, SUGGESTION_CACHE_MAX_ENTRIES);
+
+  return formatSuggestionsFromPool(pool, currentHeroId, topK);
 }

@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import * as ort from "onnxruntime-web/wasm";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   NON_LEVELABLE_ABILITY_NAMES,
@@ -32,6 +32,7 @@ import { matchesHeroQuery, normalizeHeroSearchText } from "../src/data/heroSearc
 import {
   BOS_ITEM_ID,
   EOS_ITEM_ID,
+  ForecastCancelledError,
   PAD_ITEM_ID,
   computeCombatSharePercentages,
   decodeCombatStats,
@@ -44,7 +45,6 @@ import {
   formatRangeText,
   formatWinOddsPair,
   getMaxUltRankForLevel,
-  getSkippedSkillLevel,
   resolveEosStopProbForSlot,
   roundPercentagesTo100,
   sanitizeDisplayText,
@@ -52,12 +52,13 @@ import {
   summarizeEarlySkillBuild,
 } from "../src/ml/decoder";
 import {
+  clearInferenceCaches,
   predictDraft,
   suggestHeroesForSlot,
   validateBundleMetadata,
   type LoadedOracleBundle,
 } from "../src/ml/inference";
-import { formatHeroBuildText, getUltCheckpointsForHero } from "../src/components/BuildInspector";
+import { formatHeroBuildText, getUltCheckpointsForHero } from "../src/data/buildFormatting";
 import { buildModelInfoViewData } from "../src/components/ModelInfoModal";
 import { configureOrtEnvironment, normalizeModelBaseUrl } from "../src/ml/ortSetup";
 import type { AbilityMeta, HeroMeta, ModelConfigJson, VocabJson } from "../src/types/oracle";
@@ -326,6 +327,45 @@ describe("selectNextItemToken & decodeItemsGreedy", () => {
     expect(decoded[4]).toEqual([{ itemToken: 3, expectedMinute: 14.0 }]);
     expect(decoded[9]).toEqual([{ itemToken: 3, expectedMinute: 19.0 }]);
   });
+
+  it("aborts decodeItemsGreedy via isCancelled, stops calling runner, and disposes step outputs", async () => {
+    const dModel = 4;
+    const vocabSize = 6;
+    const mem = new Float32Array(10 * dModel).fill(0.1);
+    let cancelled = false;
+    let runnerCalls = 0;
+    const disposeSpy = vi.fn();
+
+    await expect(
+      decodeItemsGreedy(
+        async (_mem, batchSize, _d, _target, _seq, seqLen) => {
+          runnerCalls += 1;
+          const logits = new Float32Array(batchSize * seqLen * vocabSize).fill(-10);
+          const minutes = new Float32Array(batchSize * seqLen * vocabSize).fill(10);
+          for (let b = 0; b < batchSize; b++) {
+            logits[(b * seqLen + (seqLen - 1)) * vocabSize + 3] = 5.0;
+          }
+          if (runnerCalls === 2) {
+            cancelled = true;
+          }
+          return { logits, minutes, dispose: disposeSpy };
+        },
+        mem,
+        dModel,
+        vocabSize,
+        5,
+        BOS_ITEM_ID,
+        EOS_ITEM_ID,
+        0,
+        null,
+        0,
+        () => cancelled,
+      ),
+    ).rejects.toBeInstanceOf(ForecastCancelledError);
+
+    expect(runnerCalls).toBe(2);
+    expect(disposeSpy).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("decodeSkillBuild1To18 & decodeTalentChoices", () => {
@@ -348,15 +388,12 @@ describe("decodeSkillBuild1To18 & decodeTalentChoices", () => {
 
     const steps = decodeSkillBuild1To18(hero, logits, 0, numClasses, slotTalent, slotAttr, makeAbilitiesMap());
     expect(steps).toHaveLength(18);
-    expect(getSkippedSkillLevel(hero.id)).toBeNull();
     // Under 7.40+ rules, all 18 hero levels receive a skill/attribute point (talents use separate Talent Points).
-    expect(steps.every((s) => s.kind !== "empty")).toBe(true);
+    expect(steps.every((s) => s.kind === "ability" || s.kind === "attribute")).toBe(true);
     expect(steps[16]!.level).toBe(17);
     expect(steps[16]!.kind).toBe("attribute");
     // First ult must occur exactly at level 6, second at level 12, third at level 18.
     expect(steps.filter((s) => s.slotClass === 3).map((s) => s.level)).toEqual([6, 12, 18]);
-    // Talents remain decoupled from the 1..18 skill-point track.
-    expect(steps.some((s) => s.kind === "talent")).toBe(false);
     // Level 1 cannot take Q rank 2 at level 2 because ceil(2/2) = 1.
     expect(steps[0]!.shortTag).toBe("Q");
     expect(steps[1]!.shortTag).toBe("W");
@@ -382,7 +419,7 @@ describe("decodeSkillBuild1To18 & decodeTalentChoices", () => {
     }
     const unshifted = decodeSkillBuild1To18(hero, shiftedLogits, 0, numClasses, slotTalent, slotAttr, makeAbilitiesMap());
     expect(unshifted).toHaveLength(18);
-    expect(unshifted.every((s) => s.kind !== "empty" && s.kind !== "talent")).toBe(true);
+    expect(unshifted.every((s) => s.kind === "ability" || s.kind === "attribute")).toBe(true);
     expect(unshifted.filter((s) => s.slotClass === 3).map((s) => s.level)).toEqual([6, 12, 18]);
     expect(unshifted[9]!.kind).toBe("ability");
     expect(unshifted[16]!.kind).toBe("attribute");
@@ -419,7 +456,6 @@ describe("decodeSkillBuild1To18 & decodeTalentChoices", () => {
       display_name: "Invoker",
       skill_ability_ids: Array.from({ length: 14 }, (_, i) => 5370 + i),
     });
-    expect(getSkippedSkillLevel(invoker.id)).toBeNull();
     const numClasses = 16;
     const logits = new Float32Array(18 * numClasses).fill(-5);
     for (let lvl = 0; lvl < 18; lvl++) {
@@ -435,7 +471,7 @@ describe("decodeSkillBuild1To18 & decodeTalentChoices", () => {
     const steps = decodeSkillBuild1To18(invoker, logits, 0, numClasses, 14, 15, {});
     expect(steps).toHaveLength(18);
     // Invoker learns an ability on every level 1..18 including level 17.
-    expect(steps.some((s) => s.kind === "empty")).toBe(false);
+    expect(steps.every((s) => s.kind === "ability")).toBe(true);
     expect(steps[16]!.kind).toBe("ability");
     // In 7.41+, Invoker orbs (Q/W/E) can reach 8 ranks (8 + 8 + 2 = 18 levels).
     expect(steps.filter((s) => s.slotClass === 0)).toHaveLength(8);
@@ -614,7 +650,6 @@ describe("decodeSkillBuild1To18 & decodeTalentChoices", () => {
     expect(willowSteps.filter((s) => s.isUltimate).map((s) => s.level)).toEqual([6, 12, 18]);
 
     // Meepo (id=82): Divided We Stand unlocks at levels 2, 10, 17 and continues cleanly at level 18.
-    expect(getSkippedSkillLevel(82)).toBeNull();
     expect(getMaxUltRankForLevel(82, 1)).toBe(0);
     expect(getMaxUltRankForLevel(82, 2)).toBe(1);
     expect(getMaxUltRankForLevel(82, 10)).toBe(2);
@@ -634,6 +669,36 @@ describe("decodeSkillBuild1To18 & decodeTalentChoices", () => {
     expect(meepoSteps[17]!.level).toBe(18);
     expect(meepoSteps[17]!.kind).toBe("attribute");
     expect(meepoSteps[17]!.abilityId).toBeNull();
+  });
+
+  it("treats NaN and non-finite logits as -Infinity in skill and talent decoders", () => {
+    const hero = makeStandardHero();
+    const abilities = makeAbilitiesMap();
+    const numClasses = 16;
+    const skillLogits = new Float32Array(18 * numClasses).fill(-2);
+
+    // Put NaN on slot 0 at level 1 so finite slot 1 (W) must win instead of NaN poisoning argmax.
+    skillLogits[0] = Number.NaN;
+    skillLogits[1] = 5.0;
+    skillLogits[2] = 1.0;
+
+    // Make level 2 all-NaN to verify graceful fallback to a valid skill entry.
+    skillLogits.fill(Number.NaN, numClasses, 2 * numClasses);
+
+    const steps = decodeSkillBuild1To18(hero, skillLogits, 0, numClasses, 14, 15, abilities);
+    expect(steps).toHaveLength(18);
+    expect(steps[0]!.shortTag).toBe("W");
+    expect(steps[1]!.kind).toBe("ability");
+
+    // NaN on left must pick finite right (even negative); NaN on right must pick finite left; both NaN defaults to left (0).
+    const talentLogits = new Float32Array([
+      Number.NaN, -3.0,
+      -3.0, Number.NaN,
+      Number.NaN, Number.NaN,
+      Number.POSITIVE_INFINITY, 2.0,
+    ]);
+    const talents = decodeTalentChoices(hero, talentLogits, 0, abilities);
+    expect(talents.map((t) => t.chosenSide)).toEqual([1, 0, 0, 1]);
   });
 });
 
@@ -703,6 +768,8 @@ describe("draftPresets & ortSetup", () => {
 
     const rounded = roundPercentagesTo100([0.3334, 0.3334, 0.3332]);
     expect(rounded.reduce((a, b) => a + b, 0)).toBe(100);
+    expect(roundPercentagesTo100([0, 0, 0, 0, 0])).toEqual([0, 0, 0, 0, 0]);
+    expect(roundPercentagesTo100([-1, Number.NaN, 0])).toEqual([0, 0, 0]);
 
     const laneArr = new Float32Array([
       0.52, 0.28, 0.20,
@@ -749,6 +816,10 @@ describe("draftPresets & ortSetup", () => {
     expect(mockEnv.env.wasm.proxy).toBe(false);
     expect(normalizeModelBaseUrl("  ")).toBe("./models");
     expect(normalizeModelBaseUrl("https://example.com/models///")).toBe("https://example.com/models");
+    expect(normalizeModelBaseUrl("HTTPS://Example.COM:443/a/../models///")).toBe(
+      "https://example.com/models",
+    );
+    expect(normalizeModelBaseUrl("https://example.com/")).toBe("https://example.com");
   });
 
   it("maps ability color keys and excludes sub-abilities via suffix pattern", () => {
@@ -825,6 +896,9 @@ describe("real v2 ONNX bundle inference in Node/WASM", () => {
     ).not.toThrow();
     expect(() =>
       validateBundleMetadata(vocab, { ...modelConfig, encoder_arch_version: 6 }),
+    ).not.toThrow();
+    expect(() =>
+      validateBundleMetadata(vocab, { ...modelConfig, encoder_arch_version: 7 }),
     ).toThrow(/Incompatible encoder architecture version/);
     expect(() =>
       validateBundleMetadata(vocab, { ...modelConfig, encoder_arch_version: undefined }),
@@ -896,13 +970,7 @@ describe("real v2 ONNX bundle inference in Node/WASM", () => {
     expect(predAuto.heroes).toHaveLength(10);
     for (const heroPred of predAuto.heroes) {
       expect(heroPred.skills).toHaveLength(18);
-      const skippedLvl = getSkippedSkillLevel(heroPred.hero.id);
-      if (skippedLvl === null) {
-        expect(heroPred.skills.every((s) => s.kind !== "empty")).toBe(true);
-      } else {
-        expect(heroPred.skills[skippedLvl - 1]!.kind).toBe("empty");
-        expect(heroPred.skills.filter((s) => s.kind !== "empty")).toHaveLength(17);
-      }
+      expect(heroPred.skills.every((s) => s.kind === "ability" || s.kind === "attribute")).toBe(true);
       expect(heroPred.talents).toHaveLength(4);
       expect(heroPred.items.length).toBeGreaterThan(0);
       expect(heroPred.items.length).toBeLessThanOrEqual(modelConfig.max_item_len - 1);
@@ -992,6 +1060,34 @@ describe("real v2 ONNX bundle inference in Node/WASM", () => {
     expect(modelConfig.encoder_arch_version).toBe(5);
     expect(modelConfig.eos_stop_prob_by_pos).toHaveLength(5);
     expect(modelConfig.model_summary?.total_matches).toBeGreaterThan(0);
+
+    // LRU caches reuse predictions and suggestions on repeat calls without re-running sessions.
+    const encRunSpy = vi.spyOn(encoderSession, "run");
+    const decRunSpy = vi.spyOn(decoderSession, "run");
+
+    const cachedAuto = await predictDraft(bundle, slots, 0);
+    expect(cachedAuto).toBe(predAuto);
+    expect(encRunSpy).not.toHaveBeenCalled();
+    expect(decRunSpy).not.toHaveBeenCalled();
+
+    // Cancelled forecast throws ForecastCancelledError immediately without running sessions.
+    await expect(predictDraft(bundle, slots, 35, () => true)).rejects.toBeInstanceOf(
+      ForecastCancelledError,
+    );
+    expect(encRunSpy).not.toHaveBeenCalled();
+
+    // Repeat suggestion query hits suggestion LRU cache; fresh query fetches only ["win_prob"].
+    const cachedSuggestions = await suggestHeroesForSlot(bundle, nineSlotDraft, 9, 6, 0);
+    expect(cachedSuggestions).toEqual(direLastPicks);
+    expect(encRunSpy).not.toHaveBeenCalled();
+
+    const slot4Suggestions = await suggestHeroesForSlot(bundle, slots, 4, 6, 0);
+    expect(slot4Suggestions).toHaveLength(6);
+    expect(encRunSpy).toHaveBeenCalledTimes(1);
+    expect(encRunSpy.mock.calls[0]?.[1]).toEqual(["win_prob"]);
+
+    clearInferenceCaches();
+    await Promise.all([encoderSession.release(), decoderSession.release()]);
   });
 
   it("formats model info summary cleanly with and without optional model_summary", () => {

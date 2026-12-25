@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 interface HeroPortraitImgProps {
   src: string | null | undefined;
@@ -6,9 +6,7 @@ interface HeroPortraitImgProps {
   fallbackText: string;
   width: number;
   height: number;
-  className?: string;
   decorative?: boolean;
-  priority?: boolean;
 }
 
 export function HeroPortraitImg({
@@ -17,23 +15,17 @@ export function HeroPortraitImg({
   fallbackText,
   width,
   height,
-  className = "",
   decorative = false,
-  priority = false,
 }: HeroPortraitImgProps) {
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    setFailed(false);
-  }, [src]);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const failed = Boolean(src && failedSrc === src);
 
   if (!src || failed) {
     return (
       <span
-        className={`asset-fallback ${className}`.trim()}
+        className="asset-fallback"
         aria-hidden={decorative ? true : undefined}
         title={decorative ? undefined : alt}
-        style={{ width: `${width}px`, height: `${height}px` }}
       >
         {fallbackText}
       </span>
@@ -46,11 +38,9 @@ export function HeroPortraitImg({
       alt={decorative ? "" : alt}
       width={width}
       height={height}
-      loading={priority ? "eager" : "lazy"}
-      fetchPriority={priority ? "high" : undefined}
-      decoding={priority ? "sync" : "async"}
-      className={className}
-      onError={() => setFailed(true)}
+      loading="lazy"
+      decoding="async"
+      onError={() => setFailedSrc(src)}
     />
   );
 }

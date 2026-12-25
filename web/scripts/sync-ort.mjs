@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -13,6 +13,19 @@ const REQUIRED_ORT_FILES = new Set([
   "ort-wasm-simd-threaded.wasm",
 ]);
 
+function filesMatch(srcPath, dstPath) {
+  try {
+    const srcStat = statSync(srcPath);
+    const dstStat = statSync(dstPath);
+    if (srcStat.size !== dstStat.size) {
+      return false;
+    }
+    return readFileSync(srcPath).equals(readFileSync(dstPath));
+  } catch {
+    return false;
+  }
+}
+
 mkdirSync(OUT_ORT, { recursive: true });
 for (const existing of readdirSync(OUT_ORT)) {
   if (!REQUIRED_ORT_FILES.has(existing)) {
@@ -22,8 +35,16 @@ for (const existing of readdirSync(OUT_ORT)) {
 
 const copied = [];
 for (const entry of REQUIRED_ORT_FILES) {
-  copyFileSync(join(SRC_DIST, entry), join(OUT_ORT, entry));
-  copied.push(entry);
+  const srcPath = join(SRC_DIST, entry);
+  const dstPath = join(OUT_ORT, entry);
+  if (!filesMatch(srcPath, dstPath)) {
+    copyFileSync(srcPath, dstPath);
+    copied.push(entry);
+  }
 }
 
-console.log(`Synced ${copied.length} onnxruntime-web WASM assets to ${OUT_ORT}`);
+if (copied.length > 0) {
+  console.log(`Synced ${copied.length} onnxruntime-web WASM assets to ${OUT_ORT}`);
+} else {
+  console.log(`onnxruntime-web WASM assets in ${OUT_ORT} are up to date`);
+}

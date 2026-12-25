@@ -72,17 +72,17 @@ export function LiveMatchesModal({
               <span className="live-dot" aria-hidden="true" />
               <span>Live Tournaments</span>
             </span>
-            <h3 id="live-matches-title" className="live-dialog__title">
+            <h2 id="live-matches-title" className="live-dialog__title">
               Pro Matches
               {matches.length > 0 ? (
                 <span className="live-dialog__count measured">{matches.length}</span>
               ) : null}
-            </h3>
+            </h2>
           </div>
           <div className="live-dialog__head-actions">
             <button
               type="button"
-              className="btn btn--quiet btn--sm"
+              className="btn btn--quiet live-dialog__refresh-btn"
               onClick={onRefresh}
               disabled={loading}
               aria-label="Refresh live tournament matches"
@@ -139,12 +139,12 @@ export function LiveMatchesModal({
                     className={`live-card live-card--pro ${isActive ? "is-active" : ""}`}
                     onClick={() => onSelectMatch(match)}
                   >
-                    <div className="live-card__meta">
+                    <span className="live-card__meta">
                       <span className="live-card__league">
                         <Trophy size={12} aria-hidden="true" />
                         <span>{match.leagueName}</span>
                       </span>
-                      <div className="live-card__badges">
+                      <span className="live-card__badges">
                         {match.isDraftComplete ? (
                           <span className="live-card__clock measured">
                             {formatGameClock(match.gameTimeSec)}
@@ -164,38 +164,38 @@ export function LiveMatchesModal({
                             <span>{match.spectators.toLocaleString("en-US")}</span>
                           </span>
                         ) : null}
-                      </div>
-                    </div>
+                      </span>
+                    </span>
 
-                    <div className="live-card__scorebar">
-                      <div className="live-card__side-title live-card__side-title--rad">
+                    <span className="live-card__scorebar">
+                      <span className="live-card__side-title live-card__side-title--rad">
                         <TeamLogoImg src={match.radiantLogoUrl} side="radiant" size={18} />
                         <span className="live-card__team-name">{match.radiantName}</span>
-                      </div>
-                      <div className="live-card__center live-card__center--inline">
-                        <div className="live-card__score measured">
+                      </span>
+                      <span className="live-card__center live-card__center--inline">
+                        <span className="live-card__score measured">
                           <span className="live-card__score-rad">{match.radiantScore}</span>
                           <span className="live-card__score-sep">:</span>
                           <span className="live-card__score-dire">{match.direScore}</span>
-                        </div>
+                        </span>
                         <span className={`live-card__lead live-card__lead--${lead.side} measured`}>
                           {lead.label}
                         </span>
-                      </div>
-                      <div className="live-card__side-title live-card__side-title--dire">
+                      </span>
+                      <span className="live-card__side-title live-card__side-title--dire">
                         <span className="live-card__team-name">{match.direName}</span>
                         <TeamLogoImg src={match.direLogoUrl} side="dire" size={18} />
-                      </div>
-                    </div>
+                      </span>
+                    </span>
 
-                    <div className="live-card__rosters">
+                    <span className="live-card__rosters">
                       {(
                         [
                           { side: "radiant", players: match.radiantPlayers },
                           { side: "dire", players: match.direPlayers },
                         ] as const
                       ).map(({ side, players }) => (
-                        <div key={side} className={`live-card__roster live-card__roster--${side}`}>
+                        <span key={side} className="live-card__roster">
                           {([1, 2, 3, 4, 5] as RolePosition[]).map((pos, idx) => {
                             const p = players[idx];
                             const hero = p?.heroId ? heroesById[String(p.heroId)] : undefined;
@@ -204,10 +204,8 @@ export function LiveMatchesModal({
                               ? `${roleName}: ${hero.display_name}${p?.name ? ` (${p.name})` : ""}`
                               : `${roleName}: ${p?.name || (inProgress ? "Unavailable" : "Draft")}`;
                             return (
-                              <div key={pos} className="live-roster-slot" title={title}>
-                                <span
-                                  className={`live-roster-slot__portrait ${hero ? "is-picked" : "is-empty"}`}
-                                >
+                              <span key={pos} className="live-roster-slot" title={title}>
+                                <span className="live-roster-slot__portrait">
                                   {hero ? (
                                     <HeroPortraitImg
                                       src={hero.img}
@@ -229,12 +227,12 @@ export function LiveMatchesModal({
                                 <span className="live-roster-slot__player">
                                   {p?.name || hero?.display_name || ROLE_NAMES[pos].short}
                                 </span>
-                              </div>
+                              </span>
                             );
                           })}
-                        </div>
+                        </span>
                       ))}
-                    </div>
+                    </span>
                   </button>
                 );
               })}

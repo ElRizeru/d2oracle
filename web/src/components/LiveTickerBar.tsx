@@ -41,6 +41,27 @@ export function LiveTickerBar({
   }
   const durationSec = Math.max(28, segment.length * 11);
 
+  const renderHeroStrip = (players: LiveTournamentMatch["radiantPlayers"]) => (
+    <span className="live-ticker-card__icons" aria-hidden="true">
+      {players.map((p, idx) => {
+        const hero = p?.heroId ? heroesById[String(p.heroId)] : undefined;
+        if (!hero) return null;
+        return (
+          <span key={idx} className="live-ticker-card__icon">
+            <HeroPortraitImg
+              src={hero.img}
+              alt={hero.display_name}
+              fallbackText={hero.display_name.slice(0, 2)}
+              width={20}
+              height={20}
+              decorative
+            />
+          </span>
+        );
+      })}
+    </span>
+  );
+
   const renderCard = (match: LiveTournamentMatch, key: string, hiddenCopy: boolean) => {
     const isActive = activeMatchId === match.matchId;
     const inProgress = isLiveMatchInProgress(match);
@@ -54,15 +75,15 @@ export function LiveTickerBar({
         onClick={() => onSelectMatch(match)}
         title={`${match.radiantName} vs ${match.direName} — ${match.leagueName}`}
       >
-        <div className="live-ticker-card__meta">
+        <span className="live-ticker-card__meta">
           <span className="live-ticker-card__tag">
             <Trophy size={10} aria-hidden="true" />
             <span>PRO MATCH</span>
           </span>
           <span className="live-ticker-card__league">{match.leagueName}</span>
-        </div>
+        </span>
 
-        <div className="live-ticker-card__center">
+        <span className="live-ticker-card__center">
           <span className="live-ticker-card__team-wrap">
             <TeamLogoImg src={match.radiantLogoUrl} side="radiant" size={16} />
             <span className="live-ticker-card__team live-ticker-card__team--rad">
@@ -70,26 +91,7 @@ export function LiveTickerBar({
             </span>
           </span>
 
-          {match.pickedCount > 0 ? (
-            <span className="live-ticker-card__icons" aria-hidden="true">
-              {match.radiantPlayers.map((p, idx) => {
-                const hero = p?.heroId ? heroesById[String(p.heroId)] : undefined;
-                if (!hero) return null;
-                return (
-                  <span key={idx} className="live-ticker-card__icon">
-                    <HeroPortraitImg
-                      src={hero.img}
-                      alt={hero.display_name}
-                      fallbackText={hero.display_name.slice(0, 2)}
-                      width={22}
-                      height={22}
-                      decorative
-                    />
-                  </span>
-                );
-              })}
-            </span>
-          ) : null}
+          {match.pickedCount > 0 ? renderHeroStrip(match.radiantPlayers) : null}
 
           <span className="live-ticker-card__score measured">
             <span className="is-rad">{match.radiantScore}</span>
@@ -97,26 +99,7 @@ export function LiveTickerBar({
             <span className="is-dire">{match.direScore}</span>
           </span>
 
-          {match.pickedCount > 0 ? (
-            <span className="live-ticker-card__icons" aria-hidden="true">
-              {match.direPlayers.map((p, idx) => {
-                const hero = p?.heroId ? heroesById[String(p.heroId)] : undefined;
-                if (!hero) return null;
-                return (
-                  <span key={idx} className="live-ticker-card__icon">
-                    <HeroPortraitImg
-                      src={hero.img}
-                      alt={hero.display_name}
-                      fallbackText={hero.display_name.slice(0, 2)}
-                      width={22}
-                      height={22}
-                      decorative
-                    />
-                  </span>
-                );
-              })}
-            </span>
-          ) : null}
+          {match.pickedCount > 0 ? renderHeroStrip(match.direPlayers) : null}
 
           <span className="live-ticker-card__team-wrap">
             <span className="live-ticker-card__team live-ticker-card__team--dire">
@@ -124,18 +107,18 @@ export function LiveTickerBar({
             </span>
             <TeamLogoImg src={match.direLogoUrl} side="dire" size={16} />
           </span>
-        </div>
+        </span>
 
-        <div className="live-ticker-card__status">
+        <span className="live-ticker-card__status">
           <span className="live-ticker-card__clock measured">
             {match.isDraftComplete || inProgress ? formatGameClock(match.gameTimeSec) : "Draft"}
           </span>
           <span className="live-ticker-card__sub">
             {match.isDraftComplete ? "LIVE" : `${match.pickedCount}/10`}
           </span>
-        </div>
+        </span>
 
-        <div className="live-ticker-card__mobile-sub">
+        <span className="live-ticker-card__mobile-sub">
           <span className="live-ticker-card__mobile-league">{match.leagueName}</span>
           <span className="measured">
             {match.isDraftComplete
@@ -144,7 +127,7 @@ export function LiveTickerBar({
                 ? `${formatGameClock(match.gameTimeSec)} · ${match.pickedCount}/10`
                 : `Draft ${match.pickedCount}/10`}
           </span>
-        </div>
+        </span>
       </button>
     );
   };
@@ -175,7 +158,9 @@ export function LiveTickerBar({
               style={{ "--ticker-duration": `${durationSec}s` } as CSSProperties}
             >
               <div className="live-ticker__group">
-                {segment.map((match, idx) => renderCard(match, `a-${match.matchId}-${idx}`, false))}
+                {segment.map((match, idx) =>
+                  renderCard(match, `a-${match.matchId}-${idx}`, idx >= matches.length),
+                )}
               </div>
               <div className="live-ticker__group" aria-hidden="true">
                 {segment.map((match, idx) => renderCard(match, `b-${match.matchId}-${idx}`, true))}

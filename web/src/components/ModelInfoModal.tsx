@@ -69,7 +69,7 @@ export function buildModelInfoViewData(
 
   const matchPoolSub =
     rankedMatches && proMatches
-      ? `${rankedMatches} Ranked · ${proMatches} Pro`
+      ? `${rankedMatches} Immortal Ranked · ${proMatches} Pro`
       : "Active patch matches";
 
   const heroPoolVal = heroCount != null ? `${heroCount} heroes` : "Active roster";
@@ -77,7 +77,7 @@ export function buildModelInfoViewData(
     itemCount != null ? `${itemCount} tracked items` : "Full item catalog";
 
   const updatedVal =
-    formatUtcDate(summary?.trained_at_utc) ?? formatUtcDate(vocab?.generated_at) ?? "Active cycle";
+    formatUtcDate(summary?.trained_at_utc) ?? formatUtcDate(vocab?.generated_at) ?? "Current patch";
   const snapshotDate = formatUtcDate(summary?.dataset_snapshot_utc ?? vocab?.generated_at);
   const updatedSub =
     snapshotDate && snapshotDate !== updatedVal ? `Data through ${snapshotDate}` : undefined;
@@ -132,7 +132,7 @@ export function buildModelInfoViewData(
         ? `±${summary.item_timing_mae_min.toFixed(1)} min timing margin`
         : "Core progression match";
     accuracyTiles.push({
-      label: "Next Key Item",
+      label: "Key Item Order",
       value: itemPct,
       sub: itemMargin,
     });
@@ -142,10 +142,10 @@ export function buildModelInfoViewData(
   if (durCov) {
     const durMargin =
       typeof summary?.duration_mae_min === "number" && Number.isFinite(summary.duration_mae_min)
-        ? `±${summary.duration_mae_min.toFixed(1)} min avg`
-        : "Inside expected match window";
+        ? `±${summary.duration_mae_min.toFixed(1)} min avg · 50% target`
+        : "50% target inside window";
     accuracyTiles.push({
-      label: "Duration Window",
+      label: "Games Inside Window",
       value: durCov,
       sub: durMargin,
     });
@@ -161,7 +161,7 @@ export function buildModelInfoViewData(
   const valCount = formatInt(summary?.val_matches);
   const validationCaption = valCount
     ? `Tested on ${valCount} recent matches`
-    : "Recent match evaluation";
+    : "Tested on recent matches";
 
   return {
     patchName,
@@ -214,9 +214,9 @@ export function ModelInfoModal({
         <div className="picker-dialog__header">
           <div className="model-info-dialog__title-wrap">
             <span className="model-info__kicker">Active Model</span>
-            <h3 id="model-info-title" className="model-info-dialog__title">
+            <h2 id="model-info-title" className="model-info-dialog__title">
               Patch {view.patchName}
-            </h3>
+            </h2>
           </div>
           <button
             type="button"
@@ -231,7 +231,7 @@ export function ModelInfoModal({
         <div className="model-info-dialog__body">
           <section className="model-info-section" aria-label="Patch data overview">
             <div className="detail-block__head">
-              <h4 className="model-info__section-title">Dataset &amp; Coverage</h4>
+              <h3 className="model-info__section-title">Match Pool &amp; Coverage</h3>
             </div>
             <div className="model-info-grid">
               {view.overviewTiles.map((tile) => (
@@ -247,7 +247,7 @@ export function ModelInfoModal({
           {view.accuracyTiles.length > 0 && (
             <section className="model-info-section" aria-label="Match accuracy">
               <div className="detail-block__head">
-                <h4 className="model-info__section-title">Match Accuracy</h4>
+                <h3 className="model-info__section-title">Match Accuracy</h3>
                 <span className="detail-block__sub">{view.validationCaption}</span>
               </div>
               <div className="model-info-metrics">
@@ -264,7 +264,7 @@ export function ModelInfoModal({
 
           <div className="model-info-notes">
             <p className="model-info-note">
-              Built from Ranked &amp; League Captains Mode matches on the active patch.
+              Built from Immortal Ranked &amp; Pro League matches on the active patch.
             </p>
           </div>
         </div>

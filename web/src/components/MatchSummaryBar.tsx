@@ -1,6 +1,8 @@
+import { memo } from "react";
 import { Clock, RotateCcw } from "lucide-react";
 
 import { ROLE_NAMES } from "../data/draftPresets";
+import type { LiveTournamentMatch } from "../data/liveMatches";
 import { formatLead10m, formatWinOddsPair, sanitizeFinite } from "../ml/decoder";
 import type {
   DraftPrediction,
@@ -8,8 +10,9 @@ import type {
   LaneKey,
   MatchPaceOption,
 } from "../types/oracle";
-import { FactionEmblem, GoldCoinIcon, LaneDirectionIcon } from "./DotaIcons";
+import { GoldCoinIcon, LaneDirectionIcon } from "./DotaIcons";
 import { HeroPortraitImg } from "./HeroPortraitImg";
+import { TeamLogoImg } from "./TeamLogoImg";
 
 interface MatchSummaryBarProps {
   prediction: DraftPrediction | null;
@@ -19,6 +22,7 @@ interface MatchSummaryBarProps {
   error: string | null;
   matchPace: MatchPaceOption;
   minDurationMin?: number;
+  activeLiveMatch?: LiveTournamentMatch | null;
   onSelectMatchPace: (pace: MatchPaceOption) => void;
   onRetry?: () => void;
 }
@@ -27,11 +31,15 @@ const SCALE_MIN = 20;
 const SCALE_MAX = 60;
 const SCALE_TICKS = [20, 30, 40, 50, 60] as const;
 
-const PACE_OPTIONS: ReadonlyArray<{ value: MatchPaceOption; label: string }> = [
-  { value: 0, label: "Auto" },
-  { value: 25, label: "Fast 25m" },
-  { value: 35, label: "Mid 35m" },
-  { value: 50, label: "Late 50m" },
+export const PACE_OPTIONS: ReadonlyArray<{
+  value: MatchPaceOption;
+  label: string;
+  shortLabel: string;
+}> = [
+  { value: 0, label: "Auto", shortLabel: "Auto" },
+  { value: 25, label: "Fast 25m", shortLabel: "25m" },
+  { value: 35, label: "Mid 35m", shortLabel: "35m" },
+  { value: 50, label: "Late 50m", shortLabel: "50m" },
 ];
 
 const LANE_POSITIONS: Record<
@@ -72,7 +80,7 @@ function getLaneHeroes(
     .filter((h): h is HeroPrediction => h !== undefined);
 }
 
-export function MatchSummaryBar({
+export const MatchSummaryBar = memo(function MatchSummaryBar({
   prediction,
   loadingEngine,
   predicting,
@@ -80,6 +88,7 @@ export function MatchSummaryBar({
   error,
   matchPace,
   minDurationMin = 15,
+  activeLiveMatch = null,
   onSelectMatchPace,
   onRetry,
 }: MatchSummaryBarProps) {
@@ -105,30 +114,44 @@ export function MatchSummaryBar({
   if (!prediction && filledCount === 10 && (loadingEngine || predicting)) {
     return (
       <section
-        className="summary-strip summary-strip--skeleton"
+        className="match-banner match-banner--skeleton"
         aria-live="polite"
         aria-busy="true"
         aria-label="Calculating match forecast"
       >
-        <div className="summary-cell">
-          <div className="summary-cell__top">
-            <span className="skeleton-box skeleton-box--sm" />
-            <span className="skeleton-box skeleton-box--xs" />
+        <div className="match-banner__hero">
+          <div className="banner-team">
+            <span className="skeleton-box skeleton-box--crest" />
+            <div className="banner-team__info">
+              <span className="skeleton-box skeleton-box--sm" />
+              <span className="skeleton-box skeleton-box--reading" />
+            </div>
           </div>
-          <div className="win-readout">
-            <span className="skeleton-box skeleton-box--reading" />
-            <span className="skeleton-box skeleton-box--reading" />
+          <div className="banner-center">
+            <div className="banner-clock-box">
+              <span className="skeleton-box skeleton-box--sm" />
+              <span className="skeleton-box skeleton-box--reading" />
+              <span className="skeleton-box skeleton-box--bar" />
+            </div>
           </div>
-          <div className="skeleton-box skeleton-box--bar" />
+          <div className="banner-team banner-team--dire">
+            <div className="banner-team__info banner-team__info--dire">
+              <span className="skeleton-box skeleton-box--sm" />
+              <span className="skeleton-box skeleton-box--reading" />
+            </div>
+            <span className="skeleton-box skeleton-box--crest" />
+          </div>
         </div>
-
-        <div className="summary-cell">
-          <div className="summary-cell__top">
-            <span className="skeleton-box skeleton-box--sm" />
-            <span className="skeleton-box skeleton-box--xs" />
+        <div className="banner-winbar" />
+        <div className="banner-laning">
+          <div className="laning-grid">
+            {[0, 1, 2].map((idx) => (
+              <div key={idx} className="lane-card">
+                <span className="skeleton-box skeleton-box--sm" />
+                <span className="skeleton-box skeleton-box--bar" />
+              </div>
+            ))}
           </div>
-          <span className="skeleton-box skeleton-box--reading" />
-          <div className="skeleton-box skeleton-box--bar" />
         </div>
       </section>
     );
@@ -162,6 +185,17 @@ export function MatchSummaryBar({
 
   const goldLead = formatLead10m(prediction.goldLead10m);
   const xpLead = formatLead10m(prediction.xpLead10m);
+  const goldLeadPct = Math.min(50, (Math.abs(sanitizeFinite(prediction.goldLead10m, 0)) / 3500) * 50);
+  const xpLeadPct = Math.min(50, (Math.abs(sanitizeFinite(prediction.xpLead10m, 0)) / 3500) * 50);
+
+  const radProName =
+    activeLiveMatch && activeLiveMatch.radiantName !== "Radiant"
+      ? activeLiveMatch.radiantName
+      : null;
+  const direProName =
+    activeLiveMatch && activeLiveMatch.direName !== "Dire"
+      ? activeLiveMatch.direName
+      : null;
 
   return (
     <section
@@ -175,11 +209,12 @@ export function MatchSummaryBar({
       <div className="match-banner__hero">
         <div className="banner-team banner-team--radiant">
           <div className="banner-team__crest banner-team__crest--radiant">
-            <FactionEmblem side="radiant" size={28} />
+            <TeamLogoImg src={activeLiveMatch?.radiantLogoUrl} side="radiant" size={28} />
           </div>
           <div className="banner-team__info">
             <div className="banner-team__title-row">
-              <span className="banner-team__name">Radiant</span>
+              <span className="banner-team__name">{radProName ?? "Radiant"}</span>
+              {radProName ? <span className="banner-team__faction">Radiant</span> : null}
               {radiantLeads ? (
                 <span className="banner-pill banner-pill--radiant nowrap">{edgeText}</span>
               ) : null}
@@ -275,12 +310,13 @@ export function MatchSummaryBar({
               {direLeads ? (
                 <span className="banner-pill banner-pill--dire nowrap">{edgeText}</span>
               ) : null}
-              <span className="banner-team__name">Dire</span>
+              {direProName ? <span className="banner-team__faction">Dire</span> : null}
+              <span className="banner-team__name">{direProName ?? "Dire"}</span>
             </div>
             <div className="banner-team__odds reading num">{direPctText}%</div>
           </div>
           <div className="banner-team__crest banner-team__crest--dire">
-            <FactionEmblem side="dire" size={28} />
+            <TeamLogoImg src={activeLiveMatch?.direLogoUrl} side="dire" size={28} />
           </div>
         </div>
       </div>
@@ -298,7 +334,9 @@ export function MatchSummaryBar({
           className="banner-winbar__fill banner-winbar__fill--dire"
           style={{ transform: `scaleX(${direProb})` }}
         />
+        <span className="banner-winbar__tick banner-winbar__tick--q1" aria-hidden="true" />
         <span className="banner-winbar__mid" aria-hidden="true" />
+        <span className="banner-winbar__tick banner-winbar__tick--q3" aria-hidden="true" />
       </div>
 
       <div className="banner-laning">
@@ -309,11 +347,29 @@ export function MatchSummaryBar({
               <GoldCoinIcon size={13} />
               <span className="lead10m-pill__k">Gold @10m</span>
               <strong>{goldLead.label}</strong>
+              {goldLead.side !== "even" ? (
+                <span className="lead10m-meter" aria-hidden="true">
+                  <span
+                    className={`lead10m-meter__fill lead10m-meter__fill--${goldLead.side}`}
+                    style={{ width: `${Math.max(8, goldLeadPct)}%` }}
+                  />
+                  <span className="lead10m-meter__center" />
+                </span>
+              ) : null}
             </span>
             <span className={`lead10m-pill lead10m-pill--${xpLead.side} measured nowrap`}>
               <span className="lead10m-dot lead10m-dot--xp" aria-hidden="true" />
               <span className="lead10m-pill__k">XP @10m</span>
               <strong>{xpLead.label}</strong>
+              {xpLead.side !== "even" ? (
+                <span className="lead10m-meter" aria-hidden="true">
+                  <span
+                    className={`lead10m-meter__fill lead10m-meter__fill--${xpLead.side}`}
+                    style={{ width: `${Math.max(8, xpLeadPct)}%` }}
+                  />
+                  <span className="lead10m-meter__center" />
+                </span>
+              ) : null}
             </span>
           </div>
         </div>
@@ -350,8 +406,8 @@ export function MatchSummaryBar({
                             src={hp.hero.img}
                             alt={hp.hero.display_name}
                             fallbackText={hp.hero.display_name.slice(0, 2)}
-                            width={30}
-                            height={17}
+                            width={34}
+                            height={19}
                           />
                         </span>
                       ))}
@@ -366,8 +422,8 @@ export function MatchSummaryBar({
                             src={hp.hero.img}
                             alt={hp.hero.display_name}
                             fallbackText={hp.hero.display_name.slice(0, 2)}
-                            width={30}
-                            height={17}
+                            width={34}
+                            height={19}
                           />
                         </span>
                       ))}
@@ -406,7 +462,7 @@ export function MatchSummaryBar({
                   >
                     Rad {lane.radiantPct}%
                   </span>
-                  <span className="lane-num lane-num--even">Even {lane.evenPct}%</span>
+                  <span className="lane-num">Even {lane.evenPct}%</span>
                   <span
                     className={`lane-num lane-num--dire ${lane.verdictSide === "dire" ? "is-winner" : ""}`}
                   >
@@ -420,4 +476,4 @@ export function MatchSummaryBar({
       </div>
     </section>
   );
-}
+});

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   ArrowLeftRight,
   Check,
@@ -12,6 +12,7 @@ import {
   RotateCcw,
   Shuffle,
   Trash2,
+  Undo2,
   X,
 } from "lucide-react";
 
@@ -21,7 +22,7 @@ import {
   type LiveTournamentMatch,
 } from "../data/liveMatches";
 import type { RecentDraftEntry } from "../data/recentDrafts";
-import type { DraftSlot, HeroMeta } from "../types/oracle";
+import type { DraftSlot, HeroMeta, TeamSide } from "../types/oracle";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { AttributeIcon, FactionEmblem, RoleIcon } from "./DotaIcons";
 import { HeroPortraitImg } from "./HeroPortraitImg";
@@ -39,17 +40,19 @@ interface DraftWorkspaceProps {
   draftQuery: string;
   recentDrafts: readonly RecentDraftEntry[];
   activeLiveMatch: LiveTournamentMatch | null;
+  canUndo: boolean;
   onOpenPicker: (slotIdx: number) => void;
   onDropSwap: (fromSlotIdx: number, toSlotIdx: number) => void;
   onClearSlot: (slotIdx: number) => void;
   onSwapSides: () => void;
   onRandomDraft: () => void;
   onClearAll: () => void;
+  onUndo: () => void;
   onLoadRecentDraft: (entry: RecentDraftEntry) => void;
   onClearRecentDrafts: () => void;
 }
 
-export function DraftWorkspace({
+export const DraftWorkspace = memo(function DraftWorkspace({
   slots,
   heroesById,
   vocabReady,
@@ -59,12 +62,14 @@ export function DraftWorkspace({
   draftQuery,
   recentDrafts,
   activeLiveMatch,
+  canUndo,
   onOpenPicker,
   onDropSwap,
   onClearSlot,
   onSwapSides,
   onRandomDraft,
   onClearAll,
+  onUndo,
   onLoadRecentDraft,
   onClearRecentDrafts,
 }: DraftWorkspaceProps) {
@@ -73,11 +78,12 @@ export function DraftWorkspace({
 
   const [dragSourceSlotIdx, setDragSourceSlotIdx] = useState<number | null>(null);
   const [dragOverSlotIdx, setDragOverSlotIdx] = useState<number | null>(null);
-  const [copiedLink, setCopiedLink] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [collapsed, setCollapsed] = useState(false);
   const [recentOpen, setRecentOpen] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   const recentWrapRef = useRef<HTMLDivElement | null>(null);
+  const recentBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (filledCount < 10 && collapsed) {
@@ -93,7 +99,7 @@ export function DraftWorkspace({
 
   useEffect(() => {
     if (!recentOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       if (recentWrapRef.current && !recentWrapRef.current.contains(e.target as Node)) {
         setRecentOpen(false);
       }
@@ -101,12 +107,13 @@ export function DraftWorkspace({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setRecentOpen(false);
+        recentBtnRef.current?.focus();
       }
     };
-    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
     return () => {
-      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [recentOpen]);
@@ -123,15 +130,13 @@ export function DraftWorkspace({
     if (typeof window === "undefined") return;
     const shareUrl = `${window.location.origin}${window.location.pathname}${draftQuery}`;
     const copied = await copyTextToClipboard(shareUrl);
-    if (copied) {
-      setCopiedLink(true);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = window.setTimeout(() => {
-        setCopiedLink(false);
-      }, 1800);
+    setCopyState(copied ? "copied" : "failed");
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
     }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopyState("idle");
+    }, 1800);
   };
 
   const renderSlotRow = (slot: DraftSlot) => {
@@ -287,87 +292,106 @@ export function DraftWorkspace({
     );
   };
 
-  const renderCollapsedStrip = () => (
-    <div className="draft-mini-bar">
-      <div className="draft-mini-team draft-mini-team--radiant">
-        <span className="draft-mini-team__label">
-          <FactionEmblem side="radiant" size={16} />
-          <span>Radiant</span>
-        </span>
-        <div className="draft-mini-team__portraits">
-          {radiantSlots.map((slot) => {
-            const hero = slot.heroId !== null ? heroesById[String(slot.heroId)] : undefined;
-            return (
-              <button
-                key={slot.slotIdx}
-                type="button"
-                className="draft-mini-chip draft-mini-chip--radiant"
-                onClick={() => onOpenPicker(slot.slotIdx)}
-                title={hero ? `${hero.display_name} (${ROLE_NAMES[slot.position].full})` : "Pick hero"}
-                aria-label={hero ? `Change Radiant ${ROLE_NAMES[slot.position].full}: ${hero.display_name}` : "Pick hero"}
-              >
-                <span className="draft-mini-chip__thumb">
-                  <HeroPortraitImg
-                    src={hero?.img}
-                    alt={hero?.display_name ?? ""}
-                    fallbackText={hero?.display_name.slice(0, 2) ?? "?"}
-                    width={68}
-                    height={32}
-                    decorative
-                  />
+  const renderMiniTeam = (side: TeamSide, teamSlots: readonly DraftSlot[]) => {
+    const label = side === "radiant" ? "Radiant" : "Dire";
+    const portraits = (
+      <div className="draft-mini-team__portraits">
+        {teamSlots.map((slot) => {
+          const hero = slot.heroId !== null ? heroesById[String(slot.heroId)] : undefined;
+          return (
+            <button
+              key={slot.slotIdx}
+              type="button"
+              className={`draft-mini-chip draft-mini-chip--${side}`}
+              onClick={() => onOpenPicker(slot.slotIdx)}
+              title={
+                hero ? `${hero.display_name} (${ROLE_NAMES[slot.position].full})` : "Pick hero"
+              }
+              aria-label={
+                hero
+                  ? `Change ${label} ${ROLE_NAMES[slot.position].full}: ${hero.display_name}`
+                  : "Pick hero"
+              }
+            >
+              <span className="draft-mini-chip__thumb">
+                <HeroPortraitImg
+                  src={hero?.img}
+                  alt={hero?.display_name ?? ""}
+                  fallbackText={hero?.display_name.slice(0, 2) ?? "?"}
+                  width={68}
+                  height={32}
+                  decorative
+                />
+              </span>
+              <span className="draft-mini-chip__role">
+                <RoleIcon position={slot.position} size={12} />
+                <span className="draft-mini-chip__role-label">
+                  {ROLE_NAMES[slot.position].short}
                 </span>
-                <span className="draft-mini-chip__role">
-                  <RoleIcon position={slot.position} size={12} />
-                  <span className="draft-mini-chip__role-label">{ROLE_NAMES[slot.position].short}</span>
-                </span>
-              </button>
-            );
-          })}
-        </div>
+              </span>
+            </button>
+          );
+        })}
       </div>
+    );
 
-      <span className="draft-mini-bar__vs" aria-hidden="true">
-        vs
+    const teamLabelEl = (
+      <span className="draft-mini-team__label">
+        {side === "radiant" ? (
+          <>
+            <FactionEmblem side="radiant" size={16} />
+            <span>Radiant</span>
+          </>
+        ) : (
+          <>
+            <span>Dire</span>
+            <FactionEmblem side="dire" size={16} />
+          </>
+        )}
       </span>
+    );
 
-      <div className="draft-mini-team draft-mini-team--dire">
-        <div className="draft-mini-team__portraits">
-          {direSlots.map((slot) => {
-            const hero = slot.heroId !== null ? heroesById[String(slot.heroId)] : undefined;
-            return (
-              <button
-                key={slot.slotIdx}
-                type="button"
-                className="draft-mini-chip draft-mini-chip--dire"
-                onClick={() => onOpenPicker(slot.slotIdx)}
-                title={hero ? `${hero.display_name} (${ROLE_NAMES[slot.position].full})` : "Pick hero"}
-                aria-label={hero ? `Change Dire ${ROLE_NAMES[slot.position].full}: ${hero.display_name}` : "Pick hero"}
-              >
-                <span className="draft-mini-chip__thumb">
-                  <HeroPortraitImg
-                    src={hero?.img}
-                    alt={hero?.display_name ?? ""}
-                    fallbackText={hero?.display_name.slice(0, 2) ?? "?"}
-                    width={68}
-                    height={32}
-                    decorative
-                  />
-                </span>
-                <span className="draft-mini-chip__role">
-                  <RoleIcon position={slot.position} size={12} />
-                  <span className="draft-mini-chip__role-label">{ROLE_NAMES[slot.position].short}</span>
-                </span>
-              </button>
-            );
-          })}
-        </div>
-        <span className="draft-mini-team__label">
-          <span>Dire</span>
-          <FactionEmblem side="dire" size={16} />
-        </span>
+    return (
+      <div className={`draft-mini-team draft-mini-team--${side}`}>
+        {side === "radiant" ? (
+          <>
+            {teamLabelEl}
+            {portraits}
+          </>
+        ) : (
+          <>
+            {portraits}
+            {teamLabelEl}
+          </>
+        )}
       </div>
-    </div>
-  );
+    );
+  };
+
+  const renderTeamColumn = (side: TeamSide, teamSlots: readonly DraftSlot[]) => {
+    const label = side === "radiant" ? "Radiant" : "Dire";
+    const logoUrl =
+      side === "radiant" ? activeLiveMatch?.radiantLogoUrl : activeLiveMatch?.direLogoUrl;
+    const rawProName =
+      side === "radiant" ? activeLiveMatch?.radiantName : activeLiveMatch?.direName;
+    const proName = rawProName && rawProName !== label ? rawProName : null;
+
+    return (
+      <div key={side} className="team-column" aria-label={`${label} roster`}>
+        <div className={`team-column__head team-column__head--${side}`}>
+          <div className="team-column__brand">
+            <TeamLogoImg src={logoUrl} side={side} size={18} />
+            <h2 className="team-column__title">{label}</h2>
+            {proName ? <span className="team-column__pro-name">{proName}</span> : null}
+          </div>
+          <span className="measured team-column__tag">
+            {teamSlots.filter((s) => s.heroId !== null).length}/5
+          </span>
+        </div>
+        <div className="team-column__rows">{teamSlots.map(renderSlotRow)}</div>
+      </div>
+    );
+  };
 
   return (
     <section className="draft-panel" aria-labelledby="draft-heading">
@@ -389,7 +413,9 @@ export function DraftWorkspace({
           </div>
           {!collapsed ? (
             <p className="draft-toolbar__sub">
-              Pick 10 heroes across roles.
+              {filledCount > 0
+                ? "Pick 10 heroes across roles · drag filled slots to swap."
+                : "Pick 10 heroes across roles."}
             </p>
           ) : null}
         </div>
@@ -408,9 +434,10 @@ export function DraftWorkspace({
           {recentDrafts.length > 0 && vocabReady ? (
             <div className="recent-drafts-wrap" ref={recentWrapRef}>
               <button
+                ref={recentBtnRef}
                 type="button"
                 className={`btn btn--quiet ${recentOpen ? "is-open" : ""}`}
-                aria-haspopup="menu"
+                aria-haspopup="dialog"
                 aria-expanded={recentOpen}
                 onClick={() => setRecentOpen((prev) => !prev)}
               >
@@ -418,7 +445,11 @@ export function DraftWorkspace({
                 <span>Recent</span>
               </button>
               {recentOpen ? (
-                <div className="recent-drafts-popover" role="menu" aria-label="Recent drafts">
+                <div
+                  className="recent-drafts-popover"
+                  role="dialog"
+                  aria-label="Recent drafts"
+                >
                   <div className="recent-drafts-popover__head">
                     <span>Recent drafts</span>
                     <button
@@ -443,49 +474,37 @@ export function DraftWorkspace({
                         <button
                           key={entry.id}
                           type="button"
-                          role="menuitem"
                           className="recent-draft-item"
                           onClick={() => {
                             onLoadRecentDraft(entry);
                             setRecentOpen(false);
                           }}
                         >
-                          <span className="recent-draft-item__side">
-                            {entry.radiantIds.map((hid) => {
-                              const h = heroesById[String(hid)];
-                              return (
-                                <span key={hid} className="recent-draft-item__thumb">
-                                  <HeroPortraitImg
-                                    src={h?.img}
-                                    alt={h?.display_name ?? ""}
-                                    fallbackText={h?.display_name.slice(0, 2) ?? "?"}
-                                    width={26}
-                                    height={15}
-                                    decorative
-                                  />
-                                </span>
-                              );
-                            })}
-                          </span>
-                          <span className="recent-draft-item__mid measured">
+                          {[entry.radiantIds, entry.direIds].map((sideIds, sideIdx) => (
+                            <span
+                              key={sideIdx}
+                              className="recent-draft-item__side"
+                              style={{ order: sideIdx === 0 ? 0 : 2 }}
+                            >
+                              {sideIds.map((hid) => {
+                                const h = heroesById[String(hid)];
+                                return (
+                                  <span key={hid} className="recent-draft-item__thumb">
+                                    <HeroPortraitImg
+                                      src={h?.img}
+                                      alt={h?.display_name ?? ""}
+                                      fallbackText={h?.display_name.slice(0, 2) ?? "?"}
+                                      width={26}
+                                      height={15}
+                                      decorative
+                                    />
+                                  </span>
+                                );
+                              })}
+                            </span>
+                          ))}
+                          <span className="recent-draft-item__mid measured" style={{ order: 1 }}>
                             {radPct !== null ? `${radPct}%` : "vs"}
-                          </span>
-                          <span className="recent-draft-item__side">
-                            {entry.direIds.map((hid) => {
-                              const h = heroesById[String(hid)];
-                              return (
-                                <span key={hid} className="recent-draft-item__thumb">
-                                  <HeroPortraitImg
-                                    src={h?.img}
-                                    alt={h?.display_name ?? ""}
-                                    fallbackText={h?.display_name.slice(0, 2) ?? "?"}
-                                    width={26}
-                                    height={15}
-                                    decorative
-                                  />
-                                </span>
-                              );
-                            })}
                           </span>
                         </button>
                       );
@@ -511,17 +530,36 @@ export function DraftWorkspace({
 
           <button
             type="button"
-            className={`btn ${copiedLink ? "is-copied" : ""}`}
+            className={`btn ${copyState === "copied" ? "is-copied" : ""}`}
             disabled={!vocabReady || filledCount === 0}
             onClick={() => void handleCopyDraftLink()}
           >
-            {copiedLink ? (
+            {copyState === "copied" ? (
               <Check size={14} aria-hidden="true" />
             ) : (
               <Link2 size={14} aria-hidden="true" />
             )}
-            <span>{copiedLink ? "Copied!" : "Copy draft link"}</span>
+            <span>
+              {copyState === "copied"
+                ? "Copied!"
+                : copyState === "failed"
+                  ? "Copy failed"
+                  : "Copy draft link"}
+            </span>
           </button>
+
+          {canUndo ? (
+            <button
+              type="button"
+              className="btn btn--quiet"
+              disabled={!vocabReady || predicting}
+              onClick={onUndo}
+              title="Undo last draft change (Ctrl+Z)"
+            >
+              <Undo2 size={14} aria-hidden="true" />
+              <span>Undo</span>
+            </button>
+          ) : null}
 
           <button
             type="button"
@@ -536,7 +574,7 @@ export function DraftWorkspace({
           {filledCount === 10 ? (
             <button
               type="button"
-              className="btn btn--quiet draft-collapse-btn"
+              className="btn btn--quiet"
               aria-expanded={!collapsed}
               onClick={() => setCollapsed((prev) => !prev)}
             >
@@ -557,50 +595,19 @@ export function DraftWorkspace({
       </div>
 
       {collapsed && filledCount === 10 ? (
-        renderCollapsedStrip()
+        <div className="draft-mini-bar">
+          {renderMiniTeam("radiant", radiantSlots)}
+          <span className="draft-mini-bar__vs" aria-hidden="true">
+            vs
+          </span>
+          {renderMiniTeam("dire", direSlots)}
+        </div>
       ) : (
         <div className="teams-grid">
-          <div className="team-column" aria-label="Radiant roster">
-            <div className="team-column__head team-column__head--radiant">
-              <div className="team-column__brand">
-                <TeamLogoImg
-                  src={activeLiveMatch?.radiantLogoUrl}
-                  side="radiant"
-                  size={18}
-                />
-                <h2 className="team-column__title">Radiant</h2>
-                {activeLiveMatch && activeLiveMatch.radiantName !== "Radiant" ? (
-                  <span className="team-column__pro-name">{activeLiveMatch.radiantName}</span>
-                ) : null}
-              </div>
-              <span className="measured team-column__tag">
-                {radiantSlots.filter((s) => s.heroId !== null).length}/5
-              </span>
-            </div>
-            <div className="team-column__rows">{radiantSlots.map(renderSlotRow)}</div>
-          </div>
-
-          <div className="team-column" aria-label="Dire roster">
-            <div className="team-column__head team-column__head--dire">
-              <div className="team-column__brand">
-                <TeamLogoImg
-                  src={activeLiveMatch?.direLogoUrl}
-                  side="dire"
-                  size={18}
-                />
-                <h2 className="team-column__title">Dire</h2>
-                {activeLiveMatch && activeLiveMatch.direName !== "Dire" ? (
-                  <span className="team-column__pro-name">{activeLiveMatch.direName}</span>
-                ) : null}
-              </div>
-              <span className="measured team-column__tag">
-                {direSlots.filter((s) => s.heroId !== null).length}/5
-              </span>
-            </div>
-            <div className="team-column__rows">{direSlots.map(renderSlotRow)}</div>
-          </div>
+          {renderTeamColumn("radiant", radiantSlots)}
+          {renderTeamColumn("dire", direSlots)}
         </div>
       )}
     </section>
   );
-}
+});

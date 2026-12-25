@@ -26,6 +26,7 @@ export function HeroDetailContent({
   vocab,
   sharePcts,
   bindTip,
+  compact = false,
   onCloseInline,
 }: {
   hp: HeroPrediction;
@@ -33,13 +34,14 @@ export function HeroDetailContent({
   vocab: VocabJson;
   sharePcts: RoundedCombatShares;
   bindTip: (data: TooltipPayload) => Record<string, unknown>;
+  compact?: boolean;
   onCloseInline?: () => void;
 }) {
-  const [copiedBuild, setCopiedBuild] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    setCopiedBuild(false);
+    setCopyState("idle");
   }, [hp.slotIdx, hp.hero.id]);
 
   useEffect(() => {
@@ -52,15 +54,13 @@ export function HeroDetailContent({
 
   const handleCopyBuild = async () => {
     const ok = await copyTextToClipboard(formatHeroBuildText(hp));
-    if (ok) {
-      setCopiedBuild(true);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = window.setTimeout(() => {
-        setCopiedBuild(false);
-      }, 1800);
+    setCopyState(ok ? "copied" : "failed");
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
     }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopyState("idle");
+    }, 1800);
   };
 
   const skillEntries = getLevelableSkillEntries(hp.hero, vocab.abilities.by_id);
@@ -82,96 +82,144 @@ export function HeroDetailContent({
     talentByLevelMap.size > 0 || hp.skills.some((s) => s.kind === "attribute");
 
   return (
-    <div className="hero-detail-panel">
-      <div className={`hero-detail-panel__head hero-detail-panel__head--${hp.side}`}>
-        <div className="hero-detail-panel__identity">
-          <span className="hero-detail-panel__portrait">
-            <HeroPortraitImg
-              src={hp.hero.img}
-              alt={hp.hero.display_name}
-              fallbackText={hp.hero.display_name.slice(0, 2)}
-              width={80}
-              height={45}
-              decorative
-            />
-          </span>
-          <div className="hero-detail-panel__title-block">
-            <div className="hero-detail-panel__name-row">
-              <h3>{hp.hero.display_name}</h3>
-              {earlySummary ? (
-                <span
-                  className="early-build-pill measured"
-                  title="Skill ranks by level 6"
-                >
-                  {earlySummary} @ 6
-                </span>
-              ) : null}
-            </div>
-            <p className="hero-detail-panel__subline">
-              <span className={`side-label--${hp.side}`}>
-                {hp.side === "radiant" ? "Radiant" : "Dire"}
-              </span>
-              <span aria-hidden="true">·</span>
-              <RoleIcon position={hp.position} size={13} />
-              <span>{ROLE_NAMES[hp.position].full}</span>
-            </p>
-          </div>
-        </div>
-
-        <div className="hero-detail-panel__summary-chips">
-          <span className="detail-kpi-chip measured">
-            <span className="detail-kpi-chip__k">K/D/A</span>
-            <strong>
-              {Math.round(hp.economy.kills.mid)}/{Math.round(hp.economy.deaths.mid)}/
-              {Math.round(hp.economy.assists.mid)}
-            </strong>
-          </span>
-          <span className="detail-kpi-chip detail-kpi-chip--gold measured">
-            <span className="detail-kpi-chip__k">GPM</span>
-            <strong>{formatRangeText(hp.economy.gpm)}</strong>
-          </span>
-          <span className="detail-kpi-chip detail-kpi-chip--xp measured">
-            <span className="detail-kpi-chip__k">XPM</span>
-            <strong>{formatRangeText(hp.economy.xpm)}</strong>
-          </span>
-          {totalItemsCost > 0 ? (
+    <div className={`hero-detail-panel ${compact ? "hero-detail-panel--compact" : ""}`}>
+      {compact ? (
+        <div className="hero-detail-panel__compact-bar">
+          <div className="hero-detail-panel__summary-chips">
             <span className="detail-kpi-chip measured">
-              <span className="detail-kpi-chip__k">Items</span>
-              <strong>{formatTotalGold(totalItemsCost)}</strong>
+              <span className="detail-kpi-chip__k">K/D/A</span>
+              <strong>
+                {Math.round(hp.economy.kills.mid)}/{Math.round(hp.economy.deaths.mid)}/
+                {Math.round(hp.economy.assists.mid)}
+              </strong>
             </span>
-          ) : null}
-          <button
-            type="button"
-            className={`btn btn--quiet detail-copy-btn ${copiedBuild ? "is-copied" : ""}`}
-            onClick={() => void handleCopyBuild()}
-            aria-label={`Copy ${hp.hero.display_name} build summary`}
-            title="Copy build summary"
-          >
-            {copiedBuild ? (
-              <Check size={13} aria-hidden="true" />
-            ) : (
-              <Copy size={13} aria-hidden="true" />
-            )}
-            <span>{copiedBuild ? "Copied!" : "Copy build"}</span>
-          </button>
-          {onCloseInline ? (
+            <span className="detail-kpi-chip detail-kpi-chip--gold measured">
+              <span className="detail-kpi-chip__k">GPM</span>
+              <strong>{formatRangeText(hp.economy.gpm)}</strong>
+            </span>
+            <span className="detail-kpi-chip detail-kpi-chip--xp measured">
+              <span className="detail-kpi-chip__k">XPM</span>
+              <strong>{formatRangeText(hp.economy.xpm)}</strong>
+            </span>
             <button
               type="button"
-              className="btn btn--icon detail-inline-close"
-              onClick={onCloseInline}
-              aria-label={`Collapse ${hp.hero.display_name} details`}
-              title="Collapse details"
+              className={`btn btn--quiet detail-copy-btn ${copyState === "copied" ? "is-copied" : ""}`}
+              onClick={() => void handleCopyBuild()}
+              aria-label={`Copy ${hp.hero.display_name} build summary`}
+              title="Copy build summary"
             >
-              <X size={15} aria-hidden="true" />
+              {copyState === "copied" ? (
+                <Check size={13} aria-hidden="true" />
+              ) : (
+                <Copy size={13} aria-hidden="true" />
+              )}
+              <span>
+                {copyState === "copied"
+                  ? "Copied!"
+                  : copyState === "failed"
+                    ? "Copy failed"
+                    : "Copy build"}
+              </span>
             </button>
-          ) : null}
+          </div>
         </div>
-      </div>
+      ) : (
+        <div className={`hero-detail-panel__head hero-detail-panel__head--${hp.side}`}>
+          <div className="hero-detail-panel__identity">
+            <span className="hero-detail-panel__portrait">
+              <HeroPortraitImg
+                src={hp.hero.img}
+                alt={hp.hero.display_name}
+                fallbackText={hp.hero.display_name.slice(0, 2)}
+                width={80}
+                height={45}
+                decorative
+              />
+            </span>
+            <div className="hero-detail-panel__title-block">
+              <div className="hero-detail-panel__name-row">
+                <h3>{hp.hero.display_name}</h3>
+                {earlySummary ? (
+                  <span
+                    className="early-build-pill measured"
+                    title="Skill ranks by level 6"
+                  >
+                    {earlySummary} @ 6
+                  </span>
+                ) : null}
+              </div>
+              <p className="hero-detail-panel__subline">
+                <span className={`side-label--${hp.side}`}>
+                  {hp.side === "radiant" ? "Radiant" : "Dire"}
+                </span>
+                <span aria-hidden="true">·</span>
+                <RoleIcon position={hp.position} size={13} />
+                <span>{ROLE_NAMES[hp.position].full}</span>
+              </p>
+            </div>
+          </div>
+
+          <div className="hero-detail-panel__summary-chips">
+            <span className="detail-kpi-chip measured">
+              <span className="detail-kpi-chip__k">K/D/A</span>
+              <strong>
+                {Math.round(hp.economy.kills.mid)}/{Math.round(hp.economy.deaths.mid)}/
+                {Math.round(hp.economy.assists.mid)}
+              </strong>
+            </span>
+            <span className="detail-kpi-chip detail-kpi-chip--gold measured">
+              <span className="detail-kpi-chip__k">GPM</span>
+              <strong>{formatRangeText(hp.economy.gpm)}</strong>
+            </span>
+            <span className="detail-kpi-chip detail-kpi-chip--xp measured">
+              <span className="detail-kpi-chip__k">XPM</span>
+              <strong>{formatRangeText(hp.economy.xpm)}</strong>
+            </span>
+            {totalItemsCost > 0 ? (
+              <span className="detail-kpi-chip measured">
+                <span className="detail-kpi-chip__k">Items</span>
+                <strong>{formatTotalGold(totalItemsCost)}</strong>
+              </span>
+            ) : null}
+            <button
+              type="button"
+              className={`btn btn--quiet detail-copy-btn ${copyState === "copied" ? "is-copied" : ""}`}
+              onClick={() => void handleCopyBuild()}
+              aria-label={`Copy ${hp.hero.display_name} build summary`}
+              title="Copy build summary"
+            >
+              {copyState === "copied" ? (
+                <Check size={13} aria-hidden="true" />
+              ) : (
+                <Copy size={13} aria-hidden="true" />
+              )}
+              <span>
+                {copyState === "copied"
+                  ? "Copied!"
+                  : copyState === "failed"
+                    ? "Copy failed"
+                    : "Copy build"}
+              </span>
+            </button>
+            {onCloseInline ? (
+              <button
+                type="button"
+                className="btn btn--icon detail-inline-close"
+                onClick={onCloseInline}
+                aria-label={`Collapse ${hp.hero.display_name} details`}
+                title="Collapse details"
+              >
+                <X size={15} aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
+        </div>
+      )}
 
       <div className="focus-bento">
         <div className="detail-block detail-block--staircase">
           <div className="detail-block__head">
-            <h4>Ability &amp; Skill Build</h4>
+            <h4>Skill build</h4>
             <span className="detail-block__sub">Levels 1–18 &amp; Talents</span>
           </div>
 
@@ -368,7 +416,10 @@ export function HeroDetailContent({
                                   +2
                                 </span>
                                 <span className="matrix-lvl-tag matrix-lvl-tag--talent measured">
-                                  {st.level}
+                                  {st.level}T
+                                </span>
+                                <span className="matrix-lvl-tag matrix-lvl-tag--attr measured">
+                                  +2
                                 </span>
                               </div>
                             ) : hasTalent ? (
@@ -389,7 +440,10 @@ export function HeroDetailContent({
                                   />
                                 </span>
                                 <span className="matrix-lvl-tag matrix-lvl-tag--talent measured">
-                                  {st.level}
+                                  {st.level}T
+                                </span>
+                                <span className="matrix-lvl-tag matrix-lvl-tag--attr measured">
+                                  +2
                                 </span>
                               </>
                             ) : isAttr ? (
@@ -431,9 +485,9 @@ export function HeroDetailContent({
             ) : null}
           </div>
           {hp.items.length === 0 ? (
-            <p className="muted-note">No key items predicted for this slot.</p>
+            <p className="muted-note">No key items in this build.</p>
           ) : (
-            <ol className="detail-items-list detail-items-list--dotted">
+            <ol className="detail-items-list">
               {hp.items.map((item, idx) => (
                 <li key={`${item.itemToken}-${idx}`} className="detail-item-row">
                   <span className="detail-item-row__step measured">{idx + 1}</span>
@@ -507,7 +561,7 @@ export function HeroDetailContent({
             </div>
             <div className="econ-stat">
               <span className="econ-stat__label">Assists</span>
-              <span className="econ-stat__val econ-stat__val--a measured">
+              <span className="econ-stat__val measured">
                 {formatRangeText(hp.economy.assists)}
               </span>
             </div>

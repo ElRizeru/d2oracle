@@ -195,19 +195,26 @@ export function BuildsAbilitiesView({
                           <li
                             key={step.level}
                             className={`mobile-skill-chip mobile-skill-chip--${colorKey} measured`}
+                            title={
+                              step.kind === "attribute"
+                                ? `Level ${step.level}: Attribute Bonus (+2)`
+                                : `Level ${step.level}: ${step.label}${step.rank ? ` (Rank ${step.rank})` : ""}`
+                            }
                           >
                             <span className="mobile-skill-chip__lvl">{step.level}</span>
                             <span>{step.shortTag}</span>
                           </li>,
                         ];
-                        if (
-                          (step.level === 10 || step.level === 15) &&
-                          hp.talents.some((t) => t.tier === step.level)
-                        ) {
+                        const pairedTal =
+                          step.level === 10 || step.level === 15
+                            ? hp.talents.find((t) => t.tier === step.level)
+                            : undefined;
+                        if (pairedTal) {
                           nodes.push(
                             <li
                               key={`${step.level}-talent`}
                               className="mobile-skill-chip mobile-skill-chip--talent measured"
+                              title={`Level ${step.level} Talent: ${pairedTal.displayName}`}
                             >
                               <span className="mobile-skill-chip__lvl">{step.level}</span>
                               <span>T</span>

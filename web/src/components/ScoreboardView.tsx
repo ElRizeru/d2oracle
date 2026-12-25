@@ -62,7 +62,7 @@ function TeamCompareCards({
       unit: "DPM",
     },
     {
-      label: "Building Damage / min",
+      label: "Tower Damage / min",
       radVal: radTotalsAll.towerDmg,
       direVal: direTotalsAll.towerDmg,
       unit: "DPM",
@@ -130,14 +130,14 @@ export function ScoreboardView({
             <thead>
               <tr>
                 <th scope="col">Hero</th>
-                <th scope="col">K / D / A</th>
-                <th scope="col">GPM</th>
-                <th scope="col">XPM</th>
-                <th scope="col">CS</th>
-                <th scope="col">Hero dmg</th>
-                <th scope="col">Tower dmg</th>
-                <th scope="col">Taken</th>
-                <th scope="col">Heal</th>
+                <th scope="col" className="num-col">K / D / A</th>
+                <th scope="col" className="num-col">GPM</th>
+                <th scope="col" className="num-col">XPM</th>
+                <th scope="col" className="num-col">CS</th>
+                <th scope="col" className="num-col">Hero dmg</th>
+                <th scope="col" className="num-col">Tower dmg</th>
+                <th scope="col" className="num-col">Taken</th>
+                <th scope="col" className="num-col">Heal</th>
                 <th scope="col" className="expand-th">
                   <span className="visually-hidden">Details</span>
                 </th>
@@ -167,6 +167,14 @@ export function ScoreboardView({
                     {section.heroes.map((hp) => {
                       const isExpanded = expandedSlotIdx === hp.slotIdx;
                       const shares = getSharePcts(hp.slotIdx);
+                      const teamMaxGpm = Math.max(...section.heroes.map((h) => Math.round(h.economy.gpm.mid)));
+                      const teamMaxXpm = Math.max(...section.heroes.map((h) => Math.round(h.economy.xpm.mid)));
+                      const teamMaxHeroDmg = Math.max(...section.heroes.map((h) => Math.round(h.combat.heroDamage.dpm)));
+                      const teamMaxTowerDmg = Math.max(...section.heroes.map((h) => Math.round(h.combat.towerDamage.dpm)));
+                      const isGpmLeader = Math.round(hp.economy.gpm.mid) === teamMaxGpm && teamMaxGpm > 0;
+                      const isXpmLeader = Math.round(hp.economy.xpm.mid) === teamMaxXpm && teamMaxXpm > 0;
+                      const isHeroDmgLeader = Math.round(hp.combat.heroDamage.dpm) === teamMaxHeroDmg && teamMaxHeroDmg > 0;
+                      const isTowerDmgLeader = Math.round(hp.combat.towerDamage.dpm) === teamMaxTowerDmg && teamMaxTowerDmg > 0;
                       const gpmRatio = Math.min(
                         100,
                         Math.max(8, (hp.economy.gpm.mid / maxHeroGpm) * 100),
@@ -232,7 +240,9 @@ export function ScoreboardView({
                               </span>
                             </td>
 
-                            <td className="metric-cell metric-cell--bar measured">
+                            <td
+                              className={`metric-cell metric-cell--bar measured ${isGpmLeader ? "is-team-leader" : ""}`}
+                            >
                               <span className="metric-cell__main metric-cell__main--gold">
                                 {formatRangeText(hp.economy.gpm)}
                               </span>
@@ -244,7 +254,9 @@ export function ScoreboardView({
                               </div>
                             </td>
 
-                            <td className="metric-cell metric-cell--bar measured">
+                            <td
+                              className={`metric-cell metric-cell--bar measured ${isXpmLeader ? "is-team-leader" : ""}`}
+                            >
                               <span className="metric-cell__main metric-cell__main--xp">
                                 {formatRangeText(hp.economy.xpm)}
                               </span>
@@ -265,7 +277,9 @@ export function ScoreboardView({
                               </span>
                             </td>
 
-                            <td className="combat-cell measured">
+                            <td
+                              className={`combat-cell measured ${isHeroDmgLeader ? "is-team-leader" : ""}`}
+                            >
                               <CombatCellContent
                                 stat={hp.combat.heroDamage}
                                 sharePct={shares.heroDamage}
@@ -273,7 +287,9 @@ export function ScoreboardView({
                                 showShare
                               />
                             </td>
-                            <td className="combat-cell measured">
+                            <td
+                              className={`combat-cell measured ${isTowerDmgLeader ? "is-team-leader" : ""}`}
+                            >
                               <CombatCellContent
                                 stat={hp.combat.towerDamage}
                                 sharePct={shares.towerDamage}
@@ -399,8 +415,13 @@ export function ScoreboardView({
           {teamSections.map((section) => (
             <div key={section.side} className="mobile-team-group">
               <div className={`mobile-team-group__head mobile-team-group__head--${section.side}`}>
-                <FactionEmblem side={section.side} size={14} />
-                <span>{section.label}</span>
+                <span className="mobile-team-group__brand">
+                  <FactionEmblem side={section.side} size={14} />
+                  <span>{section.label}</span>
+                </span>
+                <span className="mobile-team-group__summary measured">
+                  {section.totals.kills}K · {section.totals.gpmTotal.toLocaleString()} GPM
+                </span>
               </div>
 
               {section.heroes.map((hp) => {
@@ -448,56 +469,76 @@ export function ScoreboardView({
                     <div className="mobile-hero-card__combat measured">
                       <div className="mobile-stat-pill">
                         <span className="mobile-stat-pill__k">K/D/A</span>
-                        <strong>
-                          {Math.round(hp.economy.kills.mid)}/
-                          {Math.round(hp.economy.deaths.mid)}/
-                          {Math.round(hp.economy.assists.mid)}
+                        <strong className="mobile-stat-pill__v kda-inline">
+                          <span className="kda-k">{Math.round(hp.economy.kills.mid)}</span>
+                          <span className="kda-sep">/</span>
+                          <span className="kda-d">{Math.round(hp.economy.deaths.mid)}</span>
+                          <span className="kda-sep">/</span>
+                          <span className="kda-a">{Math.round(hp.economy.assists.mid)}</span>
                         </strong>
                       </div>
                       <div className="mobile-stat-pill">
                         <span className="mobile-stat-pill__k">GPM</span>
-                        <strong className="metric-cell__main--gold">
+                        <strong className="mobile-stat-pill__v metric-cell__main--gold">
                           {formatRangeText(hp.economy.gpm)}
                         </strong>
                       </div>
                       <div className="mobile-stat-pill">
                         <span className="mobile-stat-pill__k">XPM</span>
-                        <strong className="metric-cell__main--xp">
+                        <strong className="mobile-stat-pill__v metric-cell__main--xp">
                           {formatRangeText(hp.economy.xpm)}
                         </strong>
                       </div>
                       <div className="mobile-stat-pill">
                         <span className="mobile-stat-pill__k">CS</span>
-                        <strong>
-                          {formatRangeText(hp.economy.csTotal)} (
-                          {formatRangeText(hp.economy.csPerMin, 1)}/m)
-                        </strong>
+                        <span className="mobile-stat-pill__stack">
+                          <strong className="mobile-stat-pill__v">
+                            {formatRangeText(hp.economy.csTotal)}
+                          </strong>
+                          <span className="mobile-stat-pill__sub">
+                            {formatRangeText(hp.economy.csPerMin, 1)}/min
+                          </span>
+                        </span>
                       </div>
                       <div className="mobile-stat-pill">
                         <span className="mobile-stat-pill__k">Hero dmg</span>
-                        <strong>
-                          {Math.round(hp.combat.heroDamage.dpm)} DPM ({shares.heroDamage}%)
-                        </strong>
+                        <span className="mobile-stat-pill__stack">
+                          <strong className="mobile-stat-pill__v">
+                            {Math.round(hp.combat.heroDamage.dpm)} DPM
+                          </strong>
+                          <span className="mobile-stat-pill__sub">{shares.heroDamage}%</span>
+                        </span>
                       </div>
                       <div className="mobile-stat-pill">
                         <span className="mobile-stat-pill__k">Tower dmg</span>
-                        <strong>
-                          {Math.round(hp.combat.towerDamage.dpm)} DPM ({shares.towerDamage}%)
-                        </strong>
+                        <span className="mobile-stat-pill__stack">
+                          <strong className="mobile-stat-pill__v">
+                            {Math.round(hp.combat.towerDamage.dpm)} DPM
+                          </strong>
+                          <span className="mobile-stat-pill__sub">{shares.towerDamage}%</span>
+                        </span>
                       </div>
                       <div className="mobile-stat-pill">
                         <span className="mobile-stat-pill__k">Taken</span>
-                        <strong>
-                          {Math.round(hp.combat.damageTaken.dpm)} DPM ({shares.damageTaken}%)
-                        </strong>
+                        <span className="mobile-stat-pill__stack">
+                          <strong className="mobile-stat-pill__v">
+                            {Math.round(hp.combat.damageTaken.dpm)} DPM
+                          </strong>
+                          <span className="mobile-stat-pill__sub">{shares.damageTaken}%</span>
+                        </span>
                       </div>
                       <div className="mobile-stat-pill">
                         <span className="mobile-stat-pill__k">Heal</span>
-                        <strong>
-                          {quietHeal
-                            ? "—"
-                            : `${Math.round(hp.combat.healing.dpm)} HPM (${shares.healing}%)`}
-                        </strong>
+                        {quietHeal ? (
+                          <strong className="mobile-stat-pill__v">—</strong>
+                        ) : (
+                          <span className="mobile-stat-pill__stack">
+                            <strong className="mobile-stat-pill__v">
+                              {Math.round(hp.combat.healing.dpm)} HPM
+                            </strong>
+                            <span className="mobile-stat-pill__sub">{shares.healing}%</span>
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -509,6 +550,7 @@ export function ScoreboardView({
                           vocab={vocab}
                           sharePcts={shares}
                           bindTip={bindTip}
+                          compact
                         />
                       </div>
                     ) : null}

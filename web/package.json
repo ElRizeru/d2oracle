@@ -2,7 +2,11 @@
   "name": "d2oracle-web",
   "private": true,
   "version": "0.1.0",
+  "license": "MIT",
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "postinstall": "node scripts/sync-ort.mjs",
     "fetch-models": "node scripts/fetch-models.mjs",

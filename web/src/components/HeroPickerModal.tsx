@@ -2,9 +2,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, Search, X } from "lucide-react";
 
 import { ROLE_NAMES } from "../data/draftPresets";
-import { matchesHeroQuery } from "../data/heroSearch";
+import { HERO_ROLE_PRIORS } from "../data/heroRolePriors";
+import { scoreHeroQuery } from "../data/heroSearch";
 import type { DraftSlot, HeroMeta, HeroSuggestion } from "../types/oracle";
-import { AttributeIcon } from "./DotaIcons";
+import { AttributeIcon, RoleIcon } from "./DotaIcons";
 import { HeroPortraitImg } from "./HeroPortraitImg";
 
 interface HeroPickerModalProps {
@@ -18,8 +19,10 @@ interface HeroPickerModalProps {
   onClose: () => void;
 }
 
+const ROLE_FILTER_MIN_SHARE = 120;
+
 const ATTR_FILTERS: ReadonlyArray<{ key: string; label: string; attrIcon?: string }> = [
-  { key: "all_filter", label: "All attributes" },
+  { key: "all_filter", label: "All" },
   { key: "str", label: "Strength", attrIcon: "str" },
   { key: "agi", label: "Agility", attrIcon: "agi" },
   { key: "int", label: "Intelligence", attrIcon: "int" },
@@ -45,10 +48,12 @@ function formatAttrShort(attr: string | null): string {
 }
 
 function formatWinPct(prob: number): string {
+  if (!Number.isFinite(prob)) return "50.0%";
   return `${(Math.min(1, Math.max(0, prob)) * 100).toFixed(1)}%`;
 }
 
 function formatDeltaPct(delta: number): string {
+  if (!Number.isFinite(delta)) return "0.0%";
   const pct = delta * 100;
   if (Math.abs(pct) < 0.05) {
     return "0.0%";
@@ -70,6 +75,8 @@ export function HeroPickerModal({
   const searchRef = useRef<HTMLInputElement | null>(null);
   const [query, setQuery] = useState("");
   const [attrFilter, setAttrFilter] = useState("all_filter");
+  const [roleOnly, setRoleOnly] = useState(false);
+  const [highlightedIdx, setHighlightedIdx] = useState(0);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -78,6 +85,8 @@ export function HeroPickerModal({
     if (isOpen && !dialog.open) {
       setQuery("");
       setAttrFilter("all_filter");
+      setRoleOnly(false);
+      setHighlightedIdx(0);
       dialog.showModal();
       requestAnimationFrame(() => {
         searchRef.current?.focus({ preventScroll: true });
@@ -97,17 +106,38 @@ export function HeroPickerModal({
     return map;
   }, [allSlots, targetSlot]);
 
+  const trimmedQuery = query.trim();
+  const isSearching = trimmedQuery.length > 0;
+  const targetPosIdx = targetSlot ? targetSlot.position - 1 : -1;
+
   const filteredHeroes = useMemo(() => {
-    return heroes.filter((h) => {
+    const scored: Array<{ hero: HeroMeta; score: number }> = [];
+    for (const h of heroes) {
       if (attrFilter !== "all_filter" && h.primary_attr !== attrFilter) {
-        return false;
+        continue;
       }
-      return matchesHeroQuery(h, query);
-    });
-  }, [heroes, query, attrFilter]);
+      if (roleOnly && targetPosIdx >= 0) {
+        const prior = HERO_ROLE_PRIORS[h.id];
+        if (prior && (prior[targetPosIdx] ?? 0) < ROLE_FILTER_MIN_SHARE) {
+          continue;
+        }
+      }
+      const score = isSearching ? scoreHeroQuery(h, trimmedQuery) : 1;
+      if (score > 0) {
+        scored.push({ hero: h, score });
+      }
+    }
+    if (isSearching) {
+      scored.sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        return a.hero.display_name.localeCompare(b.hero.display_name);
+      });
+    }
+    return scored.map((entry) => entry.hero);
+  }, [heroes, trimmedQuery, isSearching, attrFilter, roleOnly, targetPosIdx]);
 
   const groupedHeroes = useMemo(() => {
-    if (attrFilter !== "all_filter") {
+    if (attrFilter !== "all_filter" || isSearching) {
       return [];
     }
     const buckets: Record<string, HeroMeta[]> = {
@@ -130,37 +160,44 @@ export function HeroPickerModal({
       ...g,
       heroes: buckets[g.attr]!,
     })).filter((g) => g.heroes.length > 0);
-  }, [filteredHeroes, attrFilter]);
+  }, [filteredHeroes, attrFilter, isSearching]);
 
   const visualOrderHeroes = useMemo(() => {
-    if (attrFilter === "all_filter") {
+    if (attrFilter === "all_filter" && !isSearching) {
       return groupedHeroes.flatMap((g) => g.heroes);
     }
     return filteredHeroes;
-  }, [attrFilter, groupedHeroes, filteredHeroes]);
+  }, [attrFilter, isSearching, groupedHeroes, filteredHeroes]);
 
-  const firstPickableHero = useMemo(
-    () => visualOrderHeroes.find((h) => !takenHeroMap.has(h.id)) ?? null,
-    [visualOrderHeroes, takenHeroMap],
-  );
+  useEffect(() => {
+    setHighlightedIdx(0);
+  }, [trimmedQuery, attrFilter, roleOnly]);
+
+  const activeHero = useMemo(() => {
+    if (visualOrderHeroes.length === 0) return null;
+    if (isSearching) {
+      const safeIdx = Math.min(highlightedIdx, visualOrderHeroes.length - 1);
+      return visualOrderHeroes[safeIdx] ?? null;
+    }
+    return visualOrderHeroes.find((h) => !takenHeroMap.has(h.id)) ?? visualOrderHeroes[0] ?? null;
+  }, [visualOrderHeroes, isSearching, highlightedIdx, takenHeroMap]);
 
   const slotTitle = targetSlot
     ? `Select hero for ${targetSlot.side === "radiant" ? "Radiant" : "Dire"} · ${ROLE_NAMES[targetSlot.position].full}`
     : "Select hero";
 
-  const showAttrMetaInCard = query.trim().length > 0;
   const showSuggestionsStrip =
-    query.trim().length === 0 &&
+    !isSearching &&
     attrFilter === "all_filter" &&
+    !roleOnly &&
     (loadingSuggestions || suggestions.length > 0);
 
   const renderHeroOption = (hero: HeroMeta) => {
     const owner = takenHeroMap.get(hero.id);
     const isCurrent = targetSlot?.heroId === hero.id;
-    const isEnterTarget =
-      query.trim().length > 0 && firstPickableHero?.id === hero.id;
+    const isEnterTarget = isSearching && activeHero?.id === hero.id;
     const ownerTag = owner
-      ? `${owner.side === "radiant" ? "Rad" : "Dir"} · ${ROLE_NAMES[owner.position].short}`
+      ? `${owner.side === "radiant" ? "Rad" : "Dire"} · ${ROLE_NAMES[owner.position].short}`
       : null;
     const ownerFullLabel = owner
       ? `${owner.side === "radiant" ? "Radiant" : "Dire"} ${ROLE_NAMES[owner.position].full}`
@@ -170,12 +207,10 @@ export function HeroPickerModal({
       <button
         key={hero.id}
         type="button"
-        role="option"
-        aria-selected={isCurrent}
-        disabled={owner !== undefined}
+        aria-current={isCurrent ? "true" : undefined}
         title={
           ownerFullLabel
-            ? `${hero.display_name} is assigned to ${ownerFullLabel}`
+            ? `Move ${hero.display_name} from ${ownerFullLabel}`
             : hero.display_name
         }
         className={`hero-option ${isCurrent ? "is-current" : ""} ${isEnterTarget ? "is-enter-target" : ""} ${owner ? `is-taken-${owner.side}` : ""}`}
@@ -197,7 +232,7 @@ export function HeroPickerModal({
             <span className={`hero-option__taken hero-option__taken--${owner.side} measured`}>
               {ownerTag}
             </span>
-          ) : showAttrMetaInCard ? (
+          ) : isSearching ? (
             <span className="hero-option__sub">
               <AttributeIcon attr={hero.primary_attr} size={13} />
               <span>{formatAttrShort(hero.primary_attr)}</span>
@@ -212,6 +247,7 @@ export function HeroPickerModal({
     <dialog
       ref={dialogRef}
       className="picker-dialog"
+      aria-labelledby="hero-picker-title"
       onClose={onClose}
       onCancel={(e) => {
         e.preventDefault();
@@ -224,17 +260,19 @@ export function HeroPickerModal({
       }}
     >
       <div className="picker-dialog__shell">
-          <div className="picker-dialog__header">
-            <h3 className="picker-dialog__title">{slotTitle}</h3>
-            <button
-              type="button"
-              className="btn btn--icon"
-              onClick={onClose}
-              aria-label="Close hero picker"
-            >
-              <X size={16} aria-hidden="true" />
-            </button>
-          </div>
+        <div className="picker-dialog__header">
+          <h2 id="hero-picker-title" className="picker-dialog__title">
+            {slotTitle}
+          </h2>
+          <button
+            type="button"
+            className="btn btn--icon"
+            onClick={onClose}
+            aria-label="Close hero picker"
+          >
+            <X size={16} aria-hidden="true" />
+          </button>
+        </div>
 
         <div className="picker-dialog__filters">
           <label htmlFor="hero-search-input" className="visually-hidden">
@@ -247,24 +285,48 @@ export function HeroPickerModal({
               id="hero-search-input"
               type="search"
               className="input search-wrap__input"
-              placeholder="Search hero (am, qop, np)…"
+              placeholder="Search hero (am, qop, ta, np)…"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && firstPickableHero) {
+                if (e.key === "ArrowDown" || e.key === "ArrowRight") {
+                  if (isSearching && visualOrderHeroes.length > 1) {
+                    e.preventDefault();
+                    setHighlightedIdx((prev) => (prev + 1) % visualOrderHeroes.length);
+                  }
+                } else if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
+                  if (isSearching && visualOrderHeroes.length > 1) {
+                    e.preventDefault();
+                    setHighlightedIdx(
+                      (prev) => (prev - 1 + visualOrderHeroes.length) % visualOrderHeroes.length,
+                    );
+                  }
+                } else if (e.key === "Enter" && activeHero) {
                   e.preventDefault();
-                  onSelectHero(firstPickableHero.id);
+                  onSelectHero(activeHero.id);
                 }
               }}
             />
-            {query.trim().length > 0 && firstPickableHero ? (
+            {isSearching && activeHero ? (
               <span className="search-wrap__hint measured">
-                Enter: {firstPickableHero.display_name}
+                Enter: {activeHero.display_name}
               </span>
             ) : null}
           </div>
 
-          <div className="attr-tabs" role="group" aria-label="Filter by primary attribute">
+          <div className="attr-tabs" role="group" aria-label="Filter heroes">
+            {targetSlot ? (
+              <button
+                type="button"
+                className={`chip-btn chip-btn--role ${roleOnly ? "is-selected" : ""}`}
+                aria-pressed={roleOnly}
+                onClick={() => setRoleOnly((prev) => !prev)}
+                title={`Show heroes commonly played as ${ROLE_NAMES[targetSlot.position].full}`}
+              >
+                <RoleIcon position={targetSlot.position} size={13} />
+                <span>Typical {ROLE_NAMES[targetSlot.position].short}</span>
+              </button>
+            ) : null}
             {ATTR_FILTERS.map((f) => (
               <button
                 key={f.key}
@@ -273,9 +335,7 @@ export function HeroPickerModal({
                 aria-pressed={attrFilter === f.key}
                 onClick={() => setAttrFilter(f.key)}
               >
-                {f.attrIcon ? (
-                  <AttributeIcon attr={f.attrIcon} size={14} />
-                ) : null}
+                {f.attrIcon ? <AttributeIcon attr={f.attrIcon} size={14} /> : null}
                 <span>{f.label}</span>
               </button>
             ))}
@@ -355,12 +415,13 @@ export function HeroPickerModal({
                 onClick={() => {
                   setQuery("");
                   setAttrFilter("all_filter");
+                  setRoleOnly(false);
                 }}
               >
                 Reset filters
               </button>
             </div>
-          ) : attrFilter === "all_filter" ? (
+          ) : attrFilter === "all_filter" && !isSearching ? (
             <div className="picker-groups">
               {groupedHeroes.map((group) => (
                 <section
@@ -375,18 +436,12 @@ export function HeroPickerModal({
                     </span>
                     <span className="measured picker-group__count">{group.heroes.length}</span>
                   </header>
-                  <div
-                    className="picker-group__grid"
-                    role="listbox"
-                    aria-label={`${group.label} heroes`}
-                  >
-                    {group.heroes.map(renderHeroOption)}
-                  </div>
+                  <div className="picker-group__grid">{group.heroes.map(renderHeroOption)}</div>
                 </section>
               ))}
             </div>
           ) : (
-            <div className="picker-group__grid" role="listbox" aria-label="Available heroes">
+            <div className="picker-group__grid" aria-label="Matching heroes">
               {filteredHeroes.map(renderHeroOption)}
             </div>
           )}
