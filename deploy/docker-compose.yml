@@ -5,8 +5,16 @@ services:
       dockerfile: deploy/Dockerfile
     container_name: d2oracle-collector
     restart: unless-stopped
+    init: true
     mem_limit: 768m
+    memswap_limit: 768m
+    pids_limit: 128
     stop_grace_period: 45s
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     env_file:
@@ -20,8 +28,9 @@ services:
     logging:
       driver: json-file
       options:
-        max-size: "25m"
-        max-file: "5"
+        max-size: "10m"
+        max-file: "3"
+        compress: "true"
 
 volumes:
   collector_data:

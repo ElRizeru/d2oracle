@@ -2,7 +2,9 @@
 
 ## Reporting a vulnerability
 
-If you find a security issue, leaked secret, or data-privacy bug (for example player-identifying fields entering the public Parquet dataset), do not open a public issue. Use GitHub's private vulnerability reporting via the **Security** tab (**Report a vulnerability**).
+If you find a security issue, leaked secret, or data-privacy bug (for example player-identifying fields entering the public Parquet dataset), do not open a public issue with details. Use GitHub's private vulnerability reporting via the **Security** tab (**Report a vulnerability**).
+
+If private vulnerability reporting is not enabled or visible on the repository, open a minimal issue requesting a private contact channel without posting any secrets, tokens, or exploit reproducers.
 
 Do not include real API keys, tokens, or `.env` files in reports or issues.
 

@@ -12,12 +12,13 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   python:
     name: Python Lint & Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -29,10 +30,8 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          python-version: ${{ matrix.python-version }}
           enable-cache: true
-
-      - name: Setup Python ${{ matrix.python-version }}
-        run: uv python install ${{ matrix.python-version }}
 
       - name: Verify uv.lock
         if: matrix.python-version == '3.12'
@@ -56,6 +55,7 @@ jobs:
   web:
     name: Web Typecheck & Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,6 +74,12 @@ jobs:
       - name: Typecheck
         working-directory: web
         run: npm run typecheck
+
+      - name: Cache ONNX weights
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: web/public/models/*.onnx
+          key: onnx-weights-${{ hashFiles('web/public/models/weights-manifest.json') }}
 
       - name: Fetch ONNX weights
         working-directory: web
