@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import json
 import logging
@@ -18,11 +19,12 @@ from collector.clients.stratz import StratzClient
 from collector.db import CollectorDB
 from collector.parquet_writer import write_parquet_shard
 from shared.constants import PARQUET_SCHEMA_VERSION, VOCAB_SCHEMA_VERSION
-from shared.dotaconstants import fetch_dotaconstants
+from shared.dotaconstants import atomic_write_text, fetch_dotaconstants
 from shared.valve_datafeed import (
     DATAFEED_FETCH_ERRORS,
     fetch_valve_constants,
     fetch_valve_hero_list,
+    fetch_valve_item_list,
     fetch_valve_patchnotes_list,
 )
 from shared.vocab import build_vocab
@@ -135,7 +137,7 @@ class PatchManager:
             )
             if matched_idx is not None and matched_idx + 1 < len(clean_valve):
                 max_start = int(clean_valve[matched_idx + 1]["patch_timestamp"])
-            elif clean_valve:
+            elif matched_idx is None and clean_valve:
                 later = [p for p in clean_valve if int(p["patch_timestamp"]) > stratz_as_of + 86400]
                 if later:
                     max_start = int(later[0]["patch_timestamp"])
@@ -230,8 +232,26 @@ class PatchManager:
                 if anchor_id is not None and anchor_id == target_id and anchor_name
                 else latest_name
             )
-            target = {"id": target_id, "name": target_name, "asOfDateTime": latest_ts}
-            return target, target_id, (target_id,), 0, None, False
+            matched_idx = next(
+                (
+                    i
+                    for i, p in enumerate(clean_valve)
+                    if str(p["patch_number"]).strip().lower() == target_name.lower()
+                ),
+                None,
+            )
+            target_ts = (
+                int(clean_valve[matched_idx]["patch_timestamp"])
+                if matched_idx is not None
+                else latest_ts
+            )
+            max_start = (
+                int(clean_valve[matched_idx + 1]["patch_timestamp"])
+                if matched_idx is not None and matched_idx + 1 < len(clean_valve)
+                else None
+            )
+            target = {"id": target_id, "name": target_name, "asOfDateTime": target_ts}
+            return target, target_id, (target_id,), 0, max_start, False
 
         if anchor_id is not None and anchor_name:
             if anchor_name.lower() == latest_name.lower():
@@ -418,8 +438,9 @@ class PatchManager:
             odota_consts,
             valve_datafeed=valve_consts,
         )
-        self._vocab_cache_path(gv_id).write_text(
-            json.dumps(vocab, ensure_ascii=False, indent=2), encoding="utf-8"
+        atomic_write_text(
+            self._vocab_cache_path(gv_id),
+            json.dumps(vocab, ensure_ascii=False, indent=2),
         )
         return vocab
 
@@ -481,17 +502,6 @@ class PatchManager:
         valve_ahead_resolved = prev is not None and bool(prev.get("valveAhead")) and not valve_ahead
         switched = prev is not None and int(prev["id"]) != new_id and not prev_same_name
 
-        if same_name_id_mismatch and prev is not None:
-            old_id = int(prev["id"])
-            migrated = self.db.migrate_buffered_game_version(old_id, new_id)
-            logger.warning(
-                "Reconciled Valve-ahead gameVersionId for patch %s: %d -> %d (migrated %d buffered matches)",
-                new_name,
-                old_id,
-                new_id,
-                migrated,
-            )
-
         if switched and prev is not None:
             old_id = int(prev["id"])
             old_name = str(prev["name"])
@@ -522,12 +532,11 @@ class PatchManager:
                             as_of_datetime=int(stray_meta.get("asOfDateTime") or 0),
                             is_active_patch=False,
                         )
-            self.db.reset_for_new_patch()
 
         vocab_path = self._vocab_cache_path(new_id)
         local_vocab = self._load_valid_local_vocab(vocab_path, new_id, expected_name=new_name)
 
-        # Detect mid-patch hero releases (e.g., new hero released without bumping patch name)
+        # Detect mid-patch hero or item releases without bumping patch name.
         catalog_drift = False
         if local_vocab is not None and self.use_valve_datafeed:
             try:
@@ -547,6 +556,49 @@ class PatchManager:
                     catalog_drift = True
             except DATAFEED_FETCH_ERRORS as exc:
                 logger.warning("Valve herolist drift check failed (%s); keeping cached vocab", exc)
+
+            if not catalog_drift:
+                try:
+                    valve_items = await fetch_valve_item_list(
+                        self.http_client, cache_dir=self.constants_cache_dir
+                    )
+                    valve_item_ids = {
+                        int(it["id"])
+                        for it in valve_items
+                        if it.get("id") is not None
+                        and not str(it.get("name") or "").startswith("item_recipe_")
+                        and int(
+                            it["neutral_item_tier"]
+                            if it.get("neutral_item_tier") is not None
+                            else -1
+                        )
+                        == -1
+                    }
+                    items_sec = local_vocab.get("items") or {}
+                    known_item_ids = {int(k) for k in (items_sec.get("by_id") or {})} | {
+                        int(k) for k in (items_sec.get("aliases") or {})
+                    }
+                    itemdata_cache = (
+                        self.constants_cache_dir / "valve_datafeed" / "itemdata_by_id.json"
+                    )
+                    if itemdata_cache.exists():
+                        with contextlib.suppress(OSError, ValueError):
+                            cached_itemdata = json.loads(itemdata_cache.read_text(encoding="utf-8"))
+                            if isinstance(cached_itemdata, dict):
+                                for k in cached_itemdata:
+                                    with contextlib.suppress(TypeError, ValueError):
+                                        known_item_ids.add(int(k))
+                    missing_items = sorted(valve_item_ids - known_item_ids)
+                    if missing_items:
+                        logger.warning(
+                            "Detected mid-patch item release in Valve datafeed (new item IDs=%s); rebuilding vocab.json",
+                            missing_items,
+                        )
+                        catalog_drift = True
+                except DATAFEED_FETCH_ERRORS as exc:
+                    logger.warning(
+                        "Valve itemlist drift check failed (%s); keeping cached vocab", exc
+                    )
 
         hf_needs_update = False
         if not skip_hf_upload and (
@@ -595,13 +647,33 @@ class PatchManager:
             assert local_vocab is not None
             vocab = local_vocab
 
-        self.db.set_active_patch(
-            new_id,
-            new_name,
-            new_as_of,
-            min_start_datetime=min_start_datetime if valve_ahead else None,
-            valve_ahead=valve_ahead,
-        )
+        if same_name_id_mismatch and prev is not None:
+            old_id = int(prev["id"])
+            migrated = self.db.migrate_buffered_game_version(old_id, new_id)
+            logger.warning(
+                "Reconciled Valve-ahead gameVersionId for patch %s: %d -> %d (migrated %d buffered matches)",
+                new_name,
+                old_id,
+                new_id,
+                migrated,
+            )
+
+        if switched:
+            self.db.switch_active_patch(
+                new_id,
+                new_name,
+                new_as_of,
+                min_start_datetime=min_start_datetime if valve_ahead else None,
+                valve_ahead=valve_ahead,
+            )
+        else:
+            self.db.set_active_patch(
+                new_id,
+                new_name,
+                new_as_of,
+                min_start_datetime=min_start_datetime if valve_ahead else None,
+                valve_ahead=valve_ahead,
+            )
         self.current = ActivePatchContext(
             gv_id=new_id,
             gv_name=new_name,

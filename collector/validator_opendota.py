@@ -9,9 +9,9 @@ from typing import Any
 from collector.validator_common import (
     ValidationResult,
     _align_steam_ability_upgrades,
-    _build_item_short_to_id_map,
     _clamp,
     _extract_opendota_purchase_events,
+    _get_vocab_lookup,
     _parse_league_id,
     _resolve_upgrade_rank_and_level,
 )
@@ -174,22 +174,34 @@ def compute_opendota_lane_outcomes(
     return results[0], results[1], results[2]
 
 
-def _has_immortal_opendota_ranks(players: list[dict[str, Any]], source: str) -> bool:
+def _extract_known_ranks(players: list[dict[str, Any]]) -> list[int]:
     known_ranks: list[int] = []
     for p in players:
+        if not isinstance(p, dict):
+            continue
         rt = p.get("rank_tier")
-        if rt is not None:
-            try:
-                rt_int = int(rt)
-            except (TypeError, ValueError):
-                rt_int = 0
-            if rt_int > 0:
-                known_ranks.append(rt_int)
+        if rt is None or isinstance(rt, bool):
+            continue
+        try:
+            rt_int = int(rt)
+        except (TypeError, ValueError):
+            continue
+        if rt_int > 0:
+            known_ranks.append(rt_int)
+    return known_ranks
+
+
+def _has_immortal_opendota_ranks(players: list[dict[str, Any]], source: str) -> bool:
+    known_ranks = _extract_known_ranks(players)
     if len(known_ranks) >= 5:
         immortal_cnt = sum(1 for r in known_ranks if r >= IMMORTAL_BRACKET * 10)
         avg_rt = sum(known_ranks) / len(known_ranks)
         return immortal_cnt >= 5 or avg_rt >= 77.5
-    return len(known_ranks) == 0 and source in _TRUSTED_IMMORTAL_LIVE_SOURCES
+    if source in _TRUSTED_IMMORTAL_LIVE_SOURCES:
+        return len(known_ranks) == 0 or (
+            all(r >= 75 for r in known_ranks) and (sum(known_ranks) / len(known_ranks)) >= 77.5
+        )
+    return False
 
 
 def prevalidate_opendota_match(
@@ -356,11 +368,11 @@ def validate_and_transform_opendota_match(
     dire_sorted = sorted(dire_players, key=lambda p: pos_by_slot[int(p["player_slot"])])
     ordered = rad_sorted + dire_sorted
 
-    short_to_canon = _build_item_short_to_id_map(vocab)
-    abilities_sec = vocab.get("abilities") or {}
-    ab_by_id = abilities_sec.get("by_id") or {}
-    talent_id_set = {int(x) for x in (abilities_sec.get("talent_ids") or [])}
-    ab_aliases = {int(k): int(v) for k, v in (abilities_sec.get("aliases") or {}).items()}
+    lookup = _get_vocab_lookup(vocab)
+    short_to_canon = lookup.item_short_to_canon
+    ab_by_id = lookup.ab_by_id
+    talent_id_set = lookup.talent_ids
+    ab_aliases = lookup.ab_aliases
     pre_game_dur = int(steam_match.get("pre_game_duration") or 90) if steam_match else 90
 
     player_slots: list[int] = []
@@ -507,6 +519,8 @@ def validate_and_transform_opendota_match(
                 a_levels.append(_clamp(lvl, 0, 30))
                 a_ranks.append(_clamp(rank, 1, 10))
                 a_talents.append(is_tal)
+            if not a_ids:
+                return ValidationResult(valid=False, retryable=False, reason="empty_ability_events")
 
         ability_learn_ids.append(a_ids)
         ability_learn_times.append(a_times)
@@ -515,11 +529,7 @@ def validate_and_transform_opendota_match(
         ability_learn_is_talent.append(a_talents)
 
     top_out, mid_out, bot_out = compute_opendota_lane_outcomes(players)
-    known_ranks = [
-        int(p["rank_tier"])
-        for p in players
-        if p.get("rank_tier") is not None and int(p.get("rank_tier") or 0) > 0
-    ]
+    known_ranks = _extract_known_ranks(players)
     avg_rank = round(sum(known_ranks) / len(known_ranks)) if known_ranks else None
     start_datetime = (
         int(steam_match.get("start_time") or od_match.get("start_time") or 0)

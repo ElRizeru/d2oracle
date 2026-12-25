@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import time
@@ -30,6 +29,7 @@ DEFAULT_BFS_MAX_AGE_SECONDS: int = 0  # 0 = entire active patch since active_gv_
 MIN_PUBLIC_AVG_RANK_TIER: int = 80
 PRO_OVERLAP_LOOKBACK_SECONDS: int = 14400
 PRO_FALLBACK_DURATION_SECONDS: int = 2400
+PRO_CATCHUP_MAX_PAGES: int = 6
 STEAM_HISTORY_MIN_PLAYER_PRIORITY: int = 10
 STEAM_HISTORY_BATCH_SIZE: int = 5
 STEAM_HISTORY_MIN_DELAY_SECONDS: int = 5400
@@ -77,8 +77,43 @@ class DiscoveryEngine:
         player_ids: set[int] = set()
         ranked_match_ids: set[int] = set()
         league_match_ids: set[int] = set()
+        succeeded = 0
+        last_exc: Exception | None = None
+
+        def _persist() -> int:
+            inserted = self.db.enqueue_players(sorted(player_ids), source="steam_live", priority=15)
+            league_inserted = 0
+            if league_match_ids:
+                league_inserted = self.db.enqueue_matches(
+                    [(mid, "steam_live_league") for mid in sorted(league_match_ids)],
+                    delay_seconds=LIVE_LEAGUE_DELAY_SECONDS,
+                )
+            ranked_inserted = 0
+            if ranked_match_ids:
+                ranked_inserted = self.db.enqueue_matches(
+                    [
+                        (mid, "steam_live_ranked")
+                        for mid in sorted(ranked_match_ids - league_match_ids)
+                    ],
+                    delay_seconds=LIVE_RANKED_DELAY_SECONDS,
+                )
+            if player_ids or league_match_ids or ranked_match_ids:
+                logger.info(
+                    "Steam live discovery: found=%d unique_players (enqueued=%d), "
+                    "league_matches=%d (enqueued=%d, delayed=%dm), ranked_matches=%d (enqueued=%d)",
+                    len(player_ids),
+                    inserted,
+                    len(league_match_ids),
+                    league_inserted,
+                    LIVE_LEAGUE_DELAY_SECONDS // 60,
+                    len(ranked_match_ids),
+                    ranked_inserted,
+                )
+            return inserted
+
         try:
             top_games = await self.steam.get_top_live_games(partner=0)
+            succeeded += 1
             for game in top_games:
                 lobby = game.get("lobby_type")
                 league = int(game.get("league_id") or 0)
@@ -96,15 +131,19 @@ class DiscoveryEngine:
                     aid = int(p.get("account_id") or 0)
                     if 0 < aid != STEAM_ANONYMOUS_ACCOUNT_ID:
                         player_ids.add(aid)
-        except (QuotaExhaustedError, SteamTransientError, SteamAPIError, httpx.HTTPError) as exc:
+        except QuotaExhaustedError:
+            raise
+        except (SteamTransientError, SteamAPIError, httpx.HTTPError) as exc:
             if isinstance(exc, SteamAPIError) and (
                 "HTTP 401" in str(exc) or "HTTP 403" in str(exc)
             ):
                 raise
             logger.warning("Steam GetTopLiveGame failed: %s", exc)
+            last_exc = exc
 
         try:
             league_games = await self.steam.get_live_league_games()
+            succeeded += 1
             for game in league_games:
                 mid = int(game.get("match_id") or 0)
                 lid = int(game.get("league_id") or 0)
@@ -118,50 +157,26 @@ class DiscoveryEngine:
                     aid = int(p.get("account_id") or 0)
                     if 0 < aid != STEAM_ANONYMOUS_ACCOUNT_ID:
                         player_ids.add(aid)
-        except (QuotaExhaustedError, SteamTransientError, SteamAPIError, httpx.HTTPError) as exc:
+        except QuotaExhaustedError:
+            _persist()
+            raise
+        except (SteamTransientError, SteamAPIError, httpx.HTTPError) as exc:
             if isinstance(exc, SteamAPIError) and (
                 "HTTP 401" in str(exc) or "HTTP 403" in str(exc)
             ):
+                _persist()
                 raise
             logger.warning("Steam GetLiveLeagueGames failed: %s", exc)
+            last_exc = exc
 
-        inserted = self.db.enqueue_players(sorted(player_ids), source="steam_live", priority=15)
-        league_inserted = 0
-        if league_match_ids:
-            league_inserted = self.db.enqueue_matches(
-                [(mid, "steam_live_league") for mid in sorted(league_match_ids)],
-                delay_seconds=LIVE_LEAGUE_DELAY_SECONDS,
-            )
-        ranked_inserted = 0
-        if ranked_match_ids:
-            ranked_inserted = self.db.enqueue_matches(
-                [(mid, "steam_live_ranked") for mid in sorted(ranked_match_ids - league_match_ids)],
-                delay_seconds=LIVE_RANKED_DELAY_SECONDS,
-            )
-        if player_ids or league_match_ids or ranked_match_ids:
-            logger.info(
-                "Steam live discovery: found=%d unique_players (enqueued=%d), "
-                "league_matches=%d (enqueued=%d, delayed=%dm), ranked_matches=%d (enqueued=%d)",
-                len(player_ids),
-                inserted,
-                len(league_match_ids),
-                league_inserted,
-                LIVE_LEAGUE_DELAY_SECONDS // 60,
-                len(ranked_match_ids),
-                ranked_inserted,
-            )
+        inserted = _persist()
+        if succeeded == 0 and last_exc is not None:
+            raise last_exc
         return inserted
 
     async def discover_opendota_live_seeds(self) -> int:
         """Seed top Watch-tab ranked & pro league matches + players from OpenDota /live."""
-        try:
-            live_games = await self.opendota.get_live_games()
-        except (QuotaExhaustedError, OpenDotaTransientError, httpx.HTTPError) as exc:
-            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
-                raise
-            logger.warning("Skipping OpenDota /live: %s", exc)
-            return 0
-
+        live_games = await self.opendota.get_live_games()
         if not live_games:
             return 0
 
@@ -226,16 +241,9 @@ class DiscoveryEngine:
 
     async def discover_opendota_explorer_pro_matches(self, active_gv_as_of: int) -> int:
         """Backfill recent league Captains Mode matches via OpenDota SQL Explorer (1 request)."""
-        try:
-            rows = await self.opendota.get_explorer_league_matches(
-                since_start_time=active_gv_as_of, limit=200
-            )
-        except (QuotaExhaustedError, OpenDotaTransientError, httpx.HTTPError) as exc:
-            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
-                raise
-            logger.warning("Skipping OpenDota explorer proMatches: %s", exc)
-            return 0
-
+        rows = await self.opendota.get_explorer_league_matches(
+            since_start_time=active_gv_as_of, limit=200
+        )
         if not rows:
             return 0
 
@@ -264,14 +272,7 @@ class DiscoveryEngine:
 
     async def discover_public_seeds(self, active_gv_as_of: int) -> int:
         """Seed Immortal ranked matches from OpenDota publicMatches?min_rank=80 offset 1-3h back."""
-        try:
-            head_page = await self.opendota.get_public_matches(min_rank=MIN_PUBLIC_AVG_RANK_TIER)
-        except (QuotaExhaustedError, OpenDotaTransientError, httpx.HTTPError) as exc:
-            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
-                raise
-            logger.warning("Skipping OpenDota publicMatches: %s", exc)
-            return 0
-
+        head_page = await self.opendota.get_public_matches(min_rank=MIN_PUBLIC_AVG_RANK_TIER)
         if not head_page:
             return 0
 
@@ -285,18 +286,9 @@ class DiscoveryEngine:
 
         page: list[dict[str, Any]] = []
         for _ in range(3):
-            try:
-                page = await self.opendota.get_public_matches(
-                    min_rank=MIN_PUBLIC_AVG_RANK_TIER, less_than_match_id=cursor
-                )
-            except (QuotaExhaustedError, OpenDotaTransientError, httpx.HTTPError) as exc:
-                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (
-                    401,
-                    403,
-                ):
-                    raise
-                logger.warning("OpenDota paused during publicMatches offset: %s", exc)
-                return 0
+            page = await self.opendota.get_public_matches(
+                min_rank=MIN_PUBLIC_AVG_RANK_TIER, less_than_match_id=cursor
+            )
             if not page:
                 cursor = max(1, latest_id - 220_000)
                 break
@@ -311,6 +303,7 @@ class DiscoveryEngine:
             break
 
         if not page:
+            self.db.set_meta("opendota_public_cursor", str(cursor))
             return 0
 
         candidates: list[tuple[int, str]] = []
@@ -372,24 +365,19 @@ class DiscoveryEngine:
         hit_patch_start = False
         reached_watermark = known_newest == 0
         overlap_pages_after_watermark = 0
-        aborted_early = False
+        catchup_cap = max(max_pages, PRO_CATCHUP_MAX_PAGES)
+        pages_fetched = 0
 
-        for _ in range(max_pages):
+        while pages_fetched < (
+            catchup_cap if known_newest > 0 and not reached_watermark else max_pages
+        ):
+            pages_fetched += 1
             try:
                 page = await self.opendota.get_pro_matches(less_than_match_id=less_than_id)
-            except QuotaExhaustedError:
+            except (QuotaExhaustedError, OpenDotaTransientError, httpx.HTTPError):
                 if candidates:
                     self.db.enqueue_matches(candidates)
                 raise
-            except (OpenDotaTransientError, httpx.HTTPError) as exc:
-                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (
-                    401,
-                    403,
-                ):
-                    raise
-                logger.warning("Skipping OpenDota proMatches: %s", exc)
-                aborted_early = True
-                break
             if not page:
                 reached_watermark = True
                 break
@@ -433,6 +421,8 @@ class DiscoveryEngine:
             if not valid_ids:
                 break
             min_page_id = min(valid_ids)
+            if less_than_id is not None and min_page_id >= less_than_id:
+                break
             less_than_id = min_page_id
             if hit_patch_start or min_page_id <= 1:
                 break
@@ -449,16 +439,12 @@ class DiscoveryEngine:
                     if overlap_pages_after_watermark >= 1:
                         break
 
-        if (
-            newest_seen > known_newest
-            and not aborted_early
-            and (reached_watermark or hit_patch_start)
-        ):
+        if newest_seen > known_newest and (reached_watermark or hit_patch_start):
             self.db.set_meta("opendota_pro_newest_id", str(newest_seen))
 
         if hit_patch_start:
             self.db.set_meta("opendota_pro_backfill_done", "1")
-        elif not aborted_early:
+        else:
             if (
                 self.db.get_meta("opendota_pro_backfill_cursor") is None
                 and less_than_id is not None
@@ -474,18 +460,10 @@ class DiscoveryEngine:
                         page = await self.opendota.get_pro_matches(
                             less_than_match_id=backfill_cursor
                         )
-                    except QuotaExhaustedError:
+                    except (QuotaExhaustedError, OpenDotaTransientError, httpx.HTTPError):
                         if candidates:
                             self.db.enqueue_matches(candidates)
                         raise
-                    except (OpenDotaTransientError, httpx.HTTPError) as exc:
-                        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (
-                            401,
-                            403,
-                        ):
-                            raise
-                        logger.warning("OpenDota paused during proMatches backfill: %s", exc)
-                        break
                     if not page:
                         self.db.set_meta("opendota_pro_backfill_done", "1")
                         break
@@ -640,33 +618,35 @@ class DiscoveryEngine:
             if self.stratz is None
             else max(self.public_min_delay_seconds, STEAM_HISTORY_MIN_DELAY_SECONDS)
         )
-        # Steam heavily rate-limits concurrent GetMatchHistory bursts (HTTP 429); serialize gently.
-        sem = asyncio.Semaphore(1)
-
-        async def _fetch_one(sid: int) -> tuple[int, list[dict[str, Any]]]:
-            async with sem:
-                matches = await self.steam.get_match_history(account_id=sid, matches_requested=25)
-                return sid, matches
-
         to_enqueue: list[tuple[int, str]] = []
         fetched_updates: list[tuple[int, int | None]] = []
         empty_demote_ids: list[int] = []
 
-        raw_results = await asyncio.gather(
-            *(_fetch_one(sid) for sid in target_players),
-            return_exceptions=True,
-        )
-        for res in raw_results:
-            if isinstance(res, BaseException):
-                if isinstance(res, (asyncio.CancelledError, QuotaExhaustedError)):
-                    raise res
-                if isinstance(res, SteamAPIError) and (
-                    "HTTP 401" in str(res) or "HTTP 403" in str(res)
+        def _flush_progress() -> int:
+            if mark_fetched and fetched_updates:
+                self.db.mark_players_fetched_batch(
+                    fetched_updates, empty_demote_ids=empty_demote_ids
+                )
+            return self.db.enqueue_matches(to_enqueue)
+
+        # Steam heavily rate-limits concurrent GetMatchHistory bursts (HTTP 429); iterate sequentially.
+        for sid in target_players:
+            try:
+                matches = await self.steam.get_match_history(account_id=sid, matches_requested=25)
+            except BaseException as exc:
+                if (
+                    not isinstance(exc, Exception)
+                    or isinstance(exc, QuotaExhaustedError)
+                    or (
+                        isinstance(exc, SteamAPIError)
+                        and ("HTTP 401" in str(exc) or "HTTP 403" in str(exc))
+                    )
                 ):
-                    raise res
-                logger.warning("Steam GetMatchHistory fallback failed for player: %s", res)
+                    _flush_progress()
+                    raise
+                logger.warning("Steam GetMatchHistory fallback failed for player %d: %s", sid, exc)
                 continue
-            sid, matches = res
+
             if not matches:
                 empty_demote_ids.append(sid)
             max_id = watermarks.get(sid)
@@ -688,14 +668,11 @@ class DiscoveryEngine:
                 to_enqueue.append((mid_int, "steam_history"))
             fetched_updates.append((sid, max_id))
 
-        if mark_fetched and fetched_updates:
-            self.db.mark_players_fetched_batch(fetched_updates, empty_demote_ids=empty_demote_ids)
-
-        inserted = self.db.enqueue_matches(to_enqueue)
+        inserted = _flush_progress()
         if to_enqueue:
             logger.info(
                 "Steam history fallback: polled=%d players, matched=%d, enqueued=%d",
-                len(target_players),
+                len(fetched_updates),
                 len(to_enqueue),
                 inserted,
             )

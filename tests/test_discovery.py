@@ -345,9 +345,14 @@ async def test_steam_history_restricts_to_high_priority_immortals_and_handles_op
                 assert added_2 == 0
                 assert polled_accounts == [2001]
 
-                # OpenDota 503 and malformed JSON (JSONDecodeError -> OpenDotaTransientError) handled cleanly
-                assert await eng.discover_public_seeds(patch_as_of) == 0
-                assert await eng.discover_pro_matches(patch_as_of) == 0
+                # OpenDota 503 and malformed JSON (JSONDecodeError -> OpenDotaTransientError) propagate
+                # so CallerRunner._run_periodic_discovery avoids advancing cooldowns on failure.
+                from collector.clients.opendota import OpenDotaTransientError
+
+                with pytest.raises(OpenDotaTransientError):
+                    await eng.discover_public_seeds(patch_as_of)
+                with pytest.raises(OpenDotaTransientError):
+                    await eng.discover_pro_matches(patch_as_of)
     finally:
         od_mod.wait_exponential_jitter = orig_wait
     db.close()
@@ -995,4 +1000,110 @@ async def test_discovery_propagates_quota_and_auth_errors(tmp_path: Path) -> Non
             with pytest.raises(SteamAPIError, match="HTTP 403"):
                 await eng.discover_steam_live_seeds()
 
+    db.close()
+
+
+async def test_discovery_cursor_reset_pro_catchup_and_sequential_steam_history_flush(
+    tmp_path: Path,
+) -> None:
+    from collector.clients.steam import SteamTransientError
+
+    db = CollectorDB(tmp_path / "disc_reg.sqlite3")
+    now_ts = 1796600000
+    patch_as_of = now_ts - 86400
+
+    # 1. Empty offset page in discover_public_seeds persists reset cursor to SQLite
+    db.set_meta("opendota_public_cursor", "100")
+
+    def _public_empty_offset(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("less_than_match_id") is None:
+            return httpx.Response(
+                200,
+                json=[
+                    {"match_id": 900000, "start_time": now_ts, "duration": 2000, "lobby_type": 7}
+                ],
+            )
+        return httpx.Response(200, json=[])
+
+    # 2. discover_pro_matches catches up across 4 pages (> max_pages=2, <= 6) to reach watermark
+    db.set_meta("opendota_pro_newest_id", "900100")
+    db.set_meta("opendota_pro_backfill_done", "1")
+    pro_pages = {
+        None: [{"match_id": 900400, "start_time": now_ts - 5000, "duration": 1800, "leagueid": 1}],
+        "900400": [
+            {"match_id": 900300, "start_time": now_ts - 5200, "duration": 1800, "leagueid": 1}
+        ],
+        "900300": [
+            {"match_id": 900200, "start_time": now_ts - 5400, "duration": 1800, "leagueid": 1}
+        ],
+        "900200": [
+            {"match_id": 900100, "start_time": now_ts - 5600, "duration": 1800, "leagueid": 1}
+        ],
+    }
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get(f"{OPENDOTA_API_URL}/publicMatches").mock(side_effect=_public_empty_offset)
+        router.get(f"{OPENDOTA_API_URL}/proMatches").mock(
+            side_effect=lambda req: httpx.Response(
+                200, json=pro_pages.get(req.url.params.get("less_than_match_id"), [])
+            )
+        )
+        router.get(f"{STEAM_API_BASE_URL}/IDOTA2Match_570/GetTopLiveGame/v1/").mock(
+            return_value=httpx.Response(503, text="down")
+        )
+        router.get(f"{STEAM_API_BASE_URL}/IDOTA2Match_570/GetLiveLeagueGames/v1/").mock(
+            return_value=httpx.Response(503, text="down")
+        )
+
+        import collector.clients.steam as steam_mod
+
+        orig_wait = steam_mod.wait_exponential_jitter
+        steam_mod.wait_exponential_jitter = lambda **kwargs: orig_wait(multiplier=0.001, max=0.001)
+        try:
+            async with httpx.AsyncClient() as client:
+                od = OpenDotaClient(build_opendota_rate_limiter(), http_client=client)
+                steam = SteamClient("steam_tok", build_steam_rate_limiter(), http_client=client)
+                eng = DiscoveryEngine(
+                    db=db,
+                    opendota=od,
+                    steam=steam,
+                    pro_min_delay_seconds=1800,
+                    wall_clock=lambda: float(now_ts),
+                )
+                assert await eng.discover_public_seeds(patch_as_of) == 0
+                assert db.get_meta("opendota_public_cursor") == str(900000 - 220_000)
+
+                enqueued_pro = await eng.discover_pro_matches(patch_as_of, max_pages=2)
+                assert enqueued_pro == 4
+                assert db.get_meta("opendota_pro_newest_id") == "900400"
+
+                with pytest.raises(SteamTransientError):
+                    await eng.discover_steam_live_seeds()
+
+                # 3. Sequential discover_steam_player_history flushes player 1 before quota error on player 2
+                db.enqueue_players([30001, 30002], source="match_bfs", priority=10)
+                hist_calls: list[int] = []
+
+                async def _hist_seq(*, account_id: int, matches_requested: int = 25) -> list[dict]:
+                    hist_calls.append(account_id)
+                    if len(hist_calls) == 1:
+                        return [{"match_id": 9200001, "start_time": now_ts - 6000, "lobby_type": 7}]
+                    raise QuotaExhaustedError("steam", "day", 3600.0)
+
+                steam.get_match_history = _hist_seq  # type: ignore[method-assign]
+                with pytest.raises(QuotaExhaustedError):
+                    await eng.discover_steam_player_history(patch_as_of)
+        finally:
+            steam_mod.wait_exponential_jitter = orig_wait
+
+    assert hist_calls == [30001, 30002]
+    assert 9200001 in {m[0] for m in db.pop_pending_matches(limit=20)}
+    p1_row = db._conn.execute(
+        "SELECT last_fetched_at, last_match_id FROM players_queue WHERE steam_account_id = 30001"
+    ).fetchone()
+    p2_row = db._conn.execute(
+        "SELECT last_fetched_at FROM players_queue WHERE steam_account_id = 30002"
+    ).fetchone()
+    assert p1_row["last_fetched_at"] is not None and p1_row["last_match_id"] == 9200001
+    assert p2_row["last_fetched_at"] is None
     db.close()

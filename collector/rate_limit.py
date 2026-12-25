@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from collections import deque
@@ -31,7 +32,6 @@ class WindowBucket:
     name: str
     window_seconds: float
     safe_limit: int
-    hard_limit: int
     soft_reserve: int
     hard_stop_reserve: int
     calendar_utc_day: bool = False
@@ -103,6 +103,7 @@ class MultiWindowRateLimiter:
         clock: Callable[[], float] = time.monotonic,
         utc_clock: Callable[[], float] = time.time,
         sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        stop_event: asyncio.Event | None = None,
         raise_on_long_exhaustion: bool = True,
         long_exhaustion_threshold_seconds: float = 300.0,
     ) -> None:
@@ -111,6 +112,7 @@ class MultiWindowRateLimiter:
         self._clock = clock
         self._utc_clock = utc_clock
         self._sleeper = sleeper
+        self._stop_event = stop_event
         self._lock = asyncio.Lock()
         self._cooldown_until: float = 0.0
         self._raise_on_long_exhaustion = raise_on_long_exhaustion
@@ -119,7 +121,7 @@ class MultiWindowRateLimiter:
     def _raise_if_long_exhaustion(self, bucket_name: str, wait_seconds: float) -> None:
         if (
             self._raise_on_long_exhaustion
-            and bucket_name in ("hour", "day")
+            and bucket_name in ("hour", "day", "cooldown")
             and wait_seconds > self._long_exhaustion_threshold_seconds
         ):
             raise QuotaExhaustedError(self.name, bucket_name, wait_seconds)
@@ -128,7 +130,9 @@ class MultiWindowRateLimiter:
         u_now = self._utc_clock() if utc_now is None else float(utc_now)
         wait = 0.0
         if self._cooldown_until > now:
-            wait = max(wait, self._cooldown_until - now)
+            cooldown_wait = self._cooldown_until - now
+            self._raise_if_long_exhaustion("cooldown", cooldown_wait)
+            wait = max(wait, cooldown_wait)
 
         for bucket in self.buckets.values():
             bucket.prune(now, utc_now=u_now)
@@ -158,7 +162,8 @@ class MultiWindowRateLimiter:
                     elif bucket.name == "minute":
                         rem_wait = max(1.0, 60.0 - elapsed)
                     elif bucket.name == "hour":
-                        rem_wait = min(bucket.probe_ttl_seconds(), max(60.0, 3600.0 - elapsed))
+                        probe_remaining = max(1.0, bucket.probe_ttl_seconds() - elapsed)
+                        rem_wait = min(probe_remaining, max(60.0, 3600.0 - elapsed))
                         self._raise_if_long_exhaustion(bucket.name, rem_wait)
                     else:  # day
                         day_remaining = (
@@ -166,7 +171,8 @@ class MultiWindowRateLimiter:
                             if bucket.calendar_utc_day
                             else 86400.0 - elapsed
                         )
-                        rem_wait = min(bucket.probe_ttl_seconds(), max(60.0, day_remaining))
+                        probe_remaining = max(1.0, bucket.probe_ttl_seconds() - elapsed)
+                        rem_wait = min(probe_remaining, max(60.0, day_remaining))
                         self._raise_if_long_exhaustion(bucket.name, rem_wait)
                     wait = max(wait, rem_wait)
                 elif rem <= bucket.soft_reserve:
@@ -199,9 +205,34 @@ class MultiWindowRateLimiter:
 
         return wait
 
+    async def _sleep_wait(self, seconds: float) -> None:
+        if self._stop_event is None:
+            await self._sleeper(seconds)
+            return
+        if self._stop_event.is_set():
+            raise asyncio.CancelledError(f"{self.name} rate limiter stopped")
+        if self._sleeper is asyncio.sleep:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=float(seconds))
+        else:
+            sleep_task = asyncio.create_task(self._sleeper(seconds))
+            stop_task = asyncio.create_task(self._stop_event.wait())
+            done, pending = await asyncio.wait(
+                {sleep_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            if sleep_task in done:
+                sleep_task.result()
+        if self._stop_event.is_set():
+            raise asyncio.CancelledError(f"{self.name} rate limiter stopped")
+
     async def acquire(self) -> None:
         """Wait until all local and header-based rate windows permit one request."""
         while True:
+            if self._stop_event is not None and self._stop_event.is_set():
+                raise asyncio.CancelledError(f"{self.name} rate limiter stopped")
             async with self._lock:
                 now = self._clock()
                 u_now = self._utc_clock()
@@ -217,7 +248,7 @@ class MultiWindowRateLimiter:
                             bucket.remote_remaining -= 1
                     return
             logger.debug("[%s] rate limit sleeping %.2fs", self.name, wait_seconds)
-            await self._sleeper(wait_seconds)
+            await self._sleep_wait(wait_seconds)
 
     def _update_from_headers_locked(self, headers: Mapping[str, str]) -> None:
         """Update remote remaining and reset metadata from HTTP response headers (caller holds lock)."""
@@ -232,16 +263,14 @@ class MultiWindowRateLimiter:
             reset_sec = _parse_float(lowered["retry-after"])
 
         header_map = {
-            "second": ("x-ratelimit-remaining-second", "x-ratelimit-limit-second"),
+            "second": ("x-ratelimit-remaining-second",),
             "minute": (
                 "x-ratelimit-remaining-minute",
-                "x-ratelimit-limit-minute",
                 "x-rate-limit-remaining-minute",
             ),
-            "hour": ("x-ratelimit-remaining-hour", "x-ratelimit-limit-hour"),
+            "hour": ("x-ratelimit-remaining-hour",),
             "day": (
                 "x-ratelimit-remaining-day",
-                "x-ratelimit-limit-day",
                 "x-rate-limit-remaining-day",
             ),
         }
@@ -253,11 +282,7 @@ class MultiWindowRateLimiter:
             bucket.prune(now, utc_now=u_now)
             rem_val = None
             for k in keys:
-                if "limit-" in k and "remaining" not in k:
-                    lim = _parse_int(lowered.get(k))
-                    if lim is not None and lim > 0:
-                        bucket.hard_limit = lim
-                elif k in lowered:
+                if k in lowered:
                     rem_val = _parse_int(lowered.get(k))
             if rem_val is not None:
                 bucket.remote_remaining = rem_val
@@ -329,17 +354,17 @@ def build_stratz_rate_limiter(
     clock: Callable[[], float] = time.monotonic,
     utc_clock: Callable[[], float] = time.time,
     sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    stop_event: asyncio.Event | None = None,
 ) -> MultiWindowRateLimiter:
     """Create a STRATZ GraphQL limiter with safe ceilings below 8/s, 150/m, 1500/h, 15000/d."""
     return MultiWindowRateLimiter(
         name="stratz",
         buckets=[
-            WindowBucket("second", 1.0, rps, 8, soft_reserve=max(1, 8 - rps), hard_stop_reserve=0),
+            WindowBucket("second", 1.0, rps, soft_reserve=max(1, 8 - rps), hard_stop_reserve=0),
             WindowBucket(
                 "minute",
                 60.0,
                 rpm,
-                150,
                 soft_reserve=min(25, max(5, 150 - rpm)),
                 hard_stop_reserve=2,
             ),
@@ -347,7 +372,6 @@ def build_stratz_rate_limiter(
                 "hour",
                 3600.0,
                 rph,
-                1500,
                 soft_reserve=min(30, max(10, 1500 - rph)),
                 hard_stop_reserve=10,
             ),
@@ -355,7 +379,6 @@ def build_stratz_rate_limiter(
                 "day",
                 86400.0,
                 rpd,
-                15000,
                 soft_reserve=250,
                 hard_stop_reserve=50,
                 calendar_utc_day=True,
@@ -364,6 +387,7 @@ def build_stratz_rate_limiter(
         clock=clock,
         utc_clock=utc_clock,
         sleeper=sleeper,
+        stop_event=stop_event,
     )
 
 
@@ -373,11 +397,12 @@ def build_opendota_rate_limiter(
     rpd: int = 2850,
     has_api_key: bool = False,
     clock: Callable[[], float] = time.monotonic,
+    utc_clock: Callable[[], float] = time.time,
     sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    stop_event: asyncio.Event | None = None,
 ) -> MultiWindowRateLimiter:
     """Create an OpenDota REST limiter with safe ceilings below API tier limits."""
     hard_rpm = max(1200, rpm) if has_api_key else 60
-    hard_rpd = max(50_000, rpd) if has_api_key else 3000
     return MultiWindowRateLimiter(
         name="opendota",
         buckets=[
@@ -385,7 +410,6 @@ def build_opendota_rate_limiter(
                 "minute",
                 60.0,
                 rpm,
-                hard_rpm,
                 soft_reserve=min(10, max(5, hard_rpm - rpm)),
                 hard_stop_reserve=2,
             ),
@@ -393,13 +417,14 @@ def build_opendota_rate_limiter(
                 "day",
                 86400.0,
                 rpd,
-                hard_rpd,
                 soft_reserve=100,
                 hard_stop_reserve=25,
             ),
         ],
         clock=clock,
+        utc_clock=utc_clock,
         sleeper=sleeper,
+        stop_event=stop_event,
     )
 
 
@@ -411,19 +436,17 @@ def build_steam_rate_limiter(
     clock: Callable[[], float] = time.monotonic,
     utc_clock: Callable[[], float] = time.time,
     sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    stop_event: asyncio.Event | None = None,
 ) -> MultiWindowRateLimiter:
     """Create a Steam Web API limiter with safe ceilings below 100k/day."""
     return MultiWindowRateLimiter(
         name="steam",
         buckets=[
-            WindowBucket(
-                "second", 1.0, rps, 20, soft_reserve=max(1, 20 - rps), hard_stop_reserve=0
-            ),
+            WindowBucket("second", 1.0, rps, soft_reserve=max(1, 20 - rps), hard_stop_reserve=0),
             WindowBucket(
                 "minute",
                 60.0,
                 rpm,
-                600,
                 soft_reserve=min(30, max(10, 600 - rpm)),
                 hard_stop_reserve=5,
             ),
@@ -431,7 +454,6 @@ def build_steam_rate_limiter(
                 "day",
                 86400.0,
                 rpd,
-                100000,
                 soft_reserve=500,
                 hard_stop_reserve=100,
                 calendar_utc_day=True,
@@ -440,6 +462,7 @@ def build_steam_rate_limiter(
         clock=clock,
         utc_clock=utc_clock,
         sleeper=sleeper,
+        stop_event=stop_event,
     )
 
 

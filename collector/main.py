@@ -40,6 +40,7 @@ from collector.ingestion import (
 from collector.patch_manager import ActivePatchContext, PatchManager
 from collector.rate_limit import QuotaExhaustedError
 from collector.repair import ShardRepairer
+from shared.valve_datafeed import ValveDatafeedTransientError
 
 __all__ = [
     "OPENDOTA_EXPLORER_PRO_INTERVAL_SECONDS",
@@ -109,6 +110,7 @@ class CollectorRunner(MatchIngestionMixin):
         discovery: DiscoveryEngine,
         steam: SteamClient | None = None,
         clock: Callable[[], float] = time.monotonic,
+        stop_event: asyncio.Event | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -120,7 +122,7 @@ class CollectorRunner(MatchIngestionMixin):
         self.steam = steam
         self._clock = clock
         self._stop_requested = False
-        self._stop_event = asyncio.Event()
+        self._stop_event = stop_event if stop_event is not None else asyncio.Event()
         self._last_pro_discovery_at: float | None = None
         self._last_explorer_pro_discovery_at: float | None = None
         self._last_public_discovery_at: float | None = None
@@ -146,6 +148,18 @@ class CollectorRunner(MatchIngestionMixin):
             return
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._stop_event.wait(), timeout=float(seconds))
+
+    async def _try_steam_live_discovery(self) -> None:
+        try:
+            await self.discovery.discover_steam_live_seeds()
+        except QuotaExhaustedError as exc:
+            logger.warning("Steam live discovery skipped (quota): %s", exc)
+        except (SteamTransientError, SteamAPIError, httpx.HTTPError) as exc:
+            if _is_auth_error(exc):
+                raise
+            logger.warning("Steam live discovery skipped (transient error): %s", exc)
+        else:
+            self._last_steam_live_discovery_at = self._clock()
 
     async def _run_periodic_discovery(self, ctx: ActivePatchContext, *, pending_count: int) -> None:
         """Run periodic pro + Steam live discovery, and public OpenDota discovery when queue is low."""
@@ -188,8 +202,7 @@ class CollectorRunner(MatchIngestionMixin):
             or (now - self._last_steam_live_discovery_at)
             >= self.settings.steam_live_discovery_interval_seconds
         ):
-            await self.discovery.discover_steam_live_seeds()
-            self._last_steam_live_discovery_at = self._clock()
+            await self._try_steam_live_discovery()
 
         if (
             self._last_opendota_live_discovery_at is None
@@ -232,17 +245,19 @@ class CollectorRunner(MatchIngestionMixin):
         cooldown = self.settings.match_retry_cooldown_seconds
         effective_start = max(ctx.as_of_datetime, ctx.min_start_datetime)
         stratz_gv_ids = ctx.stratz_gv_ids or (ctx.gv_id,)
+        cap = PUBLIC_DISCOVERY_PENDING_THRESHOLD
 
-        pending_count = self.db.count_pending_matches(retry_cooldown_seconds=cooldown)
+        pending_count = self.db.count_pending_matches(retry_cooldown_seconds=cooldown, cap=cap)
         await self._run_periodic_discovery(ctx, pending_count=pending_count)
+        if pending_count >= cap:
+            return pending_count
 
-        pending_count = self.db.count_pending_matches(retry_cooldown_seconds=cooldown)
-        if pending_count >= PUBLIC_DISCOVERY_PENDING_THRESHOLD:
+        pending_count = self.db.count_pending_matches(retry_cooldown_seconds=cooldown, cap=cap)
+        if pending_count >= cap:
             return pending_count
 
         if not self.db.has_players() and self.steam is not None:
-            await self.discovery.discover_steam_live_seeds()
-            self._last_steam_live_discovery_at = self._clock()
+            await self._try_steam_live_discovery()
 
         if self.stratz is None:
             if self.db.has_players() and self.steam is not None:
@@ -252,9 +267,11 @@ class CollectorRunner(MatchIngestionMixin):
                     or (now_hist - self._last_steam_history_at) >= 60.0
                 )
                 if steam_hist_ready:
-                    await self.discovery.discover_steam_player_history(effective_start)
+                    hist_added = await self.discovery.discover_steam_player_history(effective_start)
                     self._last_steam_history_at = self._clock()
-            return self.db.count_pending_matches(retry_cooldown_seconds=cooldown)
+                    if hist_added > 0:
+                        pending_count = min(cap, pending_count + hist_added)
+            return pending_count
 
         # 1. Snowball BFS from already known Immortal players (hybrid STRATZ mode)
         if self.db.has_players():
@@ -265,25 +282,25 @@ class CollectorRunner(MatchIngestionMixin):
             )
             if bfs_added > 0:
                 self._empty_bfs_streak = 0
+                pending_count = min(cap, pending_count + bfs_added)
             else:
                 self._empty_bfs_streak += 1
-            pending_count = self.db.count_pending_matches(retry_cooldown_seconds=cooldown)
-            now_hist = self._clock()
-            steam_hist_ready = (
-                self._last_steam_history_at is None
-                or (now_hist - self._last_steam_history_at) >= STEAM_HISTORY_INTERVAL_SECONDS
-            )
-            if (
-                bfs_added == 0
-                and self._empty_bfs_streak >= STEAM_HISTORY_MIN_EMPTY_BFS_STREAK
-                and steam_hist_ready
-                and pending_count < STEAM_HISTORY_PENDING_THRESHOLD
-                and self.steam is not None
-            ):
-                await self.discovery.discover_steam_player_history(effective_start)
-                self._last_steam_history_at = self._clock()
+                now_hist = self._clock()
+                steam_hist_ready = (
+                    self._last_steam_history_at is None
+                    or (now_hist - self._last_steam_history_at) >= STEAM_HISTORY_INTERVAL_SECONDS
+                )
+                if (
+                    self._empty_bfs_streak >= STEAM_HISTORY_MIN_EMPTY_BFS_STREAK
+                    and steam_hist_ready
+                    and pending_count < STEAM_HISTORY_PENDING_THRESHOLD
+                    and self.steam is not None
+                ):
+                    hist_added = await self.discovery.discover_steam_player_history(effective_start)
+                    self._last_steam_history_at = self._clock()
+                    if hist_added > 0:
+                        pending_count = min(cap, pending_count + hist_added)
 
-        pending_count = self.db.count_pending_matches(retry_cooldown_seconds=cooldown)
         if pending_count == 0:
             # 2. Backup seed from leaderboard tail (+ interval-gated Steam live seeds)
             await self.discovery.discover_leaderboard_tail()
@@ -293,14 +310,14 @@ class CollectorRunner(MatchIngestionMixin):
                 or (now_steam - self._last_steam_live_discovery_at)
                 >= self.settings.steam_live_discovery_interval_seconds
             ):
-                await self.discovery.discover_steam_live_seeds()
-                self._last_steam_live_discovery_at = self._clock()
-            await self.discovery.discover_bfs_from_players(
+                await self._try_steam_live_discovery()
+            bfs_added = await self.discovery.discover_bfs_from_players(
                 ctx.gv_id,
                 active_gv_as_of=effective_start,
                 stratz_gv_ids=stratz_gv_ids,
             )
-            pending_count = self.db.count_pending_matches(retry_cooldown_seconds=cooldown)
+            if bfs_added > 0:
+                pending_count = min(cap, pending_count + bfs_added)
 
         return pending_count
 
@@ -580,11 +597,18 @@ class CollectorRunner(MatchIngestionMixin):
                 if once:
                     break
 
+            except asyncio.CancelledError:
+                if self._stop_requested:
+                    break
+                raise
+
             except QuotaExhaustedError as exc:
                 logger.warning("Quota exhausted: %s", exc)
                 if dry_run or once:
                     break
+                sleep_for = min(3600.0, max(60.0, exc.retry_after_seconds))
                 if exc.limiter_name == "stratz":
+                    repair_started_at = self._clock()
                     await self._maybe_run_background_repair(
                         ctx,
                         dry_run=dry_run,
@@ -594,9 +618,11 @@ class CollectorRunner(MatchIngestionMixin):
                         min_opendota_day_reserve=200,
                         respect_interval=False,
                     )
-                sleep_for = min(3600.0, max(60.0, exc.retry_after_seconds))
-                logger.info("Sleeping %.0fs until quota recovers", sleep_for)
-                await self._sleep_interruptible(sleep_for)
+                    repair_elapsed = max(0.0, self._clock() - repair_started_at)
+                    sleep_for = max(0.0, sleep_for - repair_elapsed)
+                if sleep_for > 0.0:
+                    logger.info("Sleeping %.0fs until quota recovers", sleep_for)
+                    await self._sleep_interruptible(sleep_for)
 
             except (
                 StratzGraphQLError,
@@ -604,7 +630,8 @@ class CollectorRunner(MatchIngestionMixin):
                 OpenDotaTransientError,
                 SteamTransientError,
                 SteamAPIError,
-                httpx.HTTPError,
+                ValveDatafeedTransientError,
+                *_HF_STORAGE_ERRORS,
             ) as exc:
                 if _is_auth_error(exc):
                     raise

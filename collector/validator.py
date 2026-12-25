@@ -8,9 +8,9 @@ from typing import Any
 from collector.validator_common import (
     ValidationResult,
     _align_steam_ability_upgrades,
-    _build_item_short_to_id_map,
     _clamp,
     _extract_opendota_purchase_events,
+    _get_vocab_lookup,
     _parse_league_id,
     _resolve_upgrade_rank_and_level,
 )
@@ -231,9 +231,9 @@ def prevalidate_stratz_match(
 
 def _steam_final_key_item_ids(steam_player: dict[str, Any], vocab: dict[str, Any]) -> set[int]:
     """Return canonical vocab key item IDs present in a Steam player's inventory or backpack."""
-    items_sec = vocab.get("items") or {}
-    valid_ids = items_sec.get("by_id") or {}
-    aliases = {int(k): int(v) for k, v in (items_sec.get("aliases") or {}).items()}
+    lookup = _get_vocab_lookup(vocab)
+    valid_ids = lookup.items_by_id
+    aliases = lookup.item_aliases
     key_ids: set[int] = set()
     slots = (
         "item_0",
@@ -254,16 +254,9 @@ def _steam_final_key_item_ids(steam_player: dict[str, Any], vocab: dict[str, Any
         if str(canon) in valid_ids:
             key_ids.add(canon)
 
-    short_to_id: dict[str, int] | None = None
     for flag_key, short_name in _STEAM_PERM_BUFF_SHORT_NAMES:
         if int(steam_player.get(flag_key) or 0) > 0:
-            if short_to_id is None:
-                short_to_id = {
-                    str(meta["short_name"]): int(iid_str)
-                    for iid_str, meta in valid_ids.items()
-                    if isinstance(meta, dict) and meta.get("short_name")
-                }
-            canon_buff = short_to_id.get(short_name)
+            canon_buff = lookup.item_short_to_id.get(short_name)
             if canon_buff is not None:
                 key_ids.add(canon_buff)
     return key_ids
@@ -275,8 +268,7 @@ def find_missing_key_items_from_finals(
     vocab: dict[str, Any],
 ) -> set[int]:
     """Find key items held at match end in Steam that STRATZ omitted from purchase timelines."""
-    items_sec = vocab.get("items") or {}
-    aliases = {int(k): int(v) for k, v in (items_sec.get("aliases") or {}).items()}
+    aliases = _get_vocab_lookup(vocab).item_aliases
 
     steam_by_slot = {
         int(sp["player_slot"]): sp
@@ -315,8 +307,8 @@ def _merge_opendota_missing_key_purchases(
     if not isinstance(purchase_log, list) or not purchase_log:
         return stratz_purchases
 
-    items_sec = vocab.get("items") or {}
-    aliases = {int(k): int(v) for k, v in (items_sec.get("aliases") or {}).items()}
+    lookup = _get_vocab_lookup(vocab)
+    aliases = lookup.item_aliases
     bought_canon = {
         aliases.get(int(ev["itemId"]), int(ev["itemId"]))
         for ev in stratz_purchases
@@ -326,7 +318,7 @@ def _merge_opendota_missing_key_purchases(
     if not missing_key_ids:
         return stratz_purchases
 
-    short_to_canon = _build_item_short_to_id_map(vocab)
+    short_to_canon = lookup.item_short_to_canon
     merged = list(stratz_purchases)
     for ev in _extract_opendota_purchase_events(opendota_player, short_to_canon):
         if ev["itemId"] in missing_key_ids:
@@ -467,10 +459,10 @@ def validate_and_transform_match(
     ability_learn_is_talent: list[list[bool]] = []
 
     bfs_player_ids_set: set[int] = set()
-    abilities_sec = vocab.get("abilities") or {}
-    ab_by_id = abilities_sec.get("by_id") or {}
-    talent_id_set = {int(x) for x in (abilities_sec.get("talent_ids") or [])}
-    ab_aliases = {int(k): int(v) for k, v in (abilities_sec.get("aliases") or {}).items()}
+    lookup = _get_vocab_lookup(vocab)
+    ab_by_id = lookup.ab_by_id
+    talent_id_set = lookup.talent_ids
+    ab_aliases = lookup.ab_aliases
     pre_game_dur = int(steam_match.get("pre_game_duration") or 90) if steam_match else 90
 
     for p in ordered:
@@ -632,6 +624,8 @@ def validate_and_transform_match(
                 a_levels.append(_clamp(inferred_lvl, 0, 30))
                 a_ranks.append(_clamp(rank, 1, 10))
                 a_talents.append(is_tal)
+            if not a_ids:
+                return ValidationResult(valid=False, retryable=False, reason="empty_ability_events")
 
         ability_learn_ids.append(a_ids)
         ability_learn_times.append(a_times)

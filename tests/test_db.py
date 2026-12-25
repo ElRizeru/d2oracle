@@ -231,7 +231,8 @@ def test_db_incremental_vacuum_noop_upsert_guards_and_chunked_deletes(tmp_path: 
             ).fetchall()
         }
         assert "idx_players_queue_prio_fetched" in all_indexes
-        assert "idx_match_queue_status_updated" in all_indexes
+        assert "idx_players_queue_fetched_high_prio" in all_indexes
+        assert "idx_match_queue_status_updated" not in all_indexes
 
         # 2. ON CONFLICT DO UPDATE WHERE avoids rewriting unchanged rows (zero WAL write amp)
         db.set_meta("k1", "v1")

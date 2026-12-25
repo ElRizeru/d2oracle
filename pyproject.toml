@@ -8,16 +8,23 @@ version = "0.1.0"
 description = "d2oracle: Dota 2 draft dataset collector and prediction model"
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+keywords = ["dota2", "esports", "machine-learning", "pytorch", "onnx", "analytics"]
 dependencies = [
   "httpx>=0.27.0,<1.0.0",
   "tenacity>=9.0.0,<10.0.0",
-  "polars>=1.9.0,<2.0.0",
   "pyarrow>=17.0.0,<24.0.0",
   "huggingface-hub>=0.26.0,<2.0.0",
   "pydantic>=2.9.0,<3.0.0",
   "pydantic-settings>=2.6.0,<3.0.0",
 ]
+
+[project.urls]
+Homepage = "https://elrizeru.github.io/d2oracle/"
+Repository = "https://github.com/ElRizeru/d2oracle"
+Issues = "https://github.com/ElRizeru/d2oracle/issues"
+Dataset = "https://huggingface.co/datasets/rizeru/d2oracle-data"
 
 [project.optional-dependencies]
 train = [

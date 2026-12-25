@@ -177,7 +177,6 @@ class MatchIngestionMixin:
                     max_concurrency=self.settings.steam_match_concurrency,
                 )
             except (
-                QuotaExhaustedError,
                 SteamTransientError,
                 SteamAPIError,
                 httpx.HTTPError,
@@ -394,8 +393,17 @@ class MatchIngestionMixin:
                         seq_to_mid,
                         max_concurrency=self.settings.steam_match_concurrency,
                     )
+                except QuotaExhaustedError:
+                    if to_reject or to_retry:
+                        self.db.record_batch_results(
+                            game_version_id=ctx.gv_id,
+                            collected=[],
+                            rejected=to_reject,
+                            retries=to_retry,
+                            bfs_player_ids=[],
+                        )
+                    raise
                 except (
-                    QuotaExhaustedError,
                     SteamTransientError,
                     SteamAPIError,
                     httpx.HTTPError,

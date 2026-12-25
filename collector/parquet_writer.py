@@ -92,8 +92,6 @@ def write_parquet_shard(
             tmp_path.unlink()
         raise
     finally:
-        if writer is not None:
-            writer.close()
         chunk.clear()
         pa.default_memory_pool().release_unused()
         gc.collect()
