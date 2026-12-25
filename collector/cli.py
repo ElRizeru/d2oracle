@@ -73,12 +73,14 @@ async def _run_from_args(args: argparse.Namespace) -> int:
     if args.dry_run and limit is None:
         limit = 20
 
+    stop_event = asyncio.Event()
     db = CollectorDB(settings.sqlite_path)
     has_od_key = settings.opendota_api_key is not None
     od_rl = build_opendota_rate_limiter(
         rpm=settings.opendota_rpm_limit,
         rpd=settings.opendota_rpd_limit,
         has_api_key=has_od_key,
+        stop_event=stop_event,
     )
 
     async with httpx.AsyncClient(timeout=30.0) as http_client:
@@ -90,6 +92,7 @@ async def _run_from_args(args: argparse.Namespace) -> int:
                 rpm=settings.stratz_rpm_limit,
                 rph=settings.stratz_rph_limit,
                 rpd=settings.stratz_rpd_limit,
+                stop_event=stop_event,
             )
             stratz = StratzClient(
                 token=settings.stratz_token.get_secret_value(),
@@ -107,6 +110,7 @@ async def _run_from_args(args: argparse.Namespace) -> int:
                 rps=settings.steam_rps_limit,
                 rpm=settings.steam_rpm_limit,
                 rpd=settings.steam_rpd_limit,
+                stop_event=stop_event,
             )
             steam = SteamClient(
                 api_key=settings.steam_api_key.get_secret_value(),
@@ -153,6 +157,7 @@ async def _run_from_args(args: argparse.Namespace) -> int:
             patch_manager=patch_manager,
             discovery=discovery,
             steam=steam,
+            stop_event=stop_event,
         )
 
         loop = asyncio.get_running_loop()

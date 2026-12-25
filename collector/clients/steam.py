@@ -35,7 +35,7 @@ def _handle_gather_exceptions(results: list[object], label: str) -> None:
     for res in results:
         if not isinstance(res, BaseException):
             continue
-        if isinstance(res, (asyncio.CancelledError, QuotaExhaustedError)):
+        if not isinstance(res, Exception) or isinstance(res, QuotaExhaustedError):
             raise res
         if isinstance(res, SteamAPIError) and ("HTTP 401" in str(res) or "HTTP 403" in str(res)):
             raise res
@@ -90,7 +90,7 @@ class SteamClient:
                         headers=self._headers(),
                         timeout=25.0,
                     )
-                except (httpx.TransportError, httpx.TimeoutException) as exc:
+                except httpx.RequestError as exc:
                     raise SteamTransientError(
                         self._redact_secrets(
                             f"Steam API transport error on {interface_method}: {exc}"
@@ -118,10 +118,10 @@ class SteamClient:
 
                 try:
                     body = resp.json()
-                except ValueError as exc:
-                    raise SteamAPIError(
+                except ValueError:
+                    raise SteamTransientError(
                         f"Steam Web API invalid JSON on {interface_method}"
-                    ) from exc
+                    ) from None
 
                 if not isinstance(body, dict):
                     raise SteamAPIError(

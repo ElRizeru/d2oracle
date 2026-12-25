@@ -75,7 +75,15 @@ def is_hf_auth_error(exc: BaseException) -> bool:
 def _is_retryable_hf_error(exc: BaseException) -> bool:
     if is_hf_auth_error(exc):
         return False
-    return not isinstance(exc, (ValueError, TypeError, HFStorageError))
+    if isinstance(exc, (ValueError, TypeError, HFStorageError)):
+        return False
+    for cur in _iter_exception_chain(exc):
+        if isinstance(cur, HfHubHTTPError):
+            resp = getattr(cur, "response", None)
+            status = getattr(resp, "status_code", None)
+            if isinstance(status, int) and 400 <= status < 500 and status not in (408, 429):
+                return False
+    return True
 
 
 def sanitize_patch_name(name: str) -> str:
@@ -95,6 +103,12 @@ class HFDatasetStorage:
         self.repo_id = repo_id
         self._api = HfApi(token=token)
 
+    @retry(
+        retry=retry_if_exception(_is_retryable_hf_error),
+        stop=stop_after_attempt(3),
+        wait=wait_exponential_jitter(initial=1.0, max=10.0),
+        reraise=True,
+    )
     def _ensure_repo_sync(self) -> None:
         self._api.create_repo(
             repo_id=self.repo_id,

@@ -7,7 +7,6 @@ import re
 from pathlib import Path
 
 import httpx
-import polars as pl
 import pyarrow.parquet as pq
 import pytest
 import respx
@@ -120,6 +119,7 @@ async def test_collector_dry_run_e2e_produces_valid_parquet_and_hf_manifest(
         sqlite_path=tmp_path / "e2e.sqlite3",
         parquet_dir=tmp_path / "shards",
         constants_cache_dir=tmp_path / "constants",
+        _env_file=None,
     )
 
     def public_handler(request: httpx.Request) -> httpx.Response:
@@ -223,12 +223,9 @@ async def test_collector_dry_run_e2e_produces_valid_parquet_and_hf_manifest(
     assert table.num_rows == 4
     assert "steam_account_ids" not in table.column_names
     assert table.schema.equals(PARQUET_ARROW_SCHEMA)
-
-    df = pl.read_parquet(local_verify)
-    assert df.height == 4
-    assert df.filter(pl.col("is_pro")).height == 1
-    assert df["radiant_gold_lead_10m"].to_list() == [1250] * 4
-    assert df["radiant_xp_lead_10m"].to_list() == [840] * 4
+    assert sum(bool(v) for v in table.column("is_pro").to_pylist()) == 1
+    assert table.column("radiant_gold_lead_10m").to_pylist() == [1250] * 4
+    assert table.column("radiant_xp_lead_10m").to_pylist() == [840] * 4
     db.close()
 
 
@@ -334,6 +331,7 @@ async def test_periodic_pro_discovery_runs_while_public_skips_when_bfs_queue_suf
         constants_cache_dir=tmp_path / "constants",
         pro_discovery_interval_seconds=1800,
         public_discovery_interval_seconds=1800,
+        _env_file=None,
     )
 
     with respx.mock:
@@ -433,6 +431,7 @@ async def test_collector_recovers_from_transient_httpx_and_stratz_errors(tmp_pat
         sqlite_path=tmp_path / "recover.sqlite3",
         parquet_dir=tmp_path / "shards",
         constants_cache_dir=tmp_path / "constants",
+        _env_file=None,
     )
 
     with respx.mock(assert_all_called=False) as router:
@@ -536,6 +535,7 @@ async def test_collector_marks_single_match_graphql_error_for_retry_and_continue
         sqlite_path=tmp_path / "gql_match.sqlite3",
         parquet_dir=tmp_path / "shards",
         constants_cache_dir=tmp_path / "constants",
+        _env_file=None,
     )
 
     with respx.mock(assert_all_called=False) as router:
@@ -646,6 +646,7 @@ async def test_opendota_public_unparsed_rejects_after_one_attempt_while_pro_retr
         sqlite_path=tmp_path / "unparsed_retry.sqlite3",
         parquet_dir=tmp_path / "shards",
         constants_cache_dir=tmp_path / "constants",
+        _env_file=None,
     )
 
     with respx.mock(assert_all_called=False) as router:
@@ -776,6 +777,7 @@ async def test_get_matches_batch_handles_partial_outcomes_and_rebuilt_fallback(
         sqlite_path=tmp_path / "batch_fallback.sqlite3",
         parquet_dir=tmp_path / "shards",
         constants_cache_dir=tmp_path / "constants",
+        _env_file=None,
     )
 
     with respx.mock(assert_all_called=False) as router:
@@ -925,6 +927,7 @@ async def test_hf_flush_error_isolated_with_backoff_preserves_buffer(tmp_path: P
         sqlite_path=tmp_path / "hf_backoff.sqlite3",
         parquet_dir=tmp_path / "shards",
         constants_cache_dir=tmp_path / "constants",
+        _env_file=None,
     )
     sleeps: list[float] = []
 
@@ -1329,6 +1332,7 @@ async def test_collector_e2e_with_steam_valve_datafeed_and_opendota_new_item_rec
         sqlite_path=tmp_path / "steam_e2e.sqlite3",
         parquet_dir=tmp_path / "shards",
         constants_cache_dir=tmp_path / "constants",
+        _env_file=None,
     )
 
     with respx.mock(assert_all_called=False) as router:
@@ -1504,6 +1508,7 @@ async def test_opendota_missing_item_recovery_quota_tiers_for_pub_and_pro(
         sqlite_path=tmp_path / "quota_tiers.sqlite3",
         parquet_dir=tmp_path / "shards",
         constants_cache_dir=tmp_path / "constants",
+        _env_file=None,
     )
 
     od_calls: list[int] = []
@@ -1628,6 +1633,7 @@ async def test_ensure_queue_has_matches_respects_discovery_intervals_when_queue_
         pro_discovery_interval_seconds=1800,
         public_discovery_interval_seconds=1800,
         steam_live_discovery_interval_seconds=600,
+        _env_file=None,
     )
 
     counts = {"public": 0, "pro": 0, "steam_live": 0}
@@ -1776,6 +1782,7 @@ async def test_runner_auth_fail_fast_stratz_json_redaction_and_opendota_transien
         sqlite_path=tmp_path / "fail_fast.sqlite3",
         parquet_dir=tmp_path / "shards",
         constants_cache_dir=tmp_path / "constants",
+        _env_file=None,
     )
 
     with respx.mock(assert_all_called=False) as router:
@@ -1919,6 +1926,7 @@ async def test_pro_retry_allowance_pub_od_cap_and_steam_partial_batch_preservati
         sqlite_path=tmp_path / "pro_cap_steam.sqlite3",
         parquet_dir=tmp_path / "shards",
         constants_cache_dir=tmp_path / "constants",
+        _env_file=None,
     )
 
     # 2. Pub OpenDota recovery skips shard-only missing items and obeys per-cycle cap
@@ -1990,7 +1998,8 @@ async def test_pro_retry_allowance_pub_od_cap_and_steam_partial_batch_preservati
                 )
             assert len(od_calls) == PUB_OPENDOTA_RECOVERY_PER_CYCLE_CAP
 
-            # 3. Steam QuotaExhaustedError during batch enrichment preserves STRATZ batch rejections/retries
+            # 3. Steam QuotaExhaustedError re-raises while preserving STRATZ rejections and leaving
+            # Steam-quota-blocked matches pending without burning attempts.
             m_valid = make_raw_stratz_match(match_id=99001, gv_id=190)
             m_valid["sequenceNum"] = 777001
             m_bad = make_raw_stratz_match(match_id=99002, gv_id=190, duration_seconds=600)
@@ -2003,9 +2012,54 @@ async def test_pro_retry_allowance_pub_od_cap_and_steam_partial_batch_preservati
             ctx = ActivePatchContext(
                 gv_id=190, gv_name="7.41f", as_of_datetime=1789430400, vocab=sample_vocab
             )
+            with pytest.raises(QuotaExhaustedError):
+                await runner._process_batch_chunk_results(
+                    [(99001, "bfs", 0), (99002, "bfs", 0)],
+                    {99001: m_valid, 99002: m_bad},
+                    set(),
+                    ctx=ctx,
+                    limit=None,
+                    collected=0,
+                    rejected=0,
+                    retried=0,
+                    batch_gql_errors=0,
+                )
+            row_99001 = db._conn.execute(
+                "SELECT status, attempts, reject_reason FROM match_queue WHERE match_id = 99001"
+            ).fetchone()
+            row_99002 = db._conn.execute(
+                "SELECT status, reject_reason FROM match_queue WHERE match_id = 99002"
+            ).fetchone()
+            assert tuple(row_99001) == ("pending", 0, None)
+            assert tuple(row_99002) == ("rejected", "short_duration")
+
+            # Single-match path also re-raises Steam QuotaExhaustedError without burning attempts
+            with pytest.raises(QuotaExhaustedError):
+                await runner._handle_match_payload(
+                    99001,
+                    "bfs",
+                    m_valid,
+                    ctx=ctx,
+                    limit=None,
+                    collected_so_far=0,
+                )
+            row_99001_after = db._conn.execute(
+                "SELECT status, attempts, reject_reason FROM match_queue WHERE match_id = 99001"
+            ).fetchone()
+            assert tuple(row_99001_after) == ("pending", 0, None)
+
+            # Transient Steam failure still preserves STRATZ outcomes and marks Steam match retryable
+            from collector.clients.steam import SteamTransientError
+
+            async def _raise_steam_transient(*args, **kwargs):
+                raise SteamTransientError("Steam HTTP 503")
+
+            steam.get_matches_for_seq_nums = _raise_steam_transient  # type: ignore[method-assign]
+            m_bad2 = make_raw_stratz_match(match_id=99003, gv_id=190, duration_seconds=600)
+            db.enqueue_matches([(99003, "bfs")])
             c, r, rt, _ = await runner._process_batch_chunk_results(
-                [(99001, "bfs", 0), (99002, "bfs", 0)],
-                {99001: m_valid, 99002: m_bad},
+                [(99001, "bfs", 0), (99003, "bfs", 0)],
+                {99001: m_valid, 99003: m_bad2},
                 set(),
                 ctx=ctx,
                 limit=None,
@@ -2015,13 +2069,96 @@ async def test_pro_retry_allowance_pub_od_cap_and_steam_partial_batch_preservati
                 batch_gql_errors=0,
             )
             assert (c, r, rt) == (0, 1, 1)
-            row_99001 = db._conn.execute(
-                "SELECT status, reject_reason FROM match_queue WHERE match_id = 99001"
+            row_99001_t = db._conn.execute(
+                "SELECT status, attempts, reject_reason FROM match_queue WHERE match_id = 99001"
             ).fetchone()
-            row_99002 = db._conn.execute(
-                "SELECT status, reject_reason FROM match_queue WHERE match_id = 99002"
+            row_99003_t = db._conn.execute(
+                "SELECT status, reject_reason FROM match_queue WHERE match_id = 99003"
             ).fetchone()
-            assert tuple(row_99001) == ("pending", "missing_steam_match")
-            assert tuple(row_99002) == ("rejected", "short_duration")
+            assert tuple(row_99001_t) == ("pending", 1, "missing_steam_match")
+            assert tuple(row_99003_t) == ("rejected", "short_duration")
 
+    db.close()
+
+
+async def test_runner_recovers_valve_hf_transient_and_subtracts_repair_elapsed_from_quota_sleep(
+    tmp_path: Path,
+) -> None:
+    from collector.clients.hf_storage import HFStorageError
+    from collector.rate_limit import QuotaExhaustedError
+    from shared.valve_datafeed import ValveDatafeedTransientError
+
+    db = CollectorDB(tmp_path / "runner_rec.sqlite3")
+    hf = InMemoryHFStorage()
+    now_mono = [1000.0]
+    sleeps: list[float] = []
+    settings = CollectorSettings(
+        stratz_token="fake_stratz",
+        hf_token="fake_hf",
+        sqlite_path=tmp_path / "runner_rec.sqlite3",
+        parquet_dir=tmp_path / "shards",
+        constants_cache_dir=tmp_path / "constants",
+        _env_file=None,
+    )
+
+    async with httpx.AsyncClient() as client:
+        stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
+        od = OpenDotaClient(build_opendota_rate_limiter(), http_client=client)
+        pm = PatchManager(
+            target_game_version="auto",
+            db=db,
+            stratz=stratz,
+            hf_storage=hf,  # type: ignore[arg-type]
+            http_client=client,
+            constants_cache_dir=settings.constants_cache_dir,
+            parquet_dir=settings.parquet_dir,
+            use_valve_datafeed=False,
+        )
+        runner = CollectorRunner(
+            settings=settings,
+            db=db,
+            stratz=stratz,
+            opendota=od,
+            hf_storage=hf,  # type: ignore[arg-type]
+            patch_manager=pm,
+            discovery=DiscoveryEngine(db=db, stratz=stratz, opendota=od),
+            clock=lambda: now_mono[0],
+        )
+        ctx = ActivePatchContext(gv_id=190, gv_name="7.41f", as_of_datetime=1789430400, vocab={})
+        step = {"n": 0}
+
+        async def _flaky_sync(*, skip_hf_upload: bool = False) -> ActivePatchContext:
+            step["n"] += 1
+            if step["n"] == 1:
+                raise ValveDatafeedTransientError("Valve 503")
+            if step["n"] == 2:
+                raise HFStorageError("HF transient")
+            return ctx
+
+        async def _quota_ensure(_c: ActivePatchContext) -> int:
+            if step["n"] == 3:
+                step["n"] += 1
+                raise QuotaExhaustedError("stratz", "hour", 600.0)
+            runner.request_stop()
+            return 0
+
+        async def _fake_repair(*_a, **_kw) -> None:
+            now_mono[0] += 220.0
+
+        async def _fake_sleep(seconds: float) -> None:
+            if not runner._stop_requested:
+                sleeps.append(seconds)
+
+        pm.sync_patch = _flaky_sync  # type: ignore[method-assign]
+        runner._ensure_queue_has_matches = _quota_ensure  # type: ignore[method-assign]
+        runner._maybe_run_background_repair = _fake_repair  # type: ignore[method-assign]
+        runner._sleep_interruptible = _fake_sleep  # type: ignore[method-assign]
+
+        summary = await runner.run(
+            limit=1, dry_run=False, once=False, no_upload=True, error_backoff_seconds=0.01
+        )
+
+    assert summary.gv_id == 190
+    # 2 transient backoffs (0.01, 0.02) + 1 quota sleep reduced by 220s repair duration (600 - 220 = 380)
+    assert sleeps == [0.01, 0.02, 380.0]
     db.close()

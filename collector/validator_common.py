@@ -13,6 +13,76 @@ from shared.constants import (
 from shared.vocab import ITEM_ALIAS_TARGETS
 
 
+@dataclass(frozen=True, slots=True)
+class VocabLookup:
+    """Cached precomputed lookup tables derived from a vocab.json dict."""
+
+    items_by_id: dict[str, Any]
+    item_aliases: dict[int, int]
+    item_short_to_id: dict[str, int]
+    item_short_to_canon: dict[str, int]
+    ab_by_id: dict[str, Any]
+    talent_ids: frozenset[int]
+    ab_aliases: dict[int, int]
+
+
+_VOCAB_LOOKUP_CACHE: dict[int, tuple[tuple[Any, ...], VocabLookup]] = {}
+_VOCAB_LOOKUP_CACHE_MAX = 16
+
+
+def _get_vocab_lookup(vocab: dict[str, Any]) -> VocabLookup:
+    """Return cached lookup tables for vocab, rebuilding if vocab structure changed."""
+    items_sec = vocab.get("items") or {}
+    items_by_id = items_sec.get("by_id") or {}
+    items_aliases_raw = items_sec.get("aliases") or {}
+    abilities_sec = vocab.get("abilities") or {}
+    ab_by_id = abilities_sec.get("by_id") or {}
+    talent_ids_raw = abilities_sec.get("talent_ids") or ()
+    ab_aliases_raw = abilities_sec.get("aliases") or {}
+
+    fingerprint = (
+        vocab.get("game_version_id"),
+        vocab.get("generated_at"),
+        id(items_by_id),
+        len(items_by_id),
+        id(items_aliases_raw),
+        len(items_aliases_raw),
+        id(ab_by_id),
+        len(ab_by_id),
+        id(talent_ids_raw),
+        len(talent_ids_raw),
+        id(ab_aliases_raw),
+        len(ab_aliases_raw),
+    )
+    key = id(vocab)
+    cached = _VOCAB_LOOKUP_CACHE.get(key)
+    if cached is not None and cached[0] == fingerprint:
+        return cached[1]
+
+    item_short_to_id: dict[str, int] = {}
+    for iid_str, meta in items_by_id.items():
+        if isinstance(meta, dict) and meta.get("short_name"):
+            item_short_to_id[str(meta["short_name"])] = int(iid_str)
+    item_short_to_canon = dict(item_short_to_id)
+    for src_short, dst_short in ITEM_ALIAS_TARGETS.items():
+        if dst_short in item_short_to_id:
+            item_short_to_canon[src_short] = item_short_to_id[dst_short]
+
+    lookup = VocabLookup(
+        items_by_id=items_by_id,
+        item_aliases={int(k): int(v) for k, v in items_aliases_raw.items()},
+        item_short_to_id=item_short_to_id,
+        item_short_to_canon=item_short_to_canon,
+        ab_by_id=ab_by_id,
+        talent_ids=frozenset(int(x) for x in talent_ids_raw),
+        ab_aliases={int(k): int(v) for k, v in ab_aliases_raw.items()},
+    )
+    if len(_VOCAB_LOOKUP_CACHE) >= _VOCAB_LOOKUP_CACHE_MAX and key not in _VOCAB_LOOKUP_CACHE:
+        _VOCAB_LOOKUP_CACHE.pop(next(iter(_VOCAB_LOOKUP_CACHE)))
+    _VOCAB_LOOKUP_CACHE[key] = (fingerprint, lookup)
+    return lookup
+
+
 @dataclass(slots=True)
 class ValidationResult:
     """Outcome of validating a raw match payload."""
@@ -92,10 +162,10 @@ def _align_steam_ability_upgrades(
     pre_game_duration: int = 90,
 ) -> tuple[list[int], list[int], list[int], list[int], list[bool]]:
     """Convert Steam ability_upgrades into aligned horn-relative timelines with 1-based ranks."""
-    abilities_sec = vocab.get("abilities") or {}
-    ab_by_id = abilities_sec.get("by_id") or {}
-    talent_id_set = {int(x) for x in (abilities_sec.get("talent_ids") or [])}
-    ab_aliases = {int(k): int(v) for k, v in (abilities_sec.get("aliases") or {}).items()}
+    lookup = _get_vocab_lookup(vocab)
+    ab_by_id = lookup.ab_by_id
+    talent_id_set = lookup.talent_ids
+    ab_aliases = lookup.ab_aliases
 
     steam_sorted = sorted(
         (
@@ -182,16 +252,7 @@ def _align_steam_ability_upgrades(
 
 
 def _build_item_short_to_id_map(vocab: dict[str, Any]) -> dict[str, int]:
-    items_sec = vocab.get("items") or {}
-    by_id = items_sec.get("by_id") or {}
-    short_to_canon: dict[str, int] = {}
-    for iid_str, meta in by_id.items():
-        if isinstance(meta, dict) and meta.get("short_name"):
-            short_to_canon[str(meta["short_name"])] = int(iid_str)
-    for src_short, dst_short in ITEM_ALIAS_TARGETS.items():
-        if dst_short in short_to_canon:
-            short_to_canon[src_short] = short_to_canon[dst_short]
-    return short_to_canon
+    return _get_vocab_lookup(vocab).item_short_to_canon
 
 
 def _extract_opendota_purchase_events(

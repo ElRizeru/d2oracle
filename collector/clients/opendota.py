@@ -59,9 +59,7 @@ class OpenDotaClient:
         if self._api_key is not None:
             req_params["api_key"] = self._api_key
         async for attempt in AsyncRetrying(
-            retry=retry_if_exception_type(
-                (OpenDotaTransientError, httpx.TransportError, httpx.TimeoutException)
-            ),
+            retry=retry_if_exception_type(OpenDotaTransientError),
             stop=stop_after_attempt(4),
             wait=wait_exponential_jitter(initial=1.0, max=15.0),
             reraise=True,
@@ -85,10 +83,17 @@ class OpenDotaClient:
                 if resp.status_code == 404:
                     return None
                 if resp.status_code >= 400:
+                    redacted_req = self._redacted_request(resp.request)
+                    redacted_resp = httpx.Response(
+                        status_code=resp.status_code,
+                        headers=resp.headers,
+                        content=self._redact(resp.text).encode("utf-8"),
+                        request=redacted_req,
+                    )
                     raise httpx.HTTPStatusError(
                         f"OpenDota HTTP {resp.status_code} on {path}",
-                        request=self._redacted_request(resp.request),
-                        response=resp,
+                        request=redacted_req,
+                        response=redacted_resp,
                     )
                 try:
                     return resp.json()

@@ -22,6 +22,19 @@ class CollectorDB:
         "opendota_pro_backfill_cursor",
         "leaderboard_cursors",
         "repaired_shards",
+        "stratz_checked_shards",
+    )
+
+    _UPSERT_PLAYERS_SQL = (
+        "INSERT INTO players_queue (steam_account_id, source, priority, added_at) "
+        "VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(steam_account_id) DO UPDATE SET "
+        "last_fetched_at = CASE "
+        "WHEN excluded.priority >= 10 AND players_queue.priority < 10 THEN NULL "
+        "ELSE players_queue.last_fetched_at END, "
+        "priority = MAX(players_queue.priority, excluded.priority) "
+        "WHERE players_queue.priority < excluded.priority "
+        "AND (players_queue.last_fetched_at IS NULL OR players_queue.last_match_id IS NOT NULL)"
     )
 
     def __init__(self, db_path: Path | str) -> None:
@@ -77,6 +90,10 @@ class CollectorDB:
                     ON players_queue (last_fetched_at ASC, priority DESC, added_at ASC)
                     WHERE last_fetched_at IS NOT NULL;
 
+                CREATE INDEX IF NOT EXISTS idx_players_queue_fetched_high_prio
+                    ON players_queue (last_fetched_at ASC, priority DESC, added_at ASC)
+                    WHERE last_fetched_at IS NOT NULL AND priority >= 10;
+
                 CREATE INDEX IF NOT EXISTS idx_players_queue_prio_fetched
                     ON players_queue (priority DESC, last_fetched_at ASC);
 
@@ -90,8 +107,7 @@ class CollectorDB:
                 CREATE INDEX IF NOT EXISTS idx_match_buffer_gv
                     ON match_buffer (game_version_id, created_at);
 
-                CREATE INDEX IF NOT EXISTS idx_match_queue_status_updated
-                    ON match_queue (status, updated_at);
+                DROP INDEX IF EXISTS idx_match_queue_status_updated;
 
                 CREATE TABLE IF NOT EXISTS repaired_matches (
                     match_id INTEGER PRIMARY KEY,
@@ -155,15 +171,15 @@ class CollectorDB:
         raw = self.get_meta("active_patch")
         return json.loads(raw) if raw else None
 
-    def set_active_patch(
-        self,
+    @staticmethod
+    def _active_patch_json(
         gv_id: int,
         gv_name: str,
         as_of_datetime: int,
         *,
         min_start_datetime: int | None = None,
         valve_ahead: bool = False,
-    ) -> None:
+    ) -> str:
         payload: dict[str, Any] = {
             "id": int(gv_id),
             "name": str(gv_name),
@@ -173,7 +189,27 @@ class CollectorDB:
             payload["minStartDateTime"] = int(min_start_datetime)
         if valve_ahead:
             payload["valveAhead"] = True
-        self.set_meta("active_patch", json.dumps(payload))
+        return json.dumps(payload)
+
+    def set_active_patch(
+        self,
+        gv_id: int,
+        gv_name: str,
+        as_of_datetime: int,
+        *,
+        min_start_datetime: int | None = None,
+        valve_ahead: bool = False,
+    ) -> None:
+        self.set_meta(
+            "active_patch",
+            self._active_patch_json(
+                gv_id,
+                gv_name,
+                as_of_datetime,
+                min_start_datetime=min_start_datetime,
+                valve_ahead=valve_ahead,
+            ),
+        )
 
     @staticmethod
     def _priority_for_source(source: str) -> int:
@@ -241,21 +277,34 @@ class CollectorDB:
             ).fetchall()
         return [(int(r["match_id"]), str(r["source"]), int(r["attempts"])) for r in rows]
 
-    def count_pending_matches(self, retry_cooldown_seconds: int = 0) -> int:
-        """Count currently eligible pending matches in queue."""
+    def count_pending_matches(
+        self, retry_cooldown_seconds: int = 0, *, cap: int | None = None
+    ) -> int:
+        """Count currently eligible pending matches in queue (optionally bounded by cap)."""
         now = int(time.time())
         if retry_cooldown_seconds > 0:
             cutoff = now - int(retry_cooldown_seconds)
+            where_sql = (
+                "WHERE status = 'pending' AND available_at <= ? "
+                "AND (attempts = 0 OR updated_at <= ?)"
+            )
+            params: tuple[Any, ...] = (now, cutoff)
+        else:
+            where_sql = "WHERE status = 'pending' AND available_at <= ?"
+            params = (now,)
+
+        if cap is not None:
+            lim = max(0, int(cap))
+            if lim == 0:
+                return 0
             row = self._conn.execute(
-                "SELECT COUNT(*) AS c FROM match_queue "
-                "WHERE status = 'pending' AND available_at <= ? AND (attempts = 0 OR updated_at <= ?)",
-                (now, cutoff),
+                f"SELECT COUNT(*) AS c FROM (SELECT 1 FROM match_queue {where_sql} LIMIT ?)",
+                (*params, lim),
             ).fetchone()
         else:
             row = self._conn.execute(
-                "SELECT COUNT(*) AS c FROM match_queue "
-                "WHERE status = 'pending' AND available_at <= ?",
-                (now,),
+                f"SELECT COUNT(*) AS c FROM match_queue {where_sql}",
+                params,
             ).fetchone()
         return int(row["c"]) if row else 0
 
@@ -347,18 +396,7 @@ class CollectorDB:
 
             if clean_players:
                 player_rows = [(sid, "match_bfs", 10, now) for sid in clean_players]
-                self._conn.executemany(
-                    "INSERT INTO players_queue (steam_account_id, source, priority, added_at) "
-                    "VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT(steam_account_id) DO UPDATE SET "
-                    "last_fetched_at = CASE "
-                    "WHEN excluded.priority >= 10 AND players_queue.priority < 10 THEN NULL "
-                    "ELSE players_queue.last_fetched_at END, "
-                    "priority = MAX(players_queue.priority, excluded.priority) "
-                    "WHERE players_queue.priority < excluded.priority "
-                    "AND (players_queue.last_fetched_at IS NULL OR players_queue.last_match_id IS NOT NULL)",
-                    player_rows,
-                )
+                self._conn.executemany(self._UPSERT_PLAYERS_SQL, player_rows)
 
             if rejected:
                 rej_rows = [(str(reason), now, int(mid)) for mid, reason in rejected]
@@ -411,18 +449,7 @@ class CollectorDB:
         rows = [(sid, source, int(priority), now) for sid in clean_ids]
         with self._conn:
             before = self._conn.total_changes
-            self._conn.executemany(
-                "INSERT INTO players_queue (steam_account_id, source, priority, added_at) "
-                "VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(steam_account_id) DO UPDATE SET "
-                "last_fetched_at = CASE "
-                "WHEN excluded.priority >= 10 AND players_queue.priority < 10 THEN NULL "
-                "ELSE players_queue.last_fetched_at END, "
-                "priority = MAX(players_queue.priority, excluded.priority) "
-                "WHERE players_queue.priority < excluded.priority "
-                "AND (players_queue.last_fetched_at IS NULL OR players_queue.last_match_id IS NOT NULL)",
-                rows,
-            )
+            self._conn.executemany(self._UPSERT_PLAYERS_SQL, rows)
             return self._conn.total_changes - before
 
     def pop_players_for_bfs(
@@ -665,25 +692,32 @@ class CollectorDB:
         self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
         self._conn.execute("PRAGMA incremental_vacuum(500);")
 
-    def get_repaired_match_ids(self, match_ids: list[int], *, chunk_size: int = 500) -> set[int]:
-        """Return subset of match_ids already processed by historical shard repair."""
+    def get_repaired_match_statuses(
+        self, match_ids: list[int], *, chunk_size: int = 500
+    ) -> dict[int, str]:
+        """Return {match_id: status} for match_ids recorded in repaired_matches."""
         if not match_ids:
-            return set()
+            return {}
         step = max(1, min(500, int(chunk_size)))
         clean_ids = [int(mid) for mid in match_ids]
-        found: set[int] = set()
+        found: dict[int, str] = {}
         for i in range(0, len(clean_ids), step):
             batch = clean_ids[i : i + step]
             placeholders = ",".join("?" for _ in batch)
             rows = self._conn.execute(
-                f"SELECT match_id FROM repaired_matches WHERE match_id IN ({placeholders})",
+                f"SELECT match_id, status FROM repaired_matches WHERE match_id IN ({placeholders})",
                 batch,
             ).fetchall()
-            found.update(int(r["match_id"]) for r in rows)
+            for r in rows:
+                found[int(r["match_id"])] = str(r["status"])
         return found
 
+    def get_repaired_match_ids(self, match_ids: list[int], *, chunk_size: int = 500) -> set[int]:
+        """Return subset of match_ids already processed by historical shard repair."""
+        return set(self.get_repaired_match_statuses(match_ids, chunk_size=chunk_size).keys())
+
     def mark_repaired_matches(self, entries: list[tuple[int, str]]) -> None:
-        """Record match_ids processed by historical shard repair ('repaired' or 'unrecoverable')."""
+        """Record match_ids processed by shard repair ('repaired', 'unrecoverable', or 'stratz_checked')."""
         if not entries:
             return
         now = int(time.time())
@@ -696,35 +730,78 @@ class CollectorDB:
                 rows,
             )
 
-    def get_repaired_shards(self) -> set[str]:
-        raw = self.get_meta("repaired_shards")
+    def _get_shard_meta_set(self, key: str) -> set[str]:
+        raw = self.get_meta(key)
         if not raw:
             return set()
         data = json.loads(raw)
         return {str(x) for x in data} if isinstance(data, list) else set()
 
-    def mark_shard_repaired(self, shard_path: str) -> None:
-        shards = self.get_repaired_shards()
+    def _add_shard_meta_set(self, key: str, shard_path: str) -> None:
+        shards = self._get_shard_meta_set(key)
         shards.add(str(shard_path))
-        self.set_meta("repaired_shards", json.dumps(sorted(shards)))
+        self.set_meta(key, json.dumps(sorted(shards)))
+
+    def get_repaired_shards(self) -> set[str]:
+        return self._get_shard_meta_set("repaired_shards")
+
+    def mark_shard_repaired(self, shard_path: str) -> None:
+        self._add_shard_meta_set("repaired_shards", shard_path)
+
+    def get_stratz_checked_shards(self) -> set[str]:
+        return self._get_shard_meta_set("stratz_checked_shards")
+
+    def mark_shard_stratz_checked(self, shard_path: str) -> None:
+        self._add_shard_meta_set("stratz_checked_shards", shard_path)
+
+    def _reset_for_new_patch_in_tx(self) -> None:
+        self._conn.execute("DELETE FROM match_queue")
+        self._conn.execute("DELETE FROM repaired_matches")
+        self._conn.execute("DELETE FROM players_queue WHERE priority <= 1")
+        self._conn.execute(
+            "UPDATE players_queue SET last_fetched_at = NULL, last_match_id = NULL, "
+            "priority = MIN(priority, 1)"
+        )
+        placeholders = ",".join("?" for _ in self.DISCOVERY_META_KEYS)
+        self._conn.execute(
+            f"DELETE FROM meta WHERE key IN ({placeholders})",
+            self.DISCOVERY_META_KEYS,
+        )
 
     def reset_for_new_patch(self) -> None:
         """Clear match queue, prune stale low-priority players, and reset cursors on patch switch."""
         with self._conn:
-            self._conn.execute("DELETE FROM match_queue")
-            self._conn.execute("DELETE FROM repaired_matches")
-            self._conn.execute("DELETE FROM players_queue WHERE priority <= 1")
+            self._reset_for_new_patch_in_tx()
+        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        self._conn.execute("PRAGMA incremental_vacuum(5000);")
+
+    def switch_active_patch(
+        self,
+        gv_id: int,
+        gv_name: str,
+        as_of_datetime: int,
+        *,
+        min_start_datetime: int | None = None,
+        valve_ahead: bool = False,
+    ) -> None:
+        """Atomically reset patch-scoped state and persist active_patch in one transaction."""
+        payload = self._active_patch_json(
+            gv_id,
+            gv_name,
+            as_of_datetime,
+            min_start_datetime=min_start_datetime,
+            valve_ahead=valve_ahead,
+        )
+        with self._conn:
+            self._reset_for_new_patch_in_tx()
             self._conn.execute(
-                "UPDATE players_queue SET last_fetched_at = NULL, last_match_id = NULL, "
-                "priority = MIN(priority, 1)"
-            )
-            placeholders = ",".join("?" for _ in self.DISCOVERY_META_KEYS)
-            self._conn.execute(
-                f"DELETE FROM meta WHERE key IN ({placeholders})",
-                self.DISCOVERY_META_KEYS,
+                "INSERT INTO meta (key, value) VALUES ('active_patch', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
+                "WHERE meta.value != excluded.value",
+                (payload,),
             )
         self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-        self._conn.execute("PRAGMA incremental_vacuum(500);")
+        self._conn.execute("PRAGMA incremental_vacuum(5000);")
 
     def stats(self) -> dict[str, int]:
         out: dict[str, int] = {

@@ -8,12 +8,15 @@ import gc
 import logging
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from collector.clients.hf_storage import HFDatasetStorage
@@ -26,7 +29,7 @@ from collector.clients.stratz import (
 )
 from collector.config import CollectorSettings
 from collector.db import CollectorDB
-from collector.parquet_writer import DEFAULT_PARQUET_CHUNK_SIZE, write_parquet_shard
+from collector.parquet_writer import DEFAULT_PARQUET_CHUNK_SIZE
 from collector.patch_manager import ActivePatchContext, PatchManager
 from collector.rate_limit import (
     QuotaExhaustedError,
@@ -51,12 +54,20 @@ from shared.constants import (
     BEX_HERO_ID,
     MISSING_STAT_SENTINEL,
     NON_PURCHASABLE_FINAL_SHORT_NAMES,
+    PARQUET_ARROW_SCHEMA,
 )
 from shared.vocab import extract_key_item_purchases
 
 logger = logging.getLogger("d2oracle.repair")
 
 STRATZ_REPAIR_BATCH_SIZE: int = 20
+_DEFECT_CHECK_COLUMNS: tuple[str, ...] = (
+    "match_id",
+    "hero_ids",
+    "final_items",
+    "key_item_ids",
+    "hero_damage_received",
+)
 
 
 @dataclass(slots=True)
@@ -277,6 +288,90 @@ def apply_opendota_repair_to_row(
     )
 
 
+def _rewrite_shard_streaming(
+    src_parquet: Path,
+    output_dir: Path,
+    repaired_rows: dict[int, dict[str, Any]],
+    *,
+    chunk_size: int = DEFAULT_PARQUET_CHUNK_SIZE,
+) -> tuple[Path, dict[str, Any]]:
+    """Stream a Parquet shard in bounded batches, replacing only repaired rows."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_dir / f".tmp_repair_{time.monotonic_ns()}.parquet"
+    writer: pq.ParquetWriter | None = None
+    n = 0
+    min_match_id: int | None = None
+    max_match_id: int | None = None
+    min_start: int | None = None
+    max_start: int | None = None
+
+    try:
+        pf = pq.ParquetFile(src_parquet)
+        writer = pq.ParquetWriter(tmp_path, PARQUET_ARROW_SCHEMA, compression="zstd")
+        for batch in pf.iter_batches(batch_size=max(1, int(chunk_size))):
+            mids = [int(m) for m in batch.column("match_id").to_pylist()]
+            if not mids:
+                del batch
+                continue
+            has_repairs = any(mid in repaired_rows for mid in mids)
+            if has_repairs:
+                batch_rows = batch.to_pylist()
+                for idx, row in enumerate(batch_rows):
+                    mid = int(row["match_id"])
+                    if mid in repaired_rows:
+                        batch_rows[idx] = repaired_rows[mid]
+                starts = [int(r["start_datetime"]) for r in batch_rows]
+                tbl = pa.Table.from_pylist(batch_rows, schema=PARQUET_ARROW_SCHEMA)
+                del batch_rows
+            else:
+                starts = [int(s) for s in batch.column("start_datetime").to_pylist()]
+                tbl = (
+                    pa.Table.from_batches([batch], schema=PARQUET_ARROW_SCHEMA)
+                    if batch.schema.equals(PARQUET_ARROW_SCHEMA)
+                    else pa.Table.from_batches([batch]).cast(PARQUET_ARROW_SCHEMA)
+                )
+
+            n += len(mids)
+            b_min_mid, b_max_mid = min(mids), max(mids)
+            b_min_st, b_max_st = min(starts), max(starts)
+            min_match_id = b_min_mid if min_match_id is None else min(min_match_id, b_min_mid)
+            max_match_id = b_max_mid if max_match_id is None else max(max_match_id, b_max_mid)
+            min_start = b_min_st if min_start is None else min(min_start, b_min_st)
+            max_start = b_max_st if max_start is None else max(max_start, b_max_st)
+
+            try:
+                writer.write_table(tbl)
+            finally:
+                del tbl, batch
+                pa.default_memory_pool().release_unused()
+
+        if n == 0:
+            raise ValueError("Cannot rewrite an empty Parquet shard")
+
+        writer.close()
+        writer = None
+        shard_path = output_dir / f"matches_{min_match_id}_{max_match_id}_{n}.parquet"
+        tmp_path.replace(shard_path)
+    except BaseException:
+        if writer is not None:
+            writer.close()
+            writer = None
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+    finally:
+        pa.default_memory_pool().release_unused()
+
+    meta: dict[str, Any] = {
+        "num_rows": n,
+        "min_start_datetime": int(min_start or 0),
+        "max_start_datetime": int(max_start or 0),
+        "size_bytes": shard_path.stat().st_size,
+        "created_at": datetime.now(UTC).isoformat(),
+    }
+    return shard_path, meta
+
+
 class ShardRepairer:
     """Repairs historical HF Parquet shards using spare STRATZ + OpenDota quota."""
 
@@ -318,6 +413,7 @@ class ShardRepairer:
             return res
 
         repaired_shards = self.db.get_repaired_shards()
+        stratz_checked_shards = self.db.get_stratz_checked_shards()
         valid_ids, aliases, non_purch, short_to_canon = _build_vocab_repair_tables(ctx.vocab)
         od_budget = max(0, int(max_opendota_calls))
         shards_attempted = 0
@@ -343,197 +439,307 @@ class ShardRepairer:
             )
             if not has_stratz and not has_od:
                 break
+            if not has_od and path_in_repo in stratz_checked_shards:
+                continue
 
             res.shards_scanned += 1
-            with tempfile.TemporaryDirectory(prefix="d2oracle_repair_") as tmpdir:
-                tmp_path = Path(tmpdir)
-                local_parquet = await self.hf_storage.download_file(path_in_repo, tmp_path / "dl")
-                rows = pq.read_table(local_parquet).to_pylist()
-                if not rows:
-                    self.db.mark_shard_repaired(path_in_repo)
-                    continue
-
-                defects_by_idx: dict[int, tuple[dict[int, set[int]], list[int]]] = {}
-                defect_match_ids: list[int] = []
-                for idx, row in enumerate(rows):
-                    m_slots, bex_slots = find_row_defects(
-                        row,
-                        valid_item_ids=valid_ids,
-                        item_aliases=aliases,
-                        non_purchasable_ids=non_purch,
+            try:
+                with tempfile.TemporaryDirectory(prefix="d2oracle_repair_") as tmpdir:
+                    tmp_path = Path(tmpdir)
+                    local_parquet = await self.hf_storage.download_file(
+                        path_in_repo, tmp_path / "dl"
                     )
-                    if m_slots or bex_slots:
-                        defects_by_idx[idx] = (m_slots, bex_slots)
-                        defect_match_ids.append(int(row["match_id"]))
+                    pf = pq.ParquetFile(local_parquet)
+                    if pf.metadata is None or pf.metadata.num_rows == 0:
+                        self.db.mark_shard_repaired(path_in_repo)
+                        repaired_shards.add(path_in_repo)
+                        continue
 
-                already_done = self.db.get_repaired_match_ids(defect_match_ids)
-                pending_indices = [
-                    idx for idx in defects_by_idx if int(rows[idx]["match_id"]) not in already_done
-                ]
-
-                if not pending_indices:
-                    self.db.mark_shard_repaired(path_in_repo)
-                    logger.info(
-                        "Shard %s has no remaining unattempted defects; marked clean", path_in_repo
-                    )
-                    continue
-
-                shards_attempted += 1
-                slice_cap = od_budget if has_od else STRATZ_REPAIR_BATCH_SIZE * 3
-                target_indices = pending_indices[:slice_cap]
-                remaining_after_slice = len(pending_indices) - len(target_indices)
-                repaired_row_indices: set[int] = set()
-                checked_row_indices: set[int] = set()
-                shard_stratz_fixed = 0
-                shard_od_fixed = 0
-                shard_unrecoverable = 0
-                processed_records: list[tuple[int, str]] = []
-                stratz_partial_indices: set[int] = set()
-                need_opendota_indices: list[int] = []
-
-                if has_stratz:
-                    assert self.stratz is not None
-                    for start_i in range(0, len(target_indices), STRATZ_REPAIR_BATCH_SIZE):
-                        batch_idxs = target_indices[start_i : start_i + STRATZ_REPAIR_BATCH_SIZE]
-                        batch_mids = [int(rows[i]["match_id"]) for i in batch_idxs]
-                        stratz_map: dict[int, dict[str, Any] | None] = {}
-                        try:
-                            batch_res = await self.stratz.get_matches_batch(batch_mids)
-                            stratz_map = batch_res.matches
-                        except (
-                            QuotaExhaustedError,
-                            StratzBatchFallbackError,
-                            StratzGraphQLError,
-                            StratzTransientError,
-                            httpx.HTTPError,
-                        ) as exc:
-                            if isinstance(exc, StratzGraphQLError) and (
-                                "HTTP 401" in str(exc) or "HTTP 403" in str(exc)
-                            ):
-                                raise
-                            logger.info(
-                                "Repair STRATZ batch skipped (%s); falling back to OpenDota", exc
-                            )
-                            need_opendota_indices.extend(target_indices[start_i:])
-                            break
-
-                        for row_idx in batch_idxs:
-                            checked_row_indices.add(row_idx)
-                            mid = int(rows[row_idx]["match_id"])
-                            m_slots, bex_slots = defects_by_idx[row_idx]
-                            fixed = apply_stratz_repair_to_row(
-                                rows[row_idx],
-                                stratz_map.get(mid),
-                                ctx.vocab,
-                                item_aliases=aliases,
-                                missing_by_slot=m_slots,
-                                broken_bex_slots=bex_slots,
-                            )
-                            still_m, still_bex = find_row_defects(
-                                rows[row_idx],
+                    # Pass 1: stream only the defect-check columns to identify broken match IDs.
+                    defects_by_mid: dict[int, tuple[dict[int, set[int]], list[int]]] = {}
+                    defect_order: list[int] = []
+                    for batch in pf.iter_batches(
+                        batch_size=DEFAULT_PARQUET_CHUNK_SIZE,
+                        columns=list(_DEFECT_CHECK_COLUMNS),
+                    ):
+                        col_mids = batch.column("match_id").to_pylist()
+                        col_heroes = batch.column("hero_ids").to_pylist()
+                        col_finals = batch.column("final_items").to_pylist()
+                        col_keys = batch.column("key_item_ids").to_pylist()
+                        col_dmg = batch.column("hero_damage_received").to_pylist()
+                        for mid_raw, h_ids, finals, keys, dmg_rec in zip(
+                            col_mids, col_heroes, col_finals, col_keys, col_dmg, strict=True
+                        ):
+                            m_slots, bex_slots = find_row_defects(
+                                {
+                                    "hero_ids": h_ids,
+                                    "final_items": finals,
+                                    "key_item_ids": keys,
+                                    "hero_damage_received": dmg_rec,
+                                },
                                 valid_item_ids=valid_ids,
                                 item_aliases=aliases,
                                 non_purchasable_ids=non_purch,
                             )
-                            if fixed and not still_m and not still_bex:
-                                repaired_row_indices.add(row_idx)
-                                shard_stratz_fixed += 1
-                                processed_records.append((mid, "repaired"))
-                            else:
-                                if fixed:
-                                    repaired_row_indices.add(row_idx)
-                                    shard_stratz_fixed += 1
-                                    stratz_partial_indices.add(row_idx)
-                                    defects_by_idx[row_idx] = (still_m, still_bex)
-                                need_opendota_indices.append(row_idx)
-                else:
-                    need_opendota_indices = list(target_indices)
+                            if m_slots or bex_slots:
+                                mid_int = int(mid_raw)
+                                if mid_int not in defects_by_mid:
+                                    defects_by_mid[mid_int] = (m_slots, bex_slots)
+                                    defect_order.append(mid_int)
+                        del batch
 
-                for row_idx in need_opendota_indices:
-                    if od_budget <= 0 or not self.opendota.rate_limiter.has_spare_capacity(
-                        min_day_remaining=min_opendota_day_reserve, min_minute_remaining=5
-                    ):
-                        stopped_early_on_quota = True
-                        break
-                    mid = int(rows[row_idx]["match_id"])
-                    m_slots, bex_slots = defects_by_idx[row_idx]
-                    try:
-                        od_match = await self.opendota.get_match(mid)
-                        od_budget -= 1
-                    except QuotaExhaustedError:
-                        stopped_early_on_quota = True
-                        break
-                    except (OpenDotaTransientError, httpx.HTTPError) as exc:
-                        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (
-                            401,
-                            403,
-                        ):
-                            raise
-                        logger.warning("Repair OpenDota error on match %d: %s", mid, exc)
-                        stopped_early_on_quota = True
-                        break
-
-                    checked_row_indices.add(row_idx)
-                    fixed_od = apply_opendota_repair_to_row(
-                        rows[row_idx],
-                        od_match,
-                        ctx.vocab,
-                        short_to_canon=short_to_canon,
-                        missing_by_slot=m_slots,
-                        broken_bex_slots=bex_slots,
+                    existing_statuses = self.db.get_repaired_match_statuses(defect_order)
+                    skip_statuses = (
+                        {"repaired", "unrecoverable"}
+                        if has_od
+                        else {"repaired", "unrecoverable", "stratz_checked"}
                     )
-                    if fixed_od:
-                        repaired_row_indices.add(row_idx)
-                        shard_od_fixed += 1
-                        processed_records.append((mid, "repaired"))
-                    elif row_idx in stratz_partial_indices:
-                        processed_records.append((mid, "repaired"))
+                    waiting_stratz_checked_mids = {
+                        mid
+                        for mid in defect_order
+                        if existing_statuses.get(mid) == "stratz_checked"
+                    }
+                    pending_mids = [
+                        mid
+                        for mid in defect_order
+                        if existing_statuses.get(mid) not in skip_statuses
+                    ]
+
+                    if not pending_mids:
+                        if waiting_stratz_checked_mids and not has_od:
+                            self.db.mark_shard_stratz_checked(path_in_repo)
+                            stratz_checked_shards.add(path_in_repo)
+                            logger.info(
+                                "Shard %s has only STRATZ-checked defects waiting for OpenDota; marked stratz_checked",
+                                path_in_repo,
+                            )
+                        else:
+                            self.db.mark_shard_repaired(path_in_repo)
+                            repaired_shards.add(path_in_repo)
+                            logger.info(
+                                "Shard %s has no remaining unattempted defects; marked clean",
+                                path_in_repo,
+                            )
+                        continue
+
+                    shards_attempted += 1
+                    slice_cap = od_budget if has_od else STRATZ_REPAIR_BATCH_SIZE * 3
+                    target_mids = pending_mids[:slice_cap]
+                    target_mid_set = set(target_mids)
+                    remaining_after_slice = len(pending_mids) - len(target_mids)
+
+                    # Pass 2a: materialize full row dicts ONLY for targeted match IDs.
+                    target_rows: dict[int, dict[str, Any]] = {}
+                    for batch in pf.iter_batches(batch_size=DEFAULT_PARQUET_CHUNK_SIZE):
+                        mids_col = batch.column("match_id").to_pylist()
+                        hit_indices = [
+                            i for i, m in enumerate(mids_col) if int(m) in target_mid_set
+                        ]
+                        if hit_indices:
+                            sub = batch.take(hit_indices)
+                            for row_dict in sub.to_pylist():
+                                target_rows[int(row_dict["match_id"])] = row_dict
+                            del sub
+                        del batch
+                    del pf
+
+                    repaired_mids: set[int] = set()
+                    checked_mids: set[int] = set()
+                    stratz_checked_mids: set[int] = set()
+                    stratz_partial_mids: set[int] = set()
+                    od_handled_mids: set[int] = set()
+                    shard_stratz_fixed = 0
+                    shard_od_fixed = 0
+                    shard_unrecoverable = 0
+                    processed_records: list[tuple[int, str]] = []
+                    stratz_failed = False
+
+                    if has_stratz:
+                        stratz_target_mids = [
+                            mid
+                            for mid in target_mids
+                            if existing_statuses.get(mid) != "stratz_checked"
+                        ]
+                        need_opendota_mids = [
+                            mid
+                            for mid in target_mids
+                            if existing_statuses.get(mid) == "stratz_checked"
+                        ]
                     else:
-                        shard_unrecoverable += 1
-                        processed_records.append((mid, "unrecoverable"))
+                        stratz_target_mids = []
+                        need_opendota_mids = list(target_mids)
 
-                res.matches_checked += len(checked_row_indices)
-                res.repaired_via_stratz += shard_stratz_fixed
-                res.repaired_via_opendota += shard_od_fixed
-                res.unrecoverable += shard_unrecoverable
+                    if has_stratz and stratz_target_mids:
+                        assert self.stratz is not None
+                        for start_i in range(0, len(stratz_target_mids), STRATZ_REPAIR_BATCH_SIZE):
+                            batch_mids = stratz_target_mids[
+                                start_i : start_i + STRATZ_REPAIR_BATCH_SIZE
+                            ]
+                            stratz_map: dict[int, dict[str, Any] | None] = {}
+                            try:
+                                batch_res = await self.stratz.get_matches_batch(batch_mids)
+                                stratz_map = batch_res.matches
+                            except (
+                                QuotaExhaustedError,
+                                StratzBatchFallbackError,
+                                StratzGraphQLError,
+                                StratzTransientError,
+                                httpx.HTTPError,
+                            ) as exc:
+                                if isinstance(exc, StratzGraphQLError) and (
+                                    "HTTP 401" in str(exc) or "HTTP 403" in str(exc)
+                                ):
+                                    raise
+                                logger.info(
+                                    "Repair STRATZ batch skipped (%s); falling back to OpenDota",
+                                    exc,
+                                )
+                                stratz_failed = True
+                                need_opendota_mids.extend(stratz_target_mids[start_i:])
+                                break
 
-                if repaired_row_indices:
-                    rebuilt_path, shard_meta = write_parquet_shard(
-                        rows, tmp_path / "out", chunk_size=DEFAULT_PARQUET_CHUNK_SIZE
+                            for mid in batch_mids:
+                                row = target_rows[mid]
+                                checked_mids.add(mid)
+                                stratz_checked_mids.add(mid)
+                                m_slots, bex_slots = defects_by_mid[mid]
+                                fixed = apply_stratz_repair_to_row(
+                                    row,
+                                    stratz_map.get(mid),
+                                    ctx.vocab,
+                                    item_aliases=aliases,
+                                    missing_by_slot=m_slots,
+                                    broken_bex_slots=bex_slots,
+                                )
+                                still_m, still_bex = find_row_defects(
+                                    row,
+                                    valid_item_ids=valid_ids,
+                                    item_aliases=aliases,
+                                    non_purchasable_ids=non_purch,
+                                )
+                                if fixed and not still_m and not still_bex:
+                                    repaired_mids.add(mid)
+                                    shard_stratz_fixed += 1
+                                    processed_records.append((mid, "repaired"))
+                                else:
+                                    if fixed:
+                                        repaired_mids.add(mid)
+                                        shard_stratz_fixed += 1
+                                        stratz_partial_mids.add(mid)
+                                        defects_by_mid[mid] = (still_m, still_bex)
+                                    need_opendota_mids.append(mid)
+
+                    for mid in need_opendota_mids:
+                        if od_budget <= 0 or not self.opendota.rate_limiter.has_spare_capacity(
+                            min_day_remaining=min_opendota_day_reserve, min_minute_remaining=5
+                        ):
+                            stopped_early_on_quota = True
+                            break
+                        m_slots, bex_slots = defects_by_mid[mid]
+                        try:
+                            od_match = await self.opendota.get_match(mid)
+                            od_budget -= 1
+                        except QuotaExhaustedError:
+                            stopped_early_on_quota = True
+                            break
+                        except (OpenDotaTransientError, httpx.HTTPError) as exc:
+                            if isinstance(
+                                exc, httpx.HTTPStatusError
+                            ) and exc.response.status_code in (401, 403):
+                                raise
+                            logger.warning("Repair OpenDota error on match %d: %s", mid, exc)
+                            stopped_early_on_quota = True
+                            break
+
+                        checked_mids.add(mid)
+                        od_handled_mids.add(mid)
+                        fixed_od = apply_opendota_repair_to_row(
+                            target_rows[mid],
+                            od_match,
+                            ctx.vocab,
+                            short_to_canon=short_to_canon,
+                            missing_by_slot=m_slots,
+                            broken_bex_slots=bex_slots,
+                        )
+                        if fixed_od:
+                            repaired_mids.add(mid)
+                            shard_od_fixed += 1
+                            processed_records.append((mid, "repaired"))
+                        elif mid in stratz_partial_mids:
+                            processed_records.append((mid, "repaired"))
+                        else:
+                            shard_unrecoverable += 1
+                            processed_records.append((mid, "unrecoverable"))
+
+                    for mid in need_opendota_mids:
+                        if mid in stratz_checked_mids and mid not in od_handled_mids:
+                            processed_records.append((mid, "stratz_checked"))
+
+                    res.matches_checked += len(checked_mids)
+                    res.repaired_via_stratz += shard_stratz_fixed
+                    res.repaired_via_opendota += shard_od_fixed
+                    res.unrecoverable += shard_unrecoverable
+
+                    if repaired_mids:
+                        # Pass 2b: stream batches out replacing only repaired rows.
+                        rebuilt_path, shard_meta = _rewrite_shard_streaming(
+                            local_parquet,
+                            tmp_path / "out",
+                            {mid: target_rows[mid] for mid in repaired_mids},
+                            chunk_size=DEFAULT_PARQUET_CHUNK_SIZE,
+                        )
+                        commit_msg = (
+                            f"Repair {len(repaired_mids)} matches in {Path(path_in_repo).name} "
+                            f"via STRATZ/OpenDota for patch {ctx.gv_name}"
+                        )
+                        await self.hf_storage.replace_shard_and_update_manifest(
+                            gv_id=ctx.gv_id,
+                            gv_name=ctx.gv_name,
+                            as_of_datetime=ctx.as_of_datetime,
+                            path_in_repo=path_in_repo,
+                            shard_path=rebuilt_path,
+                            shard_meta=shard_meta,
+                            commit_message=commit_msg,
+                        )
+                        res.shards_uploaded += 1
+
+                    if processed_records:
+                        self.db.mark_repaired_matches(processed_records)
+                        for mid, status in processed_records:
+                            if status == "stratz_checked":
+                                waiting_stratz_checked_mids.add(mid)
+                            else:
+                                waiting_stratz_checked_mids.discard(mid)
+
+                    if (
+                        not stopped_early_on_quota
+                        and remaining_after_slice == 0
+                        and not waiting_stratz_checked_mids
+                    ):
+                        self.db.mark_shard_repaired(path_in_repo)
+                        repaired_shards.add(path_in_repo)
+                    elif (
+                        not stratz_failed
+                        and remaining_after_slice == 0
+                        and (has_stratz or waiting_stratz_checked_mids)
+                    ):
+                        self.db.mark_shard_stratz_checked(path_in_repo)
+                        stratz_checked_shards.add(path_in_repo)
+
+                    logger.info(
+                        "Repair slice on %s: checked=%d processed=%d stratz_fixed=%d od_fixed=%d unrecoverable=%d uploaded=%s stopped_on_quota=%s",
+                        path_in_repo,
+                        len(checked_mids),
+                        len(processed_records),
+                        shard_stratz_fixed,
+                        shard_od_fixed,
+                        shard_unrecoverable,
+                        bool(repaired_mids),
+                        stopped_early_on_quota,
                     )
-                    commit_msg = (
-                        f"Repair {len(repaired_row_indices)} matches in {Path(path_in_repo).name} "
-                        f"via STRATZ/OpenDota for patch {ctx.gv_name}"
-                    )
-                    await self.hf_storage.replace_shard_and_update_manifest(
-                        gv_id=ctx.gv_id,
-                        gv_name=ctx.gv_name,
-                        as_of_datetime=ctx.as_of_datetime,
-                        path_in_repo=path_in_repo,
-                        shard_path=rebuilt_path,
-                        shard_meta=shard_meta,
-                        commit_message=commit_msg,
-                    )
-                    res.shards_uploaded += 1
-
-                if processed_records:
-                    self.db.mark_repaired_matches(processed_records)
-
-                if not stopped_early_on_quota and remaining_after_slice == 0:
-                    self.db.mark_shard_repaired(path_in_repo)
-
-                logger.info(
-                    "Repair slice on %s: checked=%d processed=%d stratz_fixed=%d od_fixed=%d unrecoverable=%d uploaded=%s stopped_on_quota=%s",
-                    path_in_repo,
-                    len(checked_row_indices),
-                    len(processed_records),
-                    shard_stratz_fixed,
-                    shard_od_fixed,
-                    shard_unrecoverable,
-                    bool(repaired_row_indices),
-                    stopped_early_on_quota,
-                )
-                del rows
+                    del target_rows
+            finally:
+                pa.default_memory_pool().release_unused()
                 gc.collect()
 
         return res

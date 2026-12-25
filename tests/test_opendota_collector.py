@@ -960,7 +960,8 @@ async def test_shard_repairer_partial_stratz_and_zero_od_budget(tmp_path: Path) 
     db3 = CollectorDB(tmp_path / "quota_stop.sqlite3")
     hf3 = _TwoShardHF()
     od_rl_low = build_opendota_rate_limiter(rpm=50, rpd=10)
-    od_rl_low.buckets["day"].utc_day_count = 10
+    for _ in range(10):
+        await od_rl_low.acquire()
     async with httpx.AsyncClient() as http_client:
         od_low = OpenDotaClient(rate_limiter=od_rl_low, http_client=http_client)
         repairer3 = ShardRepairer(
@@ -1200,7 +1201,8 @@ async def test_background_repair_runs_with_stratz_when_opendota_quota_low(tmp_pa
     from collector.main import CollectorRunner
 
     od_rl = build_opendota_rate_limiter(rpm=50, rpd=10)
-    od_rl.buckets["day"].utc_day_count = 10
+    for _ in range(10):
+        await od_rl.acquire()
     stratz_rl = build_stratz_rate_limiter()
     calls: list[dict[str, int]] = []
 
@@ -1218,6 +1220,7 @@ async def test_background_repair_runs_with_stratz_when_opendota_quota_low(tmp_pa
                 stratz_token="dummy",  # type: ignore[arg-type]
                 steam_api_key="dummy",  # type: ignore[arg-type]
                 hf_token="dummy",  # type: ignore[arg-type]
+                _env_file=None,
             ),
             db=CollectorDB(tmp_path / "bg.sqlite3"),
             stratz=SimpleNamespace(rate_limiter=stratz_rl),  # type: ignore[arg-type]
@@ -1240,3 +1243,169 @@ async def test_background_repair_runs_with_stratz_when_opendota_quota_low(tmp_pa
 
     assert len(calls) == 1
     assert calls[0]["min_stratz_day_reserve"] == 1500
+
+
+@pytest.mark.asyncio
+async def test_shard_repairer_stratz_checked_avoids_spin_loop_and_streams_clean_parity(
+    tmp_path: Path,
+) -> None:
+    from shared.constants import PARQUET_ARROW_SCHEMA
+
+    vocab = _sample_vocab_with_bex_and_742_items()
+    od_clean = _make_opendota_match(match_id=9135000401)
+    od_broken = _make_opendota_match(match_id=9135000402)
+    r_clean = validate_and_transform_opendota_match(
+        od_clean, active_gv_id=192, active_gv_name="7.42a", source="bfs", vocab=vocab
+    ).record
+    r_broken = validate_and_transform_opendota_match(
+        od_broken, active_gv_id=192, active_gv_name="7.42a", source="bfs", vocab=vocab
+    ).record
+    assert r_clean is not None and r_broken is not None
+
+    for row in (r_clean, r_broken):
+        for s in range(10):
+            k = list(row["key_item_ids"][s])
+            row["final_items"][s] = (k + [0] * 7)[:7]
+
+    # Only r_broken has missing Sabatons (1953) + zeroed Bex damage received.
+    r_broken["key_item_ids"][0] = [50]
+    r_broken["key_item_times"][0] = [420]
+    r_broken["purchase_item_ids"][0] = [50]
+    r_broken["purchase_times"][0] = [420]
+    r_broken["hero_damage_received"][3] = 0
+
+    src_dir = tmp_path / "remote_hf"
+    shard_file, shard_meta = write_parquet_shard([r_clean, r_broken], src_dir)
+    shard_repo_path = f"data/gv_192_7.42a/{shard_file.name}"
+
+    class _TrackingHF:
+        def __init__(self) -> None:
+            self.downloads = 0
+            self.replaced_path: Path | None = None
+            self.manifest = {
+                "schema_version": PARQUET_SCHEMA_VERSION,
+                "parquet_schema_version": PARQUET_SCHEMA_VERSION,
+                "vocab_schema_version": VOCAB_SCHEMA_VERSION,
+                "game_version_id": 192,
+                "game_version_name": "7.42a",
+                "as_of_datetime": 1795507200,
+                "vocab_path": "data/gv_192_7.42a/vocab.json",
+                "shards": [{**shard_meta, "path": shard_repo_path}],
+            }
+
+        async def read_latest_manifest(self) -> dict[str, Any]:
+            return self.manifest
+
+        async def download_file(self, path_in_repo: str, local_dir: Path) -> Path:
+            self.downloads += 1
+            return shard_file
+
+        async def replace_shard_and_update_manifest(
+            self, *, shard_path: Path, **_kw: Any
+        ) -> dict[str, Any]:
+            dest = tmp_path / "rebuilt_stream.parquet"
+            dest.write_bytes(shard_path.read_bytes())
+            self.replaced_path = dest
+            return self.manifest
+
+    class _CountingNoFixStratz:
+        def __init__(self) -> None:
+            self.rate_limiter = build_stratz_rate_limiter()
+            self.calls: list[list[int]] = []
+
+        async def get_matches_batch(self, match_ids: list[int]) -> Any:
+            self.calls.append(list(match_ids))
+            return SimpleNamespace(matches={mid: None for mid in match_ids}, failed_ids=set())
+
+    db = CollectorDB(tmp_path / "stratz_checked.sqlite3")
+    hf = _TrackingHF()
+    stratz = _CountingNoFixStratz()
+    ctx = ActivePatchContext(gv_id=192, gv_name="7.42a", as_of_datetime=1795507200, vocab=vocab)
+
+    # 1. STRATZ-only run (max_opendota_calls=0) records 'stratz_checked' on match & shard
+    with respx.mock(assert_all_called=False) as router:
+        router.get("https://api.opendota.com/api/matches/9135000402").mock(
+            return_value=httpx.Response(200, json=od_broken)
+        )
+        async with httpx.AsyncClient() as http_client:
+            od = OpenDotaClient(rate_limiter=build_opendota_rate_limiter(), http_client=http_client)
+            repairer = ShardRepairer(
+                db=db,
+                hf_storage=hf,  # type: ignore[arg-type]
+                opendota=od,
+                stratz=stratz,  # type: ignore[arg-type]
+            )
+            res1 = await repairer.repair_step(ctx, max_opendota_calls=0, max_shards=1)
+            assert res1.shards_scanned == 1
+            assert res1.matches_checked == 1
+            assert stratz.calls == [[9135000402]]
+            assert db.get_repaired_match_statuses([9135000402]) == {9135000402: "stratz_checked"}
+            assert shard_repo_path in db.get_stratz_checked_shards()
+            assert shard_repo_path not in db.get_repaired_shards()
+
+            # 2. Second STRATZ-only run skips the shard immediately without downloading (no spin-loop)
+            res2 = await repairer.repair_step(ctx, max_opendota_calls=0, max_shards=1)
+            assert res2.shards_scanned == 0
+            assert hf.downloads == 1
+            assert len(stratz.calls) == 1
+
+            # 3. OpenDota-enabled run skips redundant STRATZ call, repairs via OD, preserves clean row
+            res3 = await repairer.repair_step(ctx, max_opendota_calls=5, max_shards=1)
+            assert res3.shards_scanned == 1
+            assert res3.repaired_via_opendota == 1
+            assert res3.shards_uploaded == 1
+            assert len(stratz.calls) == 1  # STRATZ NOT re-called for 'stratz_checked' match
+            assert shard_repo_path in db.get_repaired_shards()
+
+    assert hf.replaced_path is not None
+    tbl = pq.read_table(hf.replaced_path)
+    assert tbl.schema.equals(PARQUET_ARROW_SCHEMA)
+    rows_out = {int(r["match_id"]): r for r in tbl.to_pylist()}
+    assert rows_out[9135000401] == r_clean
+    assert rows_out[9135000402]["key_item_ids"][0] == [50, 1953]
+    assert rows_out[9135000402]["hero_damage_received"][3] == 16500
+    db.close()
+
+
+def test_trusted_live_watch_tab_match_with_partial_immortal_ranks() -> None:
+    vocab = _sample_vocab_with_bex_and_742_items()
+
+    # 3 visible Immortal ranks (80) + 7 hidden (None) on trusted Watch-tab source -> accepted
+    m_partial_immortal = _make_opendota_match(match_id=9135000501, rank_tier=None)
+    for idx in (0, 2, 5):
+        m_partial_immortal["players"][idx]["rank_tier"] = 80
+    res_live = validate_and_transform_opendota_match(
+        m_partial_immortal,
+        active_gv_id=192,
+        active_gv_name="7.42a",
+        source="steam_live_ranked",
+        vocab=vocab,
+        min_start_datetime=1795507200,
+    )
+    assert res_live.valid is True
+
+    # Same partial ranks on non-trusted source (steam_history) -> rejected (< 5 known ranks)
+    res_untrusted = validate_and_transform_opendota_match(
+        m_partial_immortal,
+        active_gv_id=192,
+        active_gv_name="7.42a",
+        source="steam_history",
+        vocab=vocab,
+        min_start_datetime=1795507200,
+    )
+    assert not res_untrusted.valid and res_untrusted.reason == "wrong_bracket"
+
+    # Trusted Watch-tab match containing a low-rank player (55) -> rejected
+    m_mixed = _make_opendota_match(match_id=9135000502, rank_tier=None)
+    m_mixed["players"][0]["rank_tier"] = 80
+    m_mixed["players"][1]["rank_tier"] = 80
+    m_mixed["players"][2]["rank_tier"] = 55
+    res_mixed = validate_and_transform_opendota_match(
+        m_mixed,
+        active_gv_id=192,
+        active_gv_name="7.42a",
+        source="opendota_live_ranked",
+        vocab=vocab,
+        min_start_datetime=1795507200,
+    )
+    assert not res_mixed.valid and res_mixed.reason == "wrong_bracket"

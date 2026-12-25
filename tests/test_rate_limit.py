@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from collector.rate_limit import (
@@ -163,8 +165,9 @@ async def test_stratz_day_bucket_resets_at_utc_midnight_while_opendota_stays_sli
     assert mono.sleeps == []
 
     # OpenDota day bucket still uses 24h sliding window and keeps blocking after UTC midnight
-    od_rl = build_opendota_rate_limiter(rpm=100, rpd=2, clock=mono, sleeper=mono.sleep)
-    od_rl._utc_clock = utc  # type: ignore[attr-defined]
+    od_rl = build_opendota_rate_limiter(
+        rpm=100, rpd=2, clock=mono, utc_clock=utc, sleeper=mono.sleep
+    )
     await od_rl.acquire()
     await od_rl.acquire()
     with pytest.raises(QuotaExhaustedError) as od_exc:
@@ -244,8 +247,7 @@ async def test_has_spare_capacity_tracks_local_remote_cooldown_and_utc_rollover(
     mono = FakeClock(initial=1000.0)
     utc = FakeClock(initial=1794872000.0)  # 1600s before UTC midnight
 
-    od = build_opendota_rate_limiter(rpm=20, rpd=410, clock=mono, sleeper=mono.sleep)
-    od._utc_clock = utc  # type: ignore[attr-defined]
+    od = build_opendota_rate_limiter(rpm=20, rpd=410, clock=mono, utc_clock=utc, sleeper=mono.sleep)
 
     # Fresh limiter satisfies both thresholds
     assert od.has_spare_capacity(min_day_remaining=400, min_minute_remaining=15) is True
@@ -271,8 +273,9 @@ async def test_has_spare_capacity_tracks_local_remote_cooldown_and_utc_rollover(
     assert od.has_spare_capacity(min_day_remaining=100, min_minute_remaining=5) is True
 
     # Remote header ceiling constrains effective remaining even when local count is low
-    od_hdr = build_opendota_rate_limiter(rpm=50, rpd=1000, clock=mono, sleeper=mono.sleep)
-    od_hdr._utc_clock = utc  # type: ignore[attr-defined]
+    od_hdr = build_opendota_rate_limiter(
+        rpm=50, rpd=1000, clock=mono, utc_clock=utc, sleeper=mono.sleep
+    )
     await od_hdr.update_from_headers(
         {"x-rate-limit-remaining-minute": "20", "x-rate-limit-remaining-day": "250"}
     )
@@ -310,3 +313,39 @@ async def test_opendota_compact_soft_reserve_does_not_throttle_early_when_rpd_lo
     )
     await limiter.acquire()
     assert clock.sleeps == []
+
+
+async def test_rate_limiter_probe_ttl_shrinks_with_elapsed_and_stop_event_interrupts() -> None:
+    clock = FakeClock(initial=10_000.0)
+    limiter = build_stratz_rate_limiter(clock=clock, utc_clock=lambda: 1000.0, sleeper=clock.sleep)
+    await limiter.update_from_headers(
+        {
+            "x-ratelimit-remaining-second": "7",
+            "x-ratelimit-remaining-minute": "140",
+            "x-ratelimit-remaining-hour": "1400",
+            "x-ratelimit-remaining-day": "2",
+        }
+    )
+
+    # After 1000s elapsed, remaining day probe TTL is 800s (> 300s threshold -> raises with <= 800s)
+    clock.now += 1000.0
+    with pytest.raises(QuotaExhaustedError) as exc_info:
+        await limiter.acquire()
+    assert 790.0 <= exc_info.value.retry_after_seconds <= 800.0
+
+    # After 1550s total elapsed, remaining probe TTL is 250s (<= 300s -> sleeps 250s then clears)
+    clock.now += 550.0
+    await limiter.acquire()
+    assert clock.sleeps == [250.0]
+
+    # Setting stop_event unblocks an active acquire() wait immediately with CancelledError
+    stop_event = asyncio.Event()
+    interruptible = build_stratz_rate_limiter(stop_event=stop_event)
+    await interruptible.notify_rate_limited(default_wait=60.0)
+
+    task = asyncio.create_task(interruptible.acquire())
+    await asyncio.sleep(0.02)
+    assert not task.done()
+    stop_event.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1.0)

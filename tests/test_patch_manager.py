@@ -968,3 +968,219 @@ async def test_hf_storage_normalizes_wrapped_lfs_errors_and_invalid_manifest(
     with pytest.raises(HFStorageError, match="Invalid JSON"):
         await storage.read_latest_manifest()
     assert corrupt_api.calls == 1
+
+
+async def test_atomic_patch_switch_preserves_players_on_hf_failure(
+    tmp_path: Path, sample_vocab
+) -> None:
+    import pytest
+    from huggingface_hub.errors import HfHubHTTPError
+
+    db = CollectorDB(tmp_path / "atomic_switch.sqlite3")
+    db.set_active_patch(190, "7.41f", 1789430400)
+    db.enqueue_matches([(1003, "bfs")])
+    db.enqueue_players([77777], source="match_bfs", priority=10)
+
+    class FailOnceVocabHF(InMemoryHFStorage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.vocab_calls = 0
+
+        async def upload_vocab(self, gv_id: int, gv_name: str, vocab: dict) -> str:
+            self.vocab_calls += 1
+            if self.vocab_calls == 1:
+                resp = httpx.Response(503, request=httpx.Request("POST", "https://huggingface.co"))
+                raise HfHubHTTPError("HF 503", response=resp)
+            return await super().upload_vocab(gv_id, gv_name, vocab)
+
+    hf = FailOnceVocabHF()
+    new_consts = make_stratz_constants_payload(gv_id=191, gv_name="7.42", as_of=1795000000)
+
+    def stratz_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "GetGameVersions" in body["query"]:
+            return httpx.Response(
+                200, json={"data": {"constants": {"gameVersions": new_consts["gameVersions"]}}}
+            )
+        return httpx.Response(200, json={"data": {"constants": new_consts}})
+
+    with respx.mock:
+        respx.post(STRATZ_GRAPHQL_URL).mock(side_effect=stratz_handler)
+        _mock_dotaconstants(make_dotaconstants_payload())
+        async with httpx.AsyncClient() as client:
+            stratz = StratzClient("tok", build_stratz_rate_limiter(), http_client=client)
+            pm = PatchManager(
+                target_game_version="auto",
+                db=db,
+                stratz=stratz,
+                hf_storage=hf,  # type: ignore[arg-type]
+                http_client=client,
+                constants_cache_dir=tmp_path / "constants",
+                parquet_dir=tmp_path / "shards",
+                use_valve_datafeed=False,
+            )
+
+            # First attempt fails on HF upload -> local DB must remain untouched (no premature reset)
+            with pytest.raises(HfHubHTTPError):
+                await pm.sync_patch()
+            assert db.get_active_patch()["id"] == 190
+            assert [m[0] for m in db.pop_pending_matches()] == [1003]
+            p_before = db._conn.execute(
+                "SELECT priority FROM players_queue WHERE steam_account_id = 77777"
+            ).fetchone()
+            assert p_before is not None and p_before["priority"] == 10
+
+            # Second attempt succeeds -> switches atomically and preserves demoted player 77777
+            ctx = await pm.sync_patch()
+            assert ctx.switched is True and ctx.gv_id == 191
+            assert db.get_active_patch()["id"] == 191
+            assert db.pop_pending_matches() == []
+            p_after = db._conn.execute(
+                "SELECT priority FROM players_queue WHERE steam_account_id = 77777"
+            ).fetchone()
+            assert p_after is not None and p_after["priority"] == 1
+
+    db.close()
+
+
+async def test_manual_target_game_version_pinning_and_itemlist_drift(
+    tmp_path: Path, monkeypatch
+) -> None:
+    db = CollectorDB(tmp_path / "pin_bugs.sqlite3")
+    hf = InMemoryHFStorage()
+    valve_patches = [
+        {"patch_number": "7.41f", "patch_timestamp": 1789455600},
+        {"patch_number": "7.42", "patch_timestamp": 1795200000},
+    ]
+
+    async with httpx.AsyncClient() as client:
+        # 1. _resolve_target_patch pinned to latest patch must NOT set max_start to its own timestamp
+        pm_stratz = PatchManager(
+            target_game_version="191",
+            db=db,
+            stratz=StratzClient("tok", build_stratz_rate_limiter(), http_client=client),
+            hf_storage=hf,  # type: ignore[arg-type]
+            http_client=client,
+            constants_cache_dir=tmp_path / "c1",
+            parquet_dir=tmp_path / "s1",
+        )
+        stratz_versions = [
+            {"id": 190, "name": "7.41f", "asOfDateTime": 1789430400},
+            # Valve timestamp is > 86400s after stratz asOfDateTime
+            {"id": 191, "name": "7.42", "asOfDateTime": 1795000000},
+        ]
+        target, _cid, _gvs, _min_st, max_st, valve_ahead = pm_stratz._resolve_target_patch(
+            stratz_versions, valve_patches, None
+        )
+        assert target["id"] == 191
+        assert max_st is None
+        assert valve_ahead is False
+
+        # 2. _resolve_valve_only_patch pinned to older patch uses that patch's timestamp, not latest_ts
+        pm_valve = PatchManager(
+            target_game_version="190",
+            db=db,
+            stratz=None,
+            hf_storage=hf,  # type: ignore[arg-type]
+            http_client=client,
+            constants_cache_dir=tmp_path / "c2",
+            parquet_dir=tmp_path / "s2",
+        )
+        prev_active = {"id": 190, "name": "7.41f", "asOfDateTime": 1789455600}
+        v_target, _vcid, _vgvs, _vmin, vmax, _va = pm_valve._resolve_valve_only_patch(
+            valve_patches, prev_active, None
+        )
+        assert v_target == {"id": 190, "name": "7.41f", "asOfDateTime": 1789455600}
+        assert vmax == 1795200000
+
+        # 3. Mid-patch itemlist drift triggers vocab rebuild on new non-neutral/non-recipe item
+        items_state = [
+            {"id": 1, "name": "item_blink", "neutral_item_tier": -1, "recipes": []},
+            {"id": 9001, "name": "item_recipe_blink", "neutral_item_tier": -1, "recipes": []},
+            {"id": 9002, "name": "item_tier1_neutral", "neutral_item_tier": 1, "recipes": []},
+        ]
+        builds = {"n": 0}
+
+        async def _fake_patchlist(*_a, **_kw):
+            return [{"patch_number": "7.42", "patch_timestamp": 1795200000}]
+
+        async def _fake_herolist(*_a, **_kw):
+            return [{"id": 1}]
+
+        async def _fake_itemlist(*_a, **_kw):
+            return list(items_state)
+
+        async def _fake_valve_consts(*_a, **_kw):
+            builds["n"] += 1
+            itemdata = {
+                1: {
+                    "id": 1,
+                    "name": "item_blink",
+                    "name_loc": "Blink",
+                    "item_cost": 2250,
+                    "item_quality": 1,
+                }
+            }
+            if any(it["id"] == 1999 for it in items_state):
+                itemdata[1999] = {
+                    "id": 1999,
+                    "name": "item_new_relic",
+                    "name_loc": "New Relic",
+                    "item_cost": 3000,
+                    "item_quality": 2,
+                }
+            return {
+                "heroes": [
+                    {
+                        "id": 1,
+                        "name": "npc_dota_hero_antimage",
+                        "name_loc": "Anti-Mage",
+                        "primary_attr": 1,
+                        "attack_capability": 1,
+                        "abilities": [],
+                        "talents": [],
+                    }
+                ],
+                "itemlist": list(items_state),
+                "itemdata": itemdata,
+                "abilitylist": [],
+                "patch_item_ids": [1999],
+            }
+
+        async def _fake_dotaconstants(*_a, **_kw):
+            return {}
+
+        monkeypatch.setattr("collector.patch_manager.fetch_valve_patchnotes_list", _fake_patchlist)
+        monkeypatch.setattr("collector.patch_manager.fetch_valve_hero_list", _fake_herolist)
+        monkeypatch.setattr("collector.patch_manager.fetch_valve_item_list", _fake_itemlist)
+        monkeypatch.setattr("collector.patch_manager.fetch_valve_constants", _fake_valve_consts)
+        monkeypatch.setattr("collector.patch_manager.fetch_dotaconstants", _fake_dotaconstants)
+
+        pm_drift = PatchManager(
+            target_game_version="auto",
+            db=db,
+            stratz=None,
+            hf_storage=hf,  # type: ignore[arg-type]
+            http_client=client,
+            constants_cache_dir=tmp_path / "c3",
+            parquet_dir=tmp_path / "s3",
+        )
+        await pm_drift.sync_patch(skip_hf_upload=True)
+        assert builds["n"] == 1
+        # Recipes and neutral items must NOT trigger drift rebuild
+        await pm_drift.sync_patch(skip_hf_upload=True)
+        assert builds["n"] == 1
+        # New non-neutral/non-recipe item triggers rebuild
+        items_state.append(
+            {
+                "id": 1999,
+                "name": "item_new_relic",
+                "neutral_item_tier": -1,
+                "recipes": [{"items": [1]}],
+            }
+        )
+        ctx_rebuilt = await pm_drift.sync_patch(skip_hf_upload=True)
+        assert builds["n"] == 2
+        assert "1999" in ctx_rebuilt.vocab["items"]["by_id"]
+
+    db.close()
