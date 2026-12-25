@@ -641,6 +641,7 @@ def _build_heroes_section(
             and not any(
                 (ability_meta.get(aid) or {}).get("is_ultimate", False) for aid in levelable_ids
             )
+            and levelable_ids[-1] in ability_meta
         ):
             ability_meta[levelable_ids[-1]]["is_ultimate"] = True
 
@@ -838,13 +839,24 @@ def _build_items_section(
             if cost < 800:
                 continue
 
+            od_v = od_by_id.get(item_id) or od_items.get(short) or {}
             sat = stratz_by_id.get(item_id)
             if sat is not None:
                 sat_stat = sat.get("stat") or {}
                 if not sat_stat.get("isPurchasable") and item_id not in patch_item_ids:
                     continue
+            elif (
+                od_v
+                and item_id not in patch_item_ids
+                and (
+                    od_v.get("tier") is not None
+                    or ("cost" in od_v and (od_v["cost"] is None or int(od_v["cost"] or 0) <= 0))
+                )
+            ):
+                # Without STRATZ isPurchasable (OpenDota-only mode), cross-check against
+                # dotaconstants so removed/neutral items with tier or cost <= 0 do not leak in.
+                continue
 
-            od_v = od_by_id.get(item_id) or od_items.get(short) or {}
             od_qual = od_v.get("qual")
             v_qual = vit.get("item_quality")
             is_iconic = short in ICONIC_NON_CREATED_ITEMS

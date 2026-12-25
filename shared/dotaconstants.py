@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,20 @@ DOTACONSTANTS_FILES: tuple[str, ...] = (
     "hero_abilities.json",
     "ability_ids.json",
 )
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    """Write UTF-8 text atomically via a same-directory temp file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def normalize_steam_cdn_url(rel_path: str | None) -> str | None:
@@ -55,8 +71,9 @@ async def fetch_dotaconstants(
                 raise ValueError(f"Expected dict from {url}, got {type(payload).__name__}")
             result[key] = payload
             if cache_dir is not None:
-                (cache_dir / filename).write_text(
-                    json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+                atomic_write_text(
+                    cache_dir / filename,
+                    json.dumps(payload, ensure_ascii=False),
                 )
         except (httpx.HTTPError, ValueError, OSError) as exc:
             if cache_dir is not None and (cache_dir / filename).exists():
