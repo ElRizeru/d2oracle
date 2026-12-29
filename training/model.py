@@ -669,7 +669,10 @@ class D2OracleEncoder(nn.Module):
                     u = self.fm_syn(hero_idx).float()
                     ca = self.fm_cnt_a(hero_idx).float()
                     cb = self.fm_cnt_b(hero_idx).float()
-                    pair_sq = u.pow(2).sum(dim=-1) + ca.pow(2).sum(dim=-1) + cb.pow(2).sum(dim=-1)
+                    # Halve synergy L2 relative to counters (10 same-team pairs vs 25 cross-team pairs).
+                    pair_sq = (
+                        0.5 * u.pow(2).sum(dim=-1) + ca.pow(2).sum(dim=-1) + cb.pow(2).sum(dim=-1)
+                    )
                     reg = reg + p_scale * (pair_sq * active).sum() / denom
                 if self.fm_lane_cnt_a is not None:
                     assert self.fm_lane_cnt_b is not None
@@ -689,7 +692,7 @@ class D2OracleEncoder(nn.Module):
             if self.fm_syn is not None:
                 assert self.fm_cnt_a is not None and self.fm_cnt_b is not None
                 pair_sum = (
-                    self.fm_syn.weight[1:].pow(2).sum()
+                    0.5 * self.fm_syn.weight[1:].pow(2).sum()
                     + self.fm_cnt_a.weight[1:].pow(2).sum()
                     + self.fm_cnt_b.weight[1:].pow(2).sum()
                 )

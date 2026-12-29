@@ -4193,3 +4193,80 @@ def test_v6_phase2_ema_trains_selects_best_and_preserves_checkpoint_schema(
     res2 = train_from_rows(train_rows, val_rows, sample_vocab, cfg_resume)
     assert [h["epoch"] for h in res2["history"]] == [1, 2, 3, 4]
     assert [h["phase"] for h in res2["history"]] == [1, 2, 2, 2]
+
+
+def test_ghost_scepter_omission_preserves_item_build_while_real_missing_item_masks(
+    sample_vocab: dict[str, Any],
+) -> None:
+    vocab = copy.deepcopy(sample_vocab)
+    next_idx = int(vocab["items"]["vocab_size"])
+    vocab["items"]["by_id"]["37"] = {
+        "idx": next_idx,
+        "id": 37,
+        "short_name": "ghost",
+        "display_name": "Ghost Scepter",
+        "cost": 1500,
+    }
+    vocab["items"]["id_to_idx"]["37"] = next_idx
+    vocab["items"]["vocab_size"] = next_idx + 1
+    vidx = VocabIndex(vocab)
+
+    row = _make_training_row(match_id=99801, start_datetime=1795000000)
+    # Slot 0 ends with Ghost Scepter (37) missing from key_item_ids -> must NOT mask slot 0 build.
+    row["final_items"][0] = [1, 37, 0, 0, 0, 0, 0]
+    row["key_item_ids"][0] = [1]
+    row["key_item_times"][0] = [600]
+    # Slot 1 ends with BKB (116) missing from key_item_ids -> MUST mask slot 1 build.
+    row["final_items"][1] = [1, 116, 0, 0, 0, 0, 0]
+    row["key_item_ids"][1] = [1]
+    row["key_item_times"][1] = [600]
+
+    ds = DotaDraftDataset([row], vidx, max_item_len=8)
+    item0 = ds[0]["item_target_ids"]
+    assert int(item0[0, 0].item()) != PAD_ITEM_ID
+    assert int(item0[1, 0].item()) == PAD_ITEM_ID
+
+
+def test_fm_l2_halves_synergy_penalty_relative_to_counters(
+    sample_vocab: dict[str, Any],
+) -> None:
+    vidx = VocabIndex(sample_vocab)
+    cfg = TrainingConfig(
+        d_model=32,
+        nhead=4,
+        num_encoder_layers=1,
+        stage2_num_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=64,
+        dropout=0.0,
+        max_item_len=8,
+        stage1_pair_dim=4,
+        stage1_lane_pair_dim=0,
+    )
+    assert TrainingConfig().stage1_pair_dropout == pytest.approx(0.16)
+    assert TrainingConfig().fm_pair_l2_scale == pytest.approx(0.25)
+
+    enc = D2OracleEncoder(build_model_spec(vidx, cfg), vidx.build_skill_mask())
+    assert enc.fm_syn is not None and enc.fm_cnt_a is not None and enc.fm_cnt_b is not None
+    with torch.no_grad():
+        enc.fm_h_bias.weight.zero_()
+        enc.fm_hp_bias.weight.zero_()
+        enc.fm_syn.weight.fill_(1.0)
+        enc.fm_syn.weight[0].zero_()
+        enc.fm_cnt_a.weight.zero_()
+        enc.fm_cnt_b.weight.zero_()
+
+    hero_idx = torch.tensor([[1, 2, 1, 2, 1, 2, 1, 2, 1, 2]], dtype=torch.long)
+    pos_idx = torch.tensor([[0, 1, 2, 3, 4, 0, 1, 2, 3, 4]], dtype=torch.long)
+    syn_active = float(enc.fm_l2(hero_idx, pos_idx, pair_l2_scale=0.25).item())
+    syn_fallback = float(enc.fm_l2(pair_l2_scale=0.25).item())
+
+    with torch.no_grad():
+        enc.fm_syn.weight.zero_()
+        enc.fm_cnt_a.weight.fill_(1.0)
+        enc.fm_cnt_a.weight[0].zero_()
+
+    cnt_active = float(enc.fm_l2(hero_idx, pos_idx, pair_l2_scale=0.25).item())
+    cnt_fallback = float(enc.fm_l2(pair_l2_scale=0.25).item())
+    assert syn_active == pytest.approx(0.5 * cnt_active, rel=1e-6)
+    assert syn_fallback == pytest.approx(0.5 * cnt_fallback, rel=1e-6)
