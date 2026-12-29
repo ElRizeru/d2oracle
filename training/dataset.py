@@ -29,6 +29,7 @@ from shared.constants import (
     NON_PURCHASABLE_FINAL_SHORT_NAMES,
     PARQUET_ARROW_SCHEMA,
     PARQUET_SCHEMA_VERSION,
+    STRATZ_OMITTED_FINAL_SHORT_NAMES,
     VOCAB_SCHEMA_VERSION,
     infer_skill_point_level,
 )
@@ -186,11 +187,14 @@ class VocabIndex:
             int(k): int(v) for k, v in (items_sec.get("aliases") or {}).items()
         }
         items_by_id = items_sec.get("by_id") or {}
+        exempt_final_short_names = (
+            NON_PURCHASABLE_FINAL_SHORT_NAMES | STRATZ_OMITTED_FINAL_SHORT_NAMES
+        )
         self.non_purchasable_final_item_ids: set[int] = {
             int(iid_str)
             for iid_str, meta in items_by_id.items()
             if isinstance(meta, dict)
-            and str(meta.get("short_name") or "") in NON_PURCHASABLE_FINAL_SHORT_NAMES
+            and str(meta.get("short_name") or "") in exempt_final_short_names
         }
 
         self.max_hero_skills = max(

@@ -276,6 +276,8 @@ def tune_eos_stop_prob_by_pos(
     max_matches: int = 1024,
     batch_size: int = 128,
     candidates: Sequence[float] = (
+        0.0,
+        0.04,
         0.06,
         0.08,
         0.10,

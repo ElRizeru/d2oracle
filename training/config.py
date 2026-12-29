@@ -61,9 +61,9 @@ class TrainingConfig:
     max_item_len: int = 12  # <BOS> + up to 11 items / <EOS>
     stage1_pair_dim: int = 28
     stage1_lane_pair_dim: int = 12
-    stage1_pair_dropout: float = 0.22
+    stage1_pair_dropout: float = 0.16
     fm_l2_weight: float = 5e-3
-    fm_pair_l2_scale: float = 0.40
+    fm_pair_l2_scale: float = 0.25
     stage1_win_trunk_scale: float = 0.50
     use_stage2_block: bool = True
     eos_logit_penalty: float = 0.0
@@ -157,7 +157,7 @@ class ModelSpec:
     stage2_num_layers: int = 3
     stage1_pair_dim: int = 28
     stage1_lane_pair_dim: int = 12
-    stage1_pair_dropout: float = 0.22
+    stage1_pair_dropout: float = 0.16
     stage1_win_trunk_scale: float = 0.50
     use_stage2_block: bool = True
     eos_logit_penalty: float = 0.0

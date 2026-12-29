@@ -63,6 +63,11 @@ NON_PURCHASABLE_FINAL_SHORT_NAMES: frozenset[str] = frozenset(
     {"aghanims_shard", "rapier", "gem", "moon_shard"}
 )
 
+# Items systematically omitted from STRATZ stats.itemPurchases (e.g. Ghost Scepter, item_id=37).
+# Exempted from training incomplete-timeline masking so support/offlane builds aren't discarded
+# when live OpenDota enrichment quota is exhausted.
+STRATZ_OMITTED_FINAL_SHORT_NAMES: frozenset[str] = frozenset({"ghost"})
+
 # Dota 2 7.40+ decoupled talent unlock levels (Talent Points are independent of skill points).
 TALENT_POINT_LEVELS: tuple[int, ...] = (10, 15, 20, 25, 27, 28, 29, 30)
 
