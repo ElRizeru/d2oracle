@@ -1057,7 +1057,7 @@ describe("real v2 ONNX bundle inference in Node/WASM", () => {
       predAuto.heroes[0]!.economy.csTotal.mid,
     );
 
-    expect(modelConfig.encoder_arch_version).toBe(5);
+    expect(modelConfig.encoder_arch_version).toBe(6);
     expect(modelConfig.eos_stop_prob_by_pos).toHaveLength(5);
     expect(modelConfig.model_summary?.total_matches).toBeGreaterThan(0);
 

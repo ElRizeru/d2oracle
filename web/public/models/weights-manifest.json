@@ -1,16 +1,16 @@
 {
-  "release_tag": "models-v5-7.42a-20261223",
-  "base_url": "https://github.com/ElRizeru/d2oracle/releases/download/models-v5-7.42a-20261223",
+  "release_tag": "models-v6-7.42a-20261229",
+  "base_url": "https://github.com/ElRizeru/d2oracle/releases/download/models-v6-7.42a-20261229",
   "files": [
     {
       "name": "d2oracle_encoder.onnx",
-      "sha256": "0bf1df4d76a602e8da6db2703253b042ad294a868fe83c617503466d6e3b1fb6",
-      "bytes": 9555553
+      "sha256": "ef1a8cb8171b1c1578bc6bfed28a88cc4b50d7a63631e330843065d0b6860332",
+      "bytes": 11770431
     },
     {
       "name": "d2oracle_item_decoder.onnx",
-      "sha256": "b57086fbb2a9c15515af91efed7ebf96496e78ac20d969192e0d45fb55cbf175",
-      "bytes": 4066588
+      "sha256": "d5e3ab05a6c38ad86cd0a8316c1ec4eb2c2e9f3463fa16d169a41f20fd8c0e81",
+      "bytes": 6459458
     }
   ]
 }
